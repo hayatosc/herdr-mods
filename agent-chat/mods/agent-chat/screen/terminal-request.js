@@ -1,5 +1,5 @@
 import { piDialogEnd } from "./model-picker.js";
-import { grokPermission } from "./grok-controls.js";
+import { grokPermission } from "./controls-grok.js";
 
 // hc's screen is plain text. Use controls the current CLI screen identifies,
 // including its actual bindings when the user has remapped them.

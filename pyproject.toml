@@ -1,0 +1,9 @@
+[project]
+name = "herdr-mods"
+version = "0.0.0"
+description = "Tests and development tooling for the Herdr mods in this repository"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.uv]
+package = false

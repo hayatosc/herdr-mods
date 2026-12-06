@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { detectFirstClassAgent, foregroundProgram } from "../mods/agent-chat/agent-kind.js";
-import { launchSessionOptions } from "../mods/agent-chat/launch-options.js";
-import { parseTerminalOutput } from "../mods/agent-chat/parser.js";
-import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/terminal-action.js";
-import { requestControls } from "../mods/agent-chat/terminal-request.js";
+import { detectFirstClassAgent, foregroundProgram } from "../mods/agent-chat/agents/agent-detect.js";
+import { launchSessionOptions } from "../mods/agent-chat/launch/launch-options.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
+import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
+import { requestControls } from "../mods/agent-chat/screen/terminal-request.js";
 
 // Grok Build 1.0.94, captured with two locally served catalog entries. Its
 // completion popup and /context dialog have different footer owners.

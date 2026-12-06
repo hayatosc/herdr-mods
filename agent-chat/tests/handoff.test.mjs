@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildHandoff, HANDOFF_LIMIT } from "../mods/agent-chat/handoff.js";
+import { buildHandoff, HANDOFF_LIMIT } from "../mods/agent-chat/chat/handoff.js";
 
 test("keeps roles and Markdown in order and carries the most recent plan", () => {
   const text = buildHandoff({ title: "Docs", provider: "Codex", messages: [

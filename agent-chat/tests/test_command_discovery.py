@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 
-module = (Path(__file__).resolve().parents[1] / "mods/agent-chat/commands.js").read_text("utf8")
+module = (Path(__file__).resolve().parents[1] / "mods/agent-chat/slash/slash-discovery.js").read_text("utf8")
 discovery = module.split("const DISCOVERY_PY = String.raw`", 1)[1].split("\n`;", 1)[0]
 
 

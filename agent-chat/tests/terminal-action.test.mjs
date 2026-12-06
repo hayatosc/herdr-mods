@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTerminalOutput, reconcileLiveControls } from "../mods/agent-chat/parser.js";
-import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/terminal-action.js";
-import { requestControls } from "../mods/agent-chat/terminal-request.js";
+import { parseTerminalOutput, reconcileLiveControls } from "../mods/agent-chat/screen/terminal-parser.js";
+import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
+import { requestControls } from "../mods/agent-chat/screen/terminal-request.js";
 
 function fixture(raw, status = "blocked") {
   const core = { turn: 4, created_ms: 12, status: status ? { state: status, app: "codex" } : null,

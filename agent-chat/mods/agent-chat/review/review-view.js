@@ -1,13 +1,13 @@
-import { div, svg } from "gpui-kit";
+import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Button } from "gpui-base";
 import { checking, exec, settings } from "herdr";
 import {
   READ_GIT, STATUS_ARGS, LOG_ARGS, changeLabel, commitParent, diffArgs, parseChanges,
   parsePatch, quoteHunk, recentCommits, revisionDiff, revisionFiles,
 } from "./review-data.js";
+import { icon as iconSvg } from "../ui.js";
 
-const icon = (name, color, size = 14) => svg(`mods/agent-chat/icons/${name}.svg`)
-  .size(size).flex_none().text_color(color);
+const icon = (name, color, size = 14) => iconSvg(name, size, color);
 
 function rowButton(t, id, label) {
   return Button.new(id).h_flex().justify_start().tab_stop(true).accessibility_label(label)

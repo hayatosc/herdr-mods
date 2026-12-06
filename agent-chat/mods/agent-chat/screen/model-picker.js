@@ -1,6 +1,6 @@
-import { commandPanel } from "./claude-codex-controls.js";
-import { piCommandDialog } from "./pi-controls.js";
-import { grokContext, grokModel, grokPicker } from "./grok-controls.js";
+import { commandPanel } from "./controls-claude-codex.js";
+import { piCommandDialog } from "./controls-pi.js";
+import { grokContext, grokModel, grokPicker } from "./controls-grok.js";
 
 // These controls mirror the running TUI's visible rows. Catalogs, saved
 // defaults and the highlighted row can all differ from the session model.

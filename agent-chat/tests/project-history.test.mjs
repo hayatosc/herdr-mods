@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { indexProjectHistory, visitedProjectChats } from "../mods/agent-chat/history-search.js";
+import { indexProjectHistory, visitedProjectChats } from "../mods/agent-chat/history/history-index.js";
 import { loadNativeView } from "./native-view.mjs";
 
 const Chat = await loadNativeView(`
@@ -57,7 +57,7 @@ test("open chat search stays inside the current machine, space and worktree and 
   assert.deepEqual(f.list(), []);
 });
 
-const extractor = readFileSync(new URL("../mods/agent-chat/session.js", import.meta.url), "utf8")
+const extractor = readFileSync(new URL("../mods/agent-chat/agents/session-extractor.js", import.meta.url), "utf8")
   .split("const SESSION_EXTRACTOR_PY = String.raw" + String.fromCharCode(96))[1].split(String.fromCharCode(96) + ";")[0];
 
 test("a selected project hit verifies the native session before focusing, then reveals only the freshly read target", async () => {
@@ -71,7 +71,7 @@ test("a selected project hit verifies the native session before focusing, then r
       exec: async (args, opts) => {
         assert.equal(opts.on, "box");
         if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ source: extractor, digest: "test" }) };
-        if (!args.includes("run")) return { code: 0, stdout: "3" };
+        if (!args.includes("run")) return { code: 0, stdout: "3.15" };
         assert.equal(JSON.parse(args.at(-1)).verifyProject, true);
         if (stale === "replaced pane") f.panes[1].pane = "different";
         return { code: 0, stdout: JSON.stringify({ ok: true, sessionId: stale === "remote session" ? "elsewhere" : entry.sessionId,

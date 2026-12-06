@@ -1,6 +1,6 @@
 import { piFooterRule } from "./model-picker.js";
-import { parseTerminalOutput } from "./parser.js";
-import { detectFirstClassAgent, foregroundProgram } from "./agent-kind.js";
+import { parseTerminalOutput } from "./terminal-parser.js";
+import { detectFirstClassAgent, foregroundProgram } from "../agents/agent-detect.js";
 import { requestControls, requestIdentity, requestMenu, requestMenuIdentity } from "./terminal-request.js";
 
 const changed = () => new Error("The terminal or prompt changed. Review the refreshed conversation and try again.");

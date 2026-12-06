@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { countPrompt, createPromptReceipt, promptsForSession, withOptimisticPrompts } from "../mods/agent-chat/optimistic.js";
+import { countPrompt, createPromptReceipt, promptsForSession, withOptimisticPrompts } from "../mods/agent-chat/chat/prompt-receipts.js";
 
 test("repeated prompts appear once per send and reconcile with wrapped terminal echoes", () => {
   const msg = { role: "user", text: "Please continue" };

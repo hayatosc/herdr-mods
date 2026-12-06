@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTerminalOutput, reconcileLiveControls } from "../mods/agent-chat/parser.js";
-import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/terminal-action.js";
-import { requestControls, requestIdentity } from "../mods/agent-chat/terminal-request.js";
+import { parseTerminalOutput, reconcileLiveControls } from "../mods/agent-chat/screen/terminal-parser.js";
+import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
+import { requestControls, requestIdentity } from "../mods/agent-chat/screen/terminal-request.js";
 
 const parse = (raw, agentKey, status = "idle") => parseTerminalOutput(raw, {
   agentKey, status, statusKind: status === "blocked" ? "permission" : null,

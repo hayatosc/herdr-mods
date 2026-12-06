@@ -1,0 +1,93 @@
+import { detectFirstClassAgent } from "./agent-detect.js";
+import { launchSessionOptions } from "../launch/launch-options.js";
+import { pythonHelper } from "./python-helper.js";
+import { SESSION_EXTRACTOR_PY } from "./session-extractor.js";
+
+export { detectFirstClassAgent };
+
+const runPython = pythonHelper("sessions", SESSION_EXTRACTOR_PY, 8000);
+
+// Herdr transports the request as a single command-line argument. Never pass
+// the full screen: 32 normalized fragments of at most 80 UTF-16 units leave
+// room for metadata even after JSON quoting on Windows.
+export function piScreenSamples(text, opts = {}) {
+  const normalize = line => line.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").slice(0, 80)
+    .replace(/[\uD800-\uDBFF]$/, "");
+  const unique = new Set();
+  let source = text || "";
+  if (opts.spread) {
+    let bannerIdx = -1;
+    for (const m of source.matchAll(/(?:^|\n)\s*pi v\d/gi)) {
+      bannerIdx = m.index + (m[0].startsWith("\n") ? 1 : 0);
+    }
+    if (bannerIdx >= 0) source = source.slice(bannerIdx);
+    source = source.slice(-65536);
+  } else {
+    source = source.slice(-32768);
+  }
+  const lines = source.split("\n");
+  const bottomLimit = opts.spread ? 16 : 32;
+  let i = lines.length - 1;
+  for (; i >= 0 && unique.size < bottomLimit; i--) {
+    const sample = normalize(lines[i]);
+    if (sample.length >= 18) unique.add(sample);
+  }
+  if (opts.spread && i >= 0) {
+    const above = [];
+    for (; i >= 0; i--) {
+      const sample = normalize(lines[i]);
+      if (sample.length >= 18 && !unique.has(sample)) above.push(sample);
+    }
+    const want = Math.min(32 - unique.size, above.length);
+    for (let k = 0; k < want; k++) {
+      const idx = want === 1 ? 0 : Math.floor((k * (above.length - 1)) / (want - 1));
+      unique.add(above[idx]);
+    }
+  }
+  return [...unique];
+}
+
+/** Fetches structured session history on the terminal's own machine. */
+export async function fetchAgentSession(target, opts = {}) {
+  const agent = opts.agent ?? detectFirstClassAgent(target, opts.termMeta);
+  if (!agent) return { ok: false, error: "not a first-class agent" };
+
+  const machine = target?.address?.includes("/") ? target.address.split("/")[0] : null;
+  const payload = {
+    agent,
+    cwd: opts.cwd || target?.cwd || "",
+    pid: opts.pid ?? null,
+    conversationHint: opts.conversationHint ?? null,
+    fingerprint: opts.fingerprint ?? [],
+    piScreen: agent === "pi" ? piScreenSamples(opts.screenText, { spread: Boolean(opts.spreadPiScreen) }) : undefined,
+    ...launchSessionOptions(agent, opts.termMeta?.fgArgv),
+    piLaunchCwd: agent === "pi" ? opts.termMeta?.launchCwd : undefined,
+    copilotLaunchCwd: agent === "copilot" ? opts.termMeta?.launchCwd : undefined,
+    selectedSessionId: opts.selectedSessionId ?? null,
+    lastResolvedSession: opts.lastResolvedSession ?? null,
+    progressSource: agent === "pi" ? opts.progressSource : undefined,
+    progressRev: agent === "pi" ? opts.progressRev : undefined,
+    prevRev: opts.prevRev ?? null,
+    prevSessionId: opts.prevSessionId ?? null,
+    prevSessionPath: opts.prevSessionPath ?? null,
+    keepPrevOnStreaming: opts.keepPrevOnStreaming ? true : undefined,
+    allowDelta: opts.allowDelta ? true : undefined,
+    maxTurns: opts.maxTurns ?? 40,
+    searchHistory: opts.searchHistory,
+    outputPage: opts.outputPage,
+    verifyProject: opts.verifyProject || undefined,
+    createdMs: opts.createdMs ?? null,
+    resetAt: opts.resetAt ?? null,
+    clearedSessions: opts.clearedSessions ?? [],
+  };
+
+  try {
+    const res = await runPython(payload, machine);
+    if (res.code !== 0) {
+      return { ok: false, error: (res.stderr || res.stdout || `python exited ${res.code}`).trim() };
+    }
+    return JSON.parse(res.stdout);
+  } catch (e) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { launchProject, resumeLaunch } from "../mods/agent-chat/launch-project.js";
+import { launchProject, resumeLaunch } from "../mods/agent-chat/launch/launch-target.js";
 
 const spaces = [
   { id: "here", active: true, folder: "/local", tabs: [{ id: "tab", active: true }] },

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { loadNativeView } from "./native-view.mjs";
-import { parseTerminalOutput } from "../mods/agent-chat/parser.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 import test from "node:test";
 
 // Exercise the native view's real init and nested header. Herdr's check
@@ -38,7 +38,7 @@ const host = `
 const Chat = await loadNativeView(ui + host);
 
 test("saved output paging keeps its focused controls and copies only the verified page", async t => {
-  const source = (await readFile(new URL("../mods/agent-chat/session.js", import.meta.url), "utf8"))
+  const source = (await readFile(new URL("../mods/agent-chat/agents/session-extractor.js", import.meta.url), "utf8"))
     .replace(/\r\n/g, "\n").split("const SESSION_EXTRACTOR_PY = String.raw`")[1].split("`;")[0];
   globalThis.drawn = new Map();
   globalThis.testNativeButtons = new Set();
@@ -46,7 +46,7 @@ test("saved output paging keeps its focused controls and copies only the verifie
   let resolveRun, requested, signal;
   globalThis.outputTestExec = async (_bin, args, options) => {
     assert.equal(options.on, "output-test");
-    if (args.includes("import sys; print(sys.version_info.major)")) return { code: 0, stdout: "3" };
+    if (args.some(arg => arg.includes("sys.version_info"))) return { code: 0, stdout: "3.15" };
     if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ source, digest: "test-digest" }) };
     assert.ok(args.includes("run"));
     requested = JSON.parse(args.at(-1)).outputPage;
@@ -100,8 +100,8 @@ test("saved output paging keeps its focused controls and copies only the verifie
 });
 
 test("review file, commit and quote rows support native keyboard activation and range selection", async t => {
-  const { WorkspaceReview } = await import("../mods/agent-chat/review.js");
-  const { parsePatch } = await import("../mods/agent-chat/review-data.js");
+  const { WorkspaceReview } = await import("../mods/agent-chat/review/review-view.js");
+  const { parsePatch } = await import("../mods/agent-chat/review/review-data.js");
   const review = Object.create(WorkspaceReview.prototype);
   review.filter = { value: () => "" };
   const file = { path: "a.txt", scopes: ["Working tree"] };
@@ -143,7 +143,7 @@ test("review file, commit and quote rows support native keyboard activation and 
 });
 
 test("OpenCode and Antigravity advertise their native command names", async () => {
-  const { getStaticCommands } = await import("../mods/agent-chat/commands.js");
+  const { getStaticCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
   const names = agent => getStaticCommands(agent).map(item => item.dispatch);
   assert.ok(names("opencode").includes("/agents") && names("opencode").includes("/skills"));
   for (const stale of ["/agent", "/share"]) assert.ok(!names("opencode").includes(stale));
@@ -180,7 +180,7 @@ test("a Node-hosted Grok tab snapshots both its native executable identity and i
 });
 
 test("Copilot lists its session model command and its permission buttons announce consequences", async () => {
-  const { discoverAgentCommands } = await import("../mods/agent-chat/commands.js");
+  const { discoverAgentCommands } = await import("../mods/agent-chat/slash/slash-discovery.js");
   const active = { address: "t1", app: "copilot", status: "idle", program: { key: "copilot", agent: true } };
   const { items } = await discoverAgentCommands(active, { agent: "copilot" });
   assert.deepEqual(items.filter(i => i.mode !== "passthrough").map(i => [i.name, i.mode]), [["/model", "interactive"], ["/permissions", "interactive"],
@@ -486,7 +486,7 @@ test("a pending write cannot follow a different session resumed in the same CLI 
 });
 
 test("direct native slash commands are recognized only in their own CLI and at the command head", async () => {
-  const { getStaticCommands, matchArmedCommand, filterCommands } = await import("../mods/agent-chat/commands.js");
+  const { getStaticCommands, matchArmedCommand, filterCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
   for (const [name, head] of [["grok", "/rewind"], ["copilot", "/fleet"], ["pi", "/share"], ["codex", "/archive"]]) {
     const items = getStaticCommands(name);
     assert.equal(filterCommands(items, { query: head.slice(1) })[0].dispatch, head);
@@ -524,7 +524,8 @@ test("a stale slash suggestion cannot replace the draft of another chat or a res
 });
 
 test("Claude launched with slash commands disabled keeps /model literal and offers no model button", async () => {
-  const { discoverAgentCommands, slashCommandsDisabled } = await import("../mods/agent-chat/commands.js");
+  const { discoverAgentCommands } = await import("../mods/agent-chat/slash/slash-discovery.js");
+  const { slashCommandsDisabled } = await import("../mods/agent-chat/slash/slash-catalog.js");
   const argv = ["claude", "--strict-mcp-config", "--disable-slash-commands"];
   const target = { address: "t1", processId: 31, app: "claude", status: "idle", foregroundArgv: argv };
   const view = new Chat();
@@ -597,26 +598,50 @@ test("removing a slash command keeps its arguments and cannot edit a replaced ag
   assert.equal(value, "日本語の下書き");
 });
 
-test("model choices stay beside the composer when reading earlier messages in every supported harness", () => {
+test("every picker harness hands its menu to the composer", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}) });
   const active = { address: "test/t1", status: "idle", app: "pi" };
-  let excluded, shown;
+  let shown;
   Object.assign(view, {
     currentAddress: active.address, stickToBottom: false, resolveActiveTarget: () => ({ active }),
     syncHarness: () => false, isConversationTarget: () => true, showLauncher: () => false, isChatShown: () => false,
-    maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, renderHeader() {}, renderComposer() {},
-    renderMessages(_t, _active, _entry, pinned) { excluded = pinned; },
-    renderPickerCard(_t, _active, picker) { shown = picker; },
+    maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, renderHeader() {}, renderMessages() {},
+    renderComposer(_t, _active, entry) { shown = entry?.termParsed?.meta?.picker ?? null; },
   });
-  for (const kind of ["pi", "claude", "codex", "antigravity", "opencode", "copilot-model", "grok-model", "pi-choice"]) {
+  for (const kind of ["pi", "claude", "codex", "antigravity", "opencode", "copilot-model", "grok-model", "pi-choice", "terminal-only"]) {
     const picker = { kind, options: [], selectedOptionIdx: -1 };
     view.cache.set(active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
     shown = null;
     view.render({ notify() {} });
-    assert.equal(shown, kind === "pi-choice" ? null : picker, kind);
-    assert.equal(excluded, shown, kind);
+    assert.equal(shown, picker, kind);
   }
+});
+
+test("the composer stays visible while a native picker is open", t => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}) });
+  const active = { address: "test/t1", app: "pi", processId: 31, status: "idle" };
+  const cx = { notify() {} };
+  view.currentAddress = active.address;
+  view.resolveActiveTarget = () => ({ active });
+  view.isChatShown = () => true;
+  view.composer = { value: () => "/model", selected_range: () => ({ start: 6, end: 6 }) };
+  globalThis.drawn = new Map();
+  t.after(() => { delete globalThis.drawn; });
+  const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "" };
+  const pickerEntry = { termParsed: { meta: { picker, approvalLines: [] } } };
+  view.cache.set(active.address, pickerEntry);
+  let card = null;
+  view.renderPickerCard = (_t, _active, shownPicker) => { card = shownPicker; };
+  view.renderComposer({}, active, pickerEntry, cx);
+  assert.ok(drawn.has("attach-files"));
+  assert.equal(card, picker);
+  const blockedEntry = { termParsed: { meta: { approvalKind: "permission", approvalLines: ["Allow this command?"] } } };
+  view.cache.set(active.address, blockedEntry);
+  drawn.clear();
+  view.renderComposer({}, active, blockedEntry, cx);
+  assert.equal(drawn.has("attach-files"), false);
 });
 
 test("clearing through the model card updates the native search even when set_value emits no change", async t => {
@@ -658,7 +683,7 @@ test("clearing through the model card updates the native search even when set_va
 });
 
 test("the native reasoning command wins over compatibility spellings and unrelated visibility toggles", async () => {
-  const { getStaticCommands, matchArmedCommand, filterCommands } = await import("../mods/agent-chat/commands.js");
+  const { getStaticCommands, matchArmedCommand, filterCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
   for (const [agent, alias, native] of [["pi", "/effort", "/thinking"], ["claude", "/thinking", "/effort"]]) {
     const items = getStaticCommands(agent);
     assert.equal(matchArmedCommand(alias + " high", items).nativeCommand, native);
@@ -670,4 +695,26 @@ test("the native reasoning command wins over compatibility spellings and unrelat
   for (const head of ["/thinking", "/effort", "/variants"]) {
     assert.equal(matchArmedCommand(head, getStaticCommands("opencode")).mode, "interactive");
   }
+});
+
+test("escape reaches the picker card while its search field holds focus", async () => {
+  const source = await readFile(new URL("../mods/agent-chat/main.js", import.meta.url), "utf8");
+  assert.match(source, /keystroke: "escape", action: "agent-chat-dismiss-picker", context: "AgentChatPicker > Input"/);
+  assert.equal(source.match(/\.key_context\("AgentChatPicker"\)/g).length, 2);
+  assert.equal(source.match(/\.on_action\("agent-chat-dismiss-picker"/g).length, 2);
+});
+
+test("dismissing the picker sends escape only when the card offers a cancel", () => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}) });
+  const active = { address: "test/t1", app: "pi", processId: 41, status: "blocked" };
+  const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "", cancelLabel: "Cancel" };
+  view.cache.set(active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
+  const sent = [];
+  view.sendQuickApproval = (_cx, request, key) => sent.push([request.address, key]);
+  assert.equal(view.dismissPicker(active, {}), true);
+  assert.deepEqual(sent, [["test/t1", "escape"]]);
+  view.cache.set(active.address, { termParsed: { meta: { picker: { ...picker, cancelLabel: null }, approvalLines: [] } } });
+  assert.equal(view.dismissPicker(active, {}), false);
+  assert.equal(sent.length, 1);
 });

@@ -108,7 +108,36 @@ if action == "run-file":
 else:
     request = args[1]
 sys.argv = [str(script), request]
-exec(compile(data, str(script), "exec"), {"__name__": "__main__", "__file__": str(script)})
+code = None
+if os.name == "posix":
+    import importlib.util, marshal
+    state = Path.home() / ".herdr-agent-chat-state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    validate(state.lstat(), stat.S_ISDIR)
+    tag = hashlib.sha256((args[0] + ":" + sys.version + ":").encode() + importlib.util.MAGIC_NUMBER).digest()
+    bc = state / (key + ".bc")
+    try:
+        raw = contents(bc)
+        if len(raw) > 64 and raw[:32] == tag and hashlib.sha256(tag + raw[64:]).digest() == raw[32:64]:
+            code = marshal.loads(raw[64:])
+    except Exception:
+        code = None
+    if code is None:
+        code = compile(data, str(script), "exec")
+        body = marshal.dumps(code)
+        fd, tmp = tempfile.mkstemp(prefix=key + "-", suffix=".bc.part", dir=state)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(tag + hashlib.sha256(tag + body).digest() + body)
+            os.replace(tmp, bc)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+if code is None:
+    code = compile(data, str(script), "exec")
+exec(code, {"__name__": "__main__", "__file__": str(script)})
 `;
 
 const interpreters = new Map();
@@ -152,24 +181,36 @@ function uploadChunks(source, key) {
 }
 
 async function findPython(machine) {
-  let reason = "Python 3 is unavailable";
-  for (const bin of ["/usr/bin/python3", "python3", "python"]) {
+  let reason = "";
+  const candidates = [
+    { bin: "/usr/bin/python3", args: [] },
+    // Windows' python3 Store alias can open the Store. The launcher selects an
+    // already installed interpreter and is tried before the alias.
+    { bin: "py", args: ["-3"] },
+    { bin: "python3", args: [] },
+    { bin: "python", args: [] },
+  ];
+  for (const candidate of candidates) {
     try {
-      const res = await exec(bin, ["-I", "-c", "import sys; print(sys.version_info.major)"], { on: machine, timeout: 6000 });
-      if (res.code === 0 && res.stdout.trim() === "3") return bin;
-      reason = res.stderr || reason;
+      const res = await exec(candidate.bin, [...candidate.args, "-I", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], { on: machine, timeout: 6000 });
+      const version = res.stdout.trim();
+      const [major, minor] = version.split(".").map(Number);
+      if (res.code === 0 && major === 3 && minor >= 9) return candidate;
+      reason = res.code === 0 ? `Python ${version || "unknown"} is too old` : (res.stderr || res.stdout || "not found").trim();
     } catch (e) {
-      reason = String(e?.message ?? e);
+      reason = String(e?.message ?? e).trim();
     }
   }
-  throw new Error(reason);
+  const detail = reason ? ` Last error: ${reason.split("\n")[0].slice(0, 160)}` : "";
+  throw new Error(`Python 3.9 or newer is required on ${machine ?? "the terminal machine"} for transcript history and command discovery. Install or upgrade python3 there and retry.${detail}`);
 }
 
 async function python(machine, args, timeout) {
   if (!interpreters.has(machine)) interpreters.set(machine, findPython(machine));
   const probe = interpreters.get(machine);
   try {
-    return await exec(await probe, ["-I", "-B", "-X", "utf8", ...args], { on: machine, timeout });
+    const found = await probe;
+    return await exec(found.bin, [...found.args, "-I", "-B", "-X", "utf8", ...args], { on: machine, timeout });
   } catch (e) {
     if (interpreters.get(machine) === probe) interpreters.delete(machine);
     throw e;

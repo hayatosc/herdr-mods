@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadNativeView } from "./native-view.mjs";
-import { ComposerState } from "../mods/agent-chat/composer-state.js";
-import { parseTerminalOutput } from "../mods/agent-chat/parser.js";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 
 const Chat = await loadNativeView(`
   export class View {}
@@ -16,7 +16,7 @@ const Chat = await loadNativeView(`
     knownAgents, theme, closeOverlay, nextCommand;
   export const window = () => globalThis.fixture.window ?? { active: true };
 `);
-const { ChatLauncher } = await import("../mods/agent-chat/launcher.js");
+const { ChatLauncher } = await import("../mods/agent-chat/launch/launcher-view.js");
 
 test("the launcher prefers the project's selected agent and resumes without sending or clearing its new-chat draft", () => {
   const actions = [];

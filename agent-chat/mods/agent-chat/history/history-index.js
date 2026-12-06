@@ -1,4 +1,4 @@
-import { foregroundProgram } from "./agent-kind.js";
+import { foregroundProgram } from "../agents/agent-detect.js";
 
 // Find returns every occurrence in each loaded message, newest message first. Keep the original
 // Markdown offsets so a caller can reveal a match inside an expanded block.

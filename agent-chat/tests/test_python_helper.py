@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 
-MODULE = (Path(__file__).resolve().parents[1] / "mods/agent-chat/python-helper.js").read_text("utf8")
+MODULE = (Path(__file__).resolve().parents[1] / "mods/agent-chat/agents/python-helper.js").read_text("utf8")
 
 
 def embedded(name):

@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 from uuid import uuid4
 
-SOURCE = (Path(__file__).resolve().parents[1] / "mods/agent-chat/session.js").read_text(encoding="utf8")
+SOURCE = (Path(__file__).resolve().parents[1] / "mods/agent-chat/agents/session-extractor.js").read_text(encoding="utf8")
 EXTRACTOR = SOURCE.split("const SESSION_EXTRACTOR_PY = String.raw`", 1)[1].split("\n`;", 1)[0]
 
 
@@ -1143,6 +1144,480 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.extract("pi", piSessionArgs=args, createdMs=100000)["sessionId"], found.name)
         self.pi_file("specific-other.jsonl", [])
         self.assertTrue(self.extract("pi", piSessionArgs=args)["noSession"])
+
+    def _clear_state_dir(self):
+        shutil.rmtree(self.home / ".herdr-agent-chat-state", ignore_errors=True)
+
+    def _assert_cold_parity(self, agent, actual, **opts):
+        self.assertTrue(actual.get("ok"), actual)
+        self._clear_state_dir()
+        cold = self.extract(agent, **opts)
+        self.assertTrue(cold.get("ok"), cold)
+        for key in ("sessionId", "messages", "model", "context", "title", "hasEarlier", "firstUser"):
+            self.assertEqual(actual.get(key), cold.get(key), f"{agent} mismatch on {key}")
+        return cold
+
+    def test_incremental_streaming_parity_across_agents(self):
+        # Claude
+        cid = str(uuid4())
+        cpath = self.home / ".claude/projects/-repo" / f"{cid}.jsonl"
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        c_chunks = [
+            [{"type": "user", "uuid": "u1", "message": {"content": "First prompt"}}],
+            [{"type": "assistant", "uuid": "a1", "message": {"model": "claude-sonnet", "content": [
+                {"type": "thinking", "thinking": "Inspecting"},
+                {"type": "tool_use", "id": "call-1", "name": "Read", "input": {"path": "a.py"}}]}}],
+            [{"type": "user", "uuid": "u2", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "call-1", "content": "print(1)"}]}},
+             {"type": "assistant", "uuid": "a2", "message": {"model": "claude-sonnet", "content": [
+                {"type": "text", "text": "Done reading."}]}},
+             {"type": "cost-state", "totalCostUSD": 0.123}],
+            [{"type": "user", "uuid": "u3", "message": {"content": "Second prompt"}},
+             {"type": "assistant", "uuid": "a3", "message": {"model": "claude-sonnet", "content": [
+                {"type": "text", "text": "Second reply."}]}}],
+        ]
+        prev = {}
+        for rows in c_chunks:
+            with cpath.open("a", encoding="utf8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+            prev = self.extract("claude", selectedSessionId=cid, prevRev=prev.get("rev"), prevSessionPath=prev.get("sessionPath"))
+        self._assert_cold_parity("claude", prev, selectedSessionId=cid)
+
+        # Codex (including open user_message -> response_item dedupe across chunks)
+        xid = str(uuid4())
+        xpath = self.home / ".codex/sessions/2026/12/06" / f"rollout-test-{xid}.jsonl"
+        xpath.parent.mkdir(parents=True, exist_ok=True)
+        x_chunks = [
+            [{"type": "session_meta", "payload": {"id": xid, "cwd": "/repo", "source": "cli"}},
+             {"type": "event_msg", "payload": {"type": "user_message", "message": "Check codex"}}],
+            [{"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check codex"}]}},
+             {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+             {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"text": "Checking"}]}},
+             {"type": "response_item", "payload": {"type": "function_call", "call_id": "xc1", "name": "shell", "arguments": '{"cmd":"ls"}'}}],
+            [{"type": "response_item", "payload": {"type": "function_call_output", "call_id": "xc1", "output": "ok"}},
+             {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checked."}]}},
+             {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 5000}}}}],
+            [{"type": "event_msg", "payload": {"type": "user_message", "message": "Next step"}},
+             {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All good."}]}}],
+        ]
+        prev = {}
+        for rows in x_chunks:
+            with xpath.open("a", encoding="utf8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+            prev = self.extract("codex", selectedSessionId=xpath.name, prevRev=prev.get("rev"), prevSessionPath=prev.get("sessionPath"))
+        self._assert_cold_parity("codex", prev, selectedSessionId=xpath.name)
+
+        # Antigravity
+        aid = str(uuid4())
+        apath = self.home / ".gemini/antigravity-cli/brain" / aid / ".system_generated/logs/transcript.jsonl"
+        apath.parent.mkdir(parents=True, exist_ok=True)
+        a_chunks = [
+            [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>Hi agy</USER_REQUEST>"}],
+            [{"type": "PLANNER_RESPONSE", "model": "gemini-4", "thinking": "Plan", "input_tokens": 2000, "output_tokens": 50,
+              "tool_calls": [{"name": "read_file", "args": {"Path": "x"}}]}],
+            [{"type": "READ_FILE", "status": "DONE", "content": "file body"},
+             {"type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "Finished."}],
+            [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>Follow up</USER_REQUEST>"},
+             {"type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "Done."}],
+        ]
+        prev = {}
+        for rows in a_chunks:
+            with apath.open("a", encoding="utf8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+            prev = self.extract("antigravity", selectedSessionId=aid, prevRev=prev.get("rev"), prevSessionPath=prev.get("sessionPath"))
+        self._assert_cold_parity("antigravity", prev, selectedSessionId=aid)
+
+        # Copilot
+        cop_id = str(uuid4())
+        cop_dir = self.copilot_log(cop_id, [])
+        cop_path = cop_dir / "events.jsonl"
+        cop_chunks = [
+            [{"id": "1", "type": "user.message", "data": {"content": "Hi copilot"}}],
+            [{"id": "2", "type": "assistant.message", "data": {"model": "gpt-5", "reasoningText": "Thinking",
+              "toolRequests": [{"toolCallId": "tc1", "name": "view", "arguments": {"path": "a.txt"}}]}}],
+            [{"id": "3", "type": "tool.execution_complete", "data": {"toolCallId": "tc1", "success": True, "result": {"content": "abc"}}},
+             {"id": "4", "type": "assistant.message", "data": {"content": "Read it."}}],
+        ]
+        prev = {}
+        for rows in cop_chunks:
+            with cop_path.open("a", encoding="utf8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+            prev = self.extract("copilot", selectedSessionId=cop_id, prevRev=prev.get("rev"), prevSessionPath=prev.get("sessionPath"))
+        self._assert_cold_parity("copilot", prev, selectedSessionId=cop_id)
+
+        # Grok (streaming user_message_chunk across chunks)
+        gid = str(uuid4())
+        gdir = self.home / ".grok/sessions/proj" / gid
+        gdir.mkdir(parents=True, exist_ok=True)
+        (gdir / "summary.json").write_text(json.dumps({"info": {"id": gid}, "current_model_id": "grok-4"}))
+        gpath = gdir / "updates.jsonl"
+        g_chunks = [
+            [{"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Hello "}, "_meta": {"promptIndex": 0}}}}],
+            [{"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Grok"}, "_meta": {"promptIndex": 0}}}},
+             {"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Hmm"}}}},
+             {"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "tool_call", "toolCallId": "gt1", "title": "Read", "kind": "read"}}}],
+            [{"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "gt1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "data"}}]}}},
+             {"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Answer."}}}}],
+        ]
+        prev = {}
+        for rows in g_chunks:
+            with gpath.open("a", encoding="utf8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+            prev = self.extract("grok", launchSessionId=gid, prevRev=prev.get("rev"), prevSessionPath=prev.get("sessionPath"))
+        self._assert_cold_parity("grok", prev, launchSessionId=gid)
+
+        # Pi
+        ppath = self.pi_file("stream.jsonl", [
+            {"id": "n1", "parentId": None, "type": "message", "message": {"role": "user", "content": "Hi pi"}},
+        ])
+        prev = self.extract("pi", selectedSessionId=ppath.name)
+        pi_chunks = [
+            [{"id": "n2", "parentId": "n1", "type": "message", "message": {"role": "assistant", "model": "pi-m", "content": [
+                {"type": "toolCall", "id": "pt1", "name": "read", "arguments": {"path": "x"}}]}}],
+            [{"id": "n3", "parentId": "n2", "type": "message", "message": {"role": "toolResult", "toolCallId": "pt1", "content": "ok"}},
+             {"id": "n4", "parentId": "n3", "type": "message", "message": {"role": "assistant", "model": "pi-m", "content": [
+                {"type": "text", "text": "Pi done."}]}}],
+        ]
+        for rows in pi_chunks:
+            with ppath.open("a", encoding="utf8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+            prev = self.extract("pi", selectedSessionId=ppath.name, prevRev=prev.get("rev"), prevSessionPath=prev.get("sessionPath"))
+        self._assert_cold_parity("pi", prev, selectedSessionId=ppath.name)
+
+    def test_incremental_fallbacks_and_rewrites_keep_exact_parity(self):
+        # 1. Codex rollback after checkpoint
+        xid = str(uuid4())
+        xpath = self.rollout(xid, "Turn 1")
+        with xpath.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Reply 1"}]}}) + "\n")
+            f.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Turn 2"}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Reply 2"}]}}) + "\n")
+        p1 = self.extract("codex", selectedSessionId=xpath.name)
+        with xpath.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"type": "event_msg", "payload": {"type": "thread_rolled_back", "num_turns": 1}}) + "\n")
+        p2 = self.extract("codex", selectedSessionId=xpath.name, prevRev=p1["rev"], prevSessionPath=p1["sessionPath"])
+        self.assertEqual([m.get("text") for m in p2["messages"] if m["role"] == "user"], ["Turn 1"])
+        self._assert_cold_parity("codex", p2, selectedSessionId=xpath.name)
+
+        # 2. Pi branch switch (parentId jumps back)
+        ppath = self.pi_file("branch.jsonl", [
+            {"id": "u1", "parentId": None, "type": "message", "message": {"role": "user", "content": "Root"}},
+            {"id": "a1", "parentId": "u1", "type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old branch"}]}},
+        ])
+        b1 = self.extract("pi", selectedSessionId=ppath.name)
+        with ppath.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"id": "a2", "parentId": "u1", "type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "New branch"}]}}) + "\n")
+        b2 = self.extract("pi", selectedSessionId=ppath.name, prevRev=b1["rev"], prevSessionPath=b1["sessionPath"])
+        self._assert_cold_parity("pi", b2, selectedSessionId=ppath.name)
+
+        # 3. Grok rewind_marker + in-place rewrite
+        gid = str(uuid4())
+        gdir = self.home / ".grok/sessions/proj" / gid
+        gdir.mkdir(parents=True, exist_ok=True)
+        (gdir / "summary.json").write_text(json.dumps({"info": {"id": gid}, "current_model_id": "grok-4"}))
+        gpath = gdir / "updates.jsonl"
+        gpath.write_text(
+            json.dumps({"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "First"}, "_meta": {"promptIndex": 0}}}}) + "\n" +
+            json.dumps({"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "R1"}}}}) + "\n" +
+            json.dumps({"method": "session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Second"}, "_meta": {"promptIndex": 1}}}}) + "\n"
+        )
+        g1 = self.extract("grok", launchSessionId=gid)
+        with gpath.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"method": "_x.ai/session/update", "params": {"sessionId": gid, "update": {"sessionUpdate": "rewind_marker", "target_prompt_index": 1}}}) + "\n")
+        g2 = self.extract("grok", launchSessionId=gid, prevRev=g1["rev"], prevSessionPath=g1["sessionPath"])
+        self._assert_cold_parity("grok", g2, launchSessionId=gid)
+
+        # 4. Out-of-turn tool result referencing earlier finalized turn (pending_older) + file rewrite
+        cid = str(uuid4())
+        cpath = self.home / ".claude/projects/-repo" / f"{cid}.jsonl"
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cpath.write_text(
+            json.dumps({"type": "user", "uuid": "u1", "message": {"content": "Start"}}) + "\n" +
+            json.dumps({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "tool_use", "id": "old-call", "name": "Bash", "input": {"cmd": "echo hi"}}]}}) + "\n" +
+            json.dumps({"type": "user", "uuid": "u2", "message": {"content": "Interrupt"}}) + "\n"
+        )
+        cl1 = self.extract("claude", selectedSessionId=cid)
+        with cpath.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"type": "user", "uuid": "u3", "message": {"content": [{"type": "tool_result", "tool_use_id": "old-call", "content": "hi"}]}}) + "\n")
+        cl2 = self.extract("claude", selectedSessionId=cid, prevRev=cl1["rev"], prevSessionPath=cl1["sessionPath"])
+        self._assert_cold_parity("claude", cl2, selectedSessionId=cid)
+
+        # In-place rewrite of same file
+        cpath.write_text(json.dumps({"type": "user", "uuid": "u-new", "message": {"content": "Rewritten"}}) + "\n")
+        cl3 = self.extract("claude", selectedSessionId=cid, prevRev=cl2["rev"], prevSessionPath=cl2["sessionPath"])
+        self.assertEqual([m["text"] for m in cl3["messages"]], ["Rewritten"])
+
+    def test_allow_delta_wire_protocol_and_sliding_window(self):
+        cid = str(uuid4())
+        cpath = self.home / ".claude/projects/-repo" / f"{cid}.jsonl"
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cpath.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "user", "uuid": "u1", "message": {"content": "Prompt 1"}},
+            {"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "Reply 1"}]}},
+            {"type": "user", "uuid": "u2", "message": {"content": "Prompt 2"}},
+            {"type": "assistant", "uuid": "a2", "message": {"content": [{"type": "text", "text": "Reply 2"}]}},
+        ]))
+        base = self.extract("claude", selectedSessionId=cid, maxTurns=3)
+        self.assertEqual(len(base["messages"]), 3)
+        self.assertTrue(base["hasEarlier"])
+        self.assertIsNotNone(base.get("firstUser"))
+
+        # Append to current assistant turn -> delta updates only the tail message
+        with cpath.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"type": "assistant", "uuid": "a2b", "message": {"content": [{"type": "text", "text": "More detail."}]}}) + "\n")
+        d1 = self.extract("claude", selectedSessionId=cid, maxTurns=3, allowDelta=True,
+                          prevRev=base["rev"], prevSessionId=base["sessionId"], prevSessionPath=base["sessionPath"])
+        self.assertTrue(d1.get("delta"))
+        self.assertEqual(d1["dropHead"], 0)
+        self.assertEqual(d1["keepCount"], 2)
+        self.assertEqual(len(d1["messages"]), 1)
+        merged1 = base["messages"][d1["dropHead"]:d1["dropHead"] + d1["keepCount"]] + d1["messages"]
+        self._assert_cold_parity("claude", {**d1, "messages": merged1, "firstUser": d1.get("firstUser", base["firstUser"])},
+                                 selectedSessionId=cid, maxTurns=3)
+
+        # Append new user + assistant turn -> window slides forward (dropHead > 0)
+        with cpath.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"type": "user", "uuid": "u3", "message": {"content": "Prompt 3"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "uuid": "a3", "message": {"content": [{"type": "text", "text": "Reply 3"}]}}) + "\n")
+        d2 = self.extract("claude", selectedSessionId=cid, maxTurns=3, allowDelta=True,
+                          prevRev=d1["rev"], prevSessionId=d1["sessionId"], prevSessionPath=d1["sessionPath"])
+        self.assertTrue(d2.get("delta"))
+        self.assertGreater(d2["dropHead"], 0)
+        self.assertGreater(d2["keepCount"], 0)
+        merged2 = merged1[d2["dropHead"]:d2["dropHead"] + d2["keepCount"]] + d2["messages"]
+        self._assert_cold_parity("claude", {**d2, "messages": merged2, "firstUser": d2.get("firstUser", base["firstUser"])},
+                                 selectedSessionId=cid, maxTurns=3)
+
+    def test_antigravity_prefers_transcript_full_over_truncated_compact(self):
+        full_md = (
+            "Summary header\n\n"
+            "- **Item 1**: first detail\n"
+            + ("x" * 3000) + "\n\n"
+            "- **Item 2**: `code` after gap\n"
+        )
+        compact_md = "Summary header\n\n- **Item 1**: first detail\n<truncated 2836 bytes>\n- **Item 2**: `code` after gap\n"
+
+        # 1. Both transcript.jsonl and transcript_full.jsonl exist -> prefer transcript_full.jsonl
+        sid1 = str(uuid4())
+        logs1 = self.home / ".gemini/antigravity-cli/brain" / sid1 / ".system_generated/logs"
+        logs1.mkdir(parents=True, exist_ok=True)
+        (logs1 / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>Show full</USER_REQUEST>"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4", "content": compact_md, "truncated_fields": ["content"]},
+        ]), encoding="utf8")
+        (logs1 / "transcript_full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>Show full</USER_REQUEST>"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4", "content": full_md},
+        ]), encoding="utf8")
+        res1 = self.extract("antigravity", selectedSessionId=sid1)
+        self.assertTrue(res1["ok"])
+        self.assertTrue(res1["sessionPath"].endswith("transcript_full.jsonl"))
+        reply1 = res1["messages"][1]["blocks"][0]["text"]
+        self.assertEqual(reply1, full_md.strip())
+        self.assertNotIn("<truncated", reply1)
+
+        # 2. Cached on compact transcript.jsonl upgrades to transcript_full.jsonl with full replacement (no delta)
+        sid2 = str(uuid4())
+        logs2 = self.home / ".gemini/antigravity-cli/brain" / sid2 / ".system_generated/logs"
+        logs2.mkdir(parents=True, exist_ok=True)
+        (logs2 / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>Upgrade check</USER_REQUEST>"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4", "content": compact_md, "truncated_fields": ["content"]},
+        ]), encoding="utf8")
+        (logs2 / "transcript_full.jsonl").write_text("", encoding="utf8")
+        compact_res = self.extract("antigravity", selectedSessionId=sid2, allowDelta=True)
+        self.assertTrue(compact_res["sessionPath"].endswith("transcript.jsonl"))
+        self.assertIn("<truncated", compact_res["messages"][1]["blocks"][0]["text"])
+
+        (logs2 / "transcript_full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>Upgrade check</USER_REQUEST>"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4", "content": full_md},
+        ]), encoding="utf8")
+        upgraded = self.extract(
+            "antigravity", selectedSessionId=sid2, allowDelta=True,
+            prevRev=compact_res["rev"], prevSessionId=compact_res["sessionId"],
+            prevSessionPath=compact_res["sessionPath"],
+        )
+        self.assertTrue(upgraded["ok"])
+        self.assertTrue(upgraded["sessionPath"].endswith("transcript_full.jsonl"))
+        self.assertIsNot(upgraded.get("delta"), True)
+        self.assertEqual(upgraded["messages"][1]["blocks"][0]["text"], full_md.strip())
+
+        # 3. Discovery works when only transcript_full.jsonl exists (without transcript.jsonl)
+        sid3 = str(uuid4())
+        logs3 = self.home / ".gemini/antigravity-cli/brain" / sid3 / ".system_generated/logs"
+        logs3.mkdir(parents=True, exist_ok=True)
+        (logs3 / "transcript_full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>Only full log</USER_REQUEST>"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "Unclipped reply."},
+        ]), encoding="utf8")
+        res3 = self.extract("antigravity", selectedSessionId=sid3)
+        self.assertTrue(res3["ok"])
+        self.assertTrue(res3["sessionPath"].endswith("transcript_full.jsonl"))
+        self.assertEqual(res3["messages"][1]["blocks"][0]["text"], "Unclipped reply.")
+
+    def test_pi_fast_match_and_linear_cold_parse_parity(self):
+        # 1. Multi-file archive with older active session, Japanese/ASCII samples, and sibling ties
+        shared = "Common repository context banner shared across conversations"
+        older = self.pi_file("older-active.jsonl", [
+            {"id": "u1", "parentId": None, "type": "message", "message": {"role": "user", "content": shared}},
+            {"id": "a1", "parentId": "u1", "type": "message", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "これはピエージェントの高速マッチング用の長いテスト文章です12345\nUniqueAsciiWitnessLineForPiMatching12345"}
+            ]}},
+        ])
+        os.utime(older, (1000, 1000))
+        for i in range(12):
+            p = self.pi_file(f"newer-{i}.jsonl", [
+                {"id": "u1", "parentId": None, "type": "message", "message": {"role": "user", "content": shared}},
+                {"id": "a1", "parentId": "u1", "type": "message", "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": f"Newer unrelated session number {i} without witness"}
+                ]}},
+            ])
+            os.utime(p, (2000 + i, 2000 + i))
+
+        jp_sample = "これはピエージェントの高速マッチング用の長いテスト文章です12345"
+        ascii_sample = "uniqueasciiwitnesslineforpimatching12345"
+        found = self.extract("pi", piScreen=[jp_sample, ascii_sample])
+        self.assertTrue(found["ok"])
+        self.assertEqual(found["sessionId"], "older-active.jsonl")
+
+        # Fast witness proof when prevSessionPath points to the active older file + spinner line on screen
+        fast_hit = self.extract(
+            "pi",
+            piScreen=[jp_sample, ascii_sample, "transientstreamingspinnerline999"],
+            prevRev=found["rev"],
+            prevSessionPath=found["sessionPath"],
+        )
+        self.assertTrue(fast_hit["ok"])
+        self.assertTrue(fast_hit["unchanged"])
+        self.assertEqual(fast_hit["sessionId"], "older-active.jsonl")
+
+        # Pure non-ASCII (Japanese) matching
+        jp_only = self.extract("pi", piScreen=[jp_sample])
+        self.assertEqual(jp_only["sessionId"], "older-active.jsonl")
+
+        # Explicit selection switches to any other session
+        resumed = self.extract("pi", selectedSessionId="newer-0.jsonl")
+        self.assertEqual(resumed["sessionId"], "newer-0.jsonl")
+
+        # Sibling duplicating the exact sample must be rejected as ambiguous
+        self.pi_file("duplicate-sibling.jsonl", [
+            {"id": "u1", "parentId": None, "type": "message", "message": {"role": "user", "content": jp_sample}}
+        ])
+        self.assertTrue(self.extract("pi", piScreen=[jp_sample])["noSession"])
+
+        # 2. Single-pass linear cold parse vs branched fallback parse parity + result_text control guard parity
+        self._clear_state_dir()
+        base_rows = [
+            {"id": "m0", "parentId": None, "type": "model_change", "provider": "anthropic", "modelId": "claude-sonnet"},
+            {"id": "u1", "parentId": "m0", "type": "message", "message": {"role": "user", "content": "Run tool checks"}},
+            {"id": "a1", "parentId": "u1", "type": "message", "message": {"role": "assistant", "content": [
+                {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "echo plain"}},
+                {"type": "toolCall", "id": "c2", "name": "bash", "arguments": {"command": "echo ansi"}},
+            ]}},
+            {"id": "t1", "parentId": "a1", "type": "message", "message": {"role": "toolResult", "toolCallId": "c1", "content": [{"type": "text", "text": "line1\r\nline2  \n"}]}},
+            {"id": "t2", "parentId": "t1", "type": "message", "message": {"role": "toolResult", "toolCallId": "c2", "content": [{"type": "text", "text": "\x1b]0;title\x07\x1b[32mgreen ok\x1b[0m\r\nwait\n\x1b[1A\x1b[2Kdone\n"}]}},
+            {"id": "a2", "parentId": "t2", "type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "All done."}]}},
+        ]
+        self.pi_file("linear-v2.jsonl", base_rows)
+        linear_res = self.extract("pi", selectedSessionId="linear-v2.jsonl")
+        self._clear_state_dir()
+        branched_rows = [
+            base_rows[0],
+            {"id": "dead1", "parentId": "m0", "type": "message", "message": {"role": "user", "content": "Abandoned branch prompt"}},
+            *base_rows[1:],
+        ]
+        self.pi_file("branched-v2.jsonl", branched_rows)
+        branched_res = self.extract("pi", selectedSessionId="branched-v2.jsonl")
+        for key in ("messages", "model", "title", "context", "hasEarlier", "firstUser"):
+            self.assertEqual(linear_res.get(key), branched_res.get(key), f"linear vs branched mismatch on {key}")
+        blocks = linear_res["messages"][1]["blocks"]
+        self.assertEqual(blocks[0]["items"][0]["result"]["text"], "line1\nline2")
+        self.assertEqual(blocks[0]["items"][1]["result"]["text"], "green ok\ndone")
+
+        # Linear v1 (no id/parentId fields)
+        self._clear_state_dir()
+        self.pi_file("linear-v1.jsonl", [
+            {"type": "message", "message": {"role": "user", "content": "V1 question"}},
+            {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "V1 answer"}]}},
+        ])
+        v1_res = self.extract("pi", selectedSessionId="linear-v1.jsonl")
+        self.assertTrue(v1_res["ok"])
+        self.assertEqual([m.get("text") or m["blocks"][0]["text"] for m in v1_res["messages"]], ["V1 question", "V1 answer"])
+
+    def test_pi_keeps_prev_session_while_streaming_unpersisted_thought(self):
+        screen_line = "uniquepersistedpivisibleevidence123456"
+        p1 = self.pi_file("active-pi.jsonl", [
+            {"id": "u1", "parentId": None, "type": "message", "message": {"role": "user", "content": "Inspect codebase"}},
+            {"id": "a1", "parentId": "u1", "type": "message", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": screen_line}
+            ]}},
+        ])
+        self.pi_file("sibling-pi.jsonl", [
+            {"id": "u1", "parentId": None, "type": "message", "message": {"role": "user", "content": "Other session"}},
+        ])
+        os.utime(p1, (1000, 1000))
+        confirmed = self.extract("pi", piScreen=[screen_line])
+        self.assertTrue(confirmed["ok"])
+        self.assertEqual(confirmed["sessionId"], "active-pi.jsonl")
+
+        # Streaming thought covers viewport so piScreen has no persisted text -> stays pinned while keepPrevOnStreaming=True
+        thought_screen = [f"unpersistedstreamingthoughtline{i:02d}abcdef" for i in range(16)]
+        pinned = self.extract(
+            "pi",
+            piScreen=thought_screen,
+            prevRev=confirmed["rev"],
+            prevSessionId=confirmed["sessionId"],
+            prevSessionPath=confirmed["sessionPath"],
+            keepPrevOnStreaming=True,
+        )
+        self.assertTrue(pinned["ok"])
+        self.assertTrue(pinned["unchanged"])
+        self.assertEqual(pinned["sessionId"], "active-pi.jsonl")
+
+        # Intermediate tool call + result flushed to file while streaming thought #2 -> incrementally loaded!
+        with p1.open("a", encoding="utf8") as f:
+            for row in [
+                {"id": "a2", "parentId": "a1", "type": "message", "message": {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Long internal reasoning"},
+                    {"type": "toolCall", "id": "tc1", "name": "read", "arguments": {"path": "README.md"}},
+                ]}},
+                {"id": "t1", "parentId": "a2", "type": "message", "message": {"role": "toolResult", "toolCallId": "tc1", "content": [
+                    {"type": "text", "text": "readme body"}
+                ]}},
+            ]:
+                f.write(json.dumps(row) + "\n")
+        flushed = self.extract(
+            "pi",
+            piScreen=[f"secondunpersistedthoughtline{i:02d}xyz123" for i in range(16)],
+            prevRev=pinned["rev"],
+            prevSessionId=pinned["sessionId"],
+            prevSessionPath=pinned["sessionPath"],
+            keepPrevOnStreaming=True,
+        )
+        self.assertTrue(flushed["ok"])
+        self.assertFalse(flushed["unchanged"])
+        self.assertEqual(flushed["sessionId"], "active-pi.jsonl")
+        self.assertEqual(len(flushed["messages"]), 2)
+        self.assertEqual(flushed["messages"][1]["blocks"][-1]["items"][0]["kind"], "thinking")
+        self.assertEqual(flushed["messages"][1]["blocks"][-1]["items"][1]["result"]["text"], "readme body")
+
+        # Once idle (keepPrevOnStreaming=False) with non-matching screen (e.g. /new), noSession is reported cleanly.
+        idle_miss = self.extract(
+            "pi",
+            piScreen=thought_screen,
+            prevRev=flushed["rev"],
+            prevSessionId=flushed["sessionId"],
+            prevSessionPath=flushed["sessionPath"],
+            keepPrevOnStreaming=False,
+        )
+        self.assertTrue(idle_miss.get("noSession"))
 
 
 if __name__ == "__main__":

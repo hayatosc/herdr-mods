@@ -7,7 +7,7 @@ import test from "node:test";
 import {
   READ_GIT, STATUS_ARGS, LOG_ARGS, changeLabel, commitParent, diffArgs, parseChanges,
   parsePatch, quoteHunk, recentCommits, revisionDiff, revisionFiles,
-} from "../mods/agent-chat/review-data.js";
+} from "../mods/agent-chat/review/review-data.js";
 
 function workingTree(t) {
   const cwd = mkdtempSync(join(tmpdir(), "herdr-review-"));

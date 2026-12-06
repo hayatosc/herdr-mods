@@ -6,3 +6,4 @@ node_modules/
 # Python test artifacts
 __pycache__/
 *.pyc
+.venv/

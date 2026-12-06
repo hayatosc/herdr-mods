@@ -13,7 +13,7 @@ mise run check agent-chat
 
 In Herdr's command palette, choose **Agent Chat: Switch to Chat layout**. Shells and other terminal programs keep their native view and keyboard input. Selecting a running agent opens its conversation. Use **Terminal** to keep that agent in its terminal view, and **Chat** to switch back.
 
-For remote workspaces, install the harness on the machine that runs the terminal. The structured transcript reader and custom command discovery use Python 3 there. Reading compressed Codex history requires Python 3.14 or later, or the `zstd` executable. Git file completion uses the target machine’s Git installation. For `@` file completion outside a Git repository, install ripgrep (`rg`) there as well. Rerun `install-layout` after updating. It preserves a locally modified layout and prints the two paths for comparison.
+For remote workspaces, install the harness on the machine that runs the terminal. The structured transcript reader and custom command discovery use Python 3.9 or newer there; without it the chat falls back to the terminal screen. Reading compressed Codex history requires Python 3.14 or later, or the `zstd` executable. Git file completion uses the target machine’s Git installation. For `@` file completion outside a Git repository, install ripgrep (`rg`) there as well. Rerun `install-layout` after updating. It preserves a locally modified layout and prints the two paths for comparison.
 
 ## In a conversation
 
@@ -26,16 +26,20 @@ For remote workspaces, install the harness on the machine that runs the terminal
 
 ## How to rebuild it
 
-The companion layout wraps Herdr's active terminal in a stack and retains the native Spaces, Agents and Files views. The main chat view and the floating terminal switch are two instances of the same mod. The chat follows Herdr's machine-qualified terminal addresses and handles input with `hc`.
+The companion layout wraps Herdr's active terminal in a stack and retains the native Spaces, Agents and Files views. The main chat view and the floating terminal switch are two instances of the same mod. The chat follows Herdr's machine-qualified terminal addresses and handles input with `hc`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map and naming rules.
 
-`session.js` reads Claude Code, Codex, Antigravity, OpenCode, Pi, GitHub Copilot CLI and Grok CLI transcripts on the target machine. The standard-library Python helpers are installed in that account's private `~/.herdr-agent-chat-cache/` directory. `parser.js` reads the terminal screen for live state, prompts and fallback conversation content. Available metadata depends on the harness and its session format. Transcript revisions avoid rebuilding unchanged messages. The first page of structured history contains up to 40 messages. The mod uses GPUI widgets and the current Herdr theme throughout.
+`agents/session.js` reads Claude Code, Codex, Antigravity, OpenCode, Pi, GitHub Copilot CLI and Grok CLI transcripts on the target machine. The standard-library Python helpers are installed in that account's private `~/.herdr-agent-chat-cache/` directory. `screen/terminal-parser.js` reads the terminal screen for live state, prompts and fallback conversation content. Available metadata depends on the harness and its session format. Transcript revisions avoid rebuilding unchanged messages. The first page of structured history contains up to 40 messages. The mod uses GPUI widgets and the current Herdr theme throughout.
 
 ## Verify
 
 Run from the repository root in Linux or WSL:
 
 ```sh
-node --test agent-chat/tests/*.test.mjs
-python3 -B -m unittest discover -s agent-chat/tests
+mise run test
 mise run check agent-chat
 ```
+
+`mise run test` runs the Node tests (`node --test agent-chat/tests/*.test.mjs`) and the
+Python tests (`uv run python -B -m unittest discover -s agent-chat/tests`) with the tool
+versions pinned in `mise.toml`. The Python suite uses the project `.venv`, which uv creates
+on demand from the mise-managed interpreter.

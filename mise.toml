@@ -1,7 +1,17 @@
 [tools]
+node = "24.21"
+python = "3.15"
+uv = "0.13.10"
 shellcheck = "0.11.0"
 watchexec = "2.8.0"
 
 [tasks.lint]
 description = "Shellcheck the task scripts"
 run = "shellcheck -x mise-tasks/* scripts/*.sh"
+
+[tasks.test]
+description = "Run the mod tests (Node + Python)"
+run = [
+  "node --test agent-chat/tests/*.test.mjs",
+  "uv run --locked -- python -B -m unittest discover -s agent-chat/tests",
+]

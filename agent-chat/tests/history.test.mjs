@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findHistoryPage, HISTORY_PAGE_SIZE } from "../mods/agent-chat/history-search.js";
+import { findHistoryPage, HISTORY_PAGE_SIZE } from "../mods/agent-chat/history/history-index.js";
 import { loadNativeView } from "./native-view.mjs";
 
 const transcript = [
@@ -147,7 +147,7 @@ test("a plan match opens short or long checklists at top level and inside expand
   }
 });
 
-const { HistoryNavigator } = await import("../mods/agent-chat/history.js");
+const { HistoryNavigator } = await import("../mods/agent-chat/history/history-view.js");
 
 function navigator(messages) {
   let query = "";

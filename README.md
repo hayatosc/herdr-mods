@@ -10,7 +10,16 @@ Run this command from the repository root to install the chat mod and its compan
 mise run install-layout agent-chat
 ```
 
-In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mod and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](agent-chat/RECIPE.md) for controls and supported agents.
+In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mod and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](agent-chat/RECIPE.md) for controls and supported agents, and [the architecture](agent-chat/ARCHITECTURE.md) for module ownership.
+
+## Requirements
+
+Agent Chat runs inside Herdr. Its structured transcript history and custom
+command discovery execute a standard-library Python helper on the machine that
+owns the terminal, so that machine needs Python 3.9 or newer. Without it, the
+chat falls back to the terminal screen and keeps working, but structured
+history and discovered commands are unavailable. Compressed Codex history also
+needs Python 3.14 or newer, or the `zstd` executable.
 
 ## Layout
 

@@ -1,0 +1,3194 @@
+// Self-contained Python 3 extractor executed on the target machine (local or remote).
+// Reads only standard-library modules.
+export const SESSION_EXTRACTOR_PY = String.raw`
+import json, os, re, sys
+
+REQ = json.loads(sys.argv[1])
+AGENT = REQ.get("agent")
+CWD = os.path.normpath(REQ["cwd"]) if REQ.get("cwd") else ""
+PID = REQ.get("pid")
+HINT = (REQ.get("conversationHint") or "").lower()
+FPS = [f for f in (REQ.get("fingerprint") or []) if f]
+SEL_ID = REQ.get("selectedSessionId")
+OUTPUT_PAGE = REQ.get("outputPage") or {}
+OUTPUT_PAGE_SIZE = 4096
+captured_output_page = None
+PREV_REV = None if REQ.get("searchHistory") or OUTPUT_PAGE else REQ.get("prevRev")
+PREV_PATH = None if REQ.get("searchHistory") or OUTPUT_PAGE else REQ.get("prevSessionPath")
+PREV_SID = None if REQ.get("searchHistory") or OUTPUT_PAGE else REQ.get("prevSessionId")
+ALLOW_DELTA = bool(REQ.get("allowDelta")) and not REQ.get("searchHistory") and not OUTPUT_PAGE
+MAX_TURNS = int(REQ.get("maxTurns") or 40)
+CREATED_MS = REQ.get("createdMs")
+IS_RESUMED = bool(REQ.get("isResumed"))
+RESET_AT = REQ.get("resetAt")
+CLEARED_SESSIONS = set(REQ.get("clearedSessions") or [])
+LAUNCH_ID = REQ.get("launchSessionId")
+if not isinstance(LAUNCH_ID, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", LAUNCH_ID):
+    LAUNCH_ID = None
+
+class AbortIncremental(Exception):
+    pass
+
+def _state_dir():
+    import stat
+    root = os.path.join(os.path.expanduser("~"), ".herdr-agent-chat-state")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Unexpected state entry")
+    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise PermissionError("State dir must be private to its owner")
+    return root
+
+def _chk_path(agent, path, ino):
+    import hashlib
+    digest = hashlib.sha256(f"{agent}:{path}:{ino}".encode("utf-8", "surrogatepass")).hexdigest()[:24]
+    return os.path.join(_state_dir(), f"chk-{digest}.json")
+
+def _tail_hex(path, offset):
+    if offset <= 0:
+        return ""
+    start = max(0, offset - 64)
+    with open(path, "rb") as f:
+        f.seek(start)
+        tail = f.read(offset - start)
+    return tail.hex() if tail.endswith(b"\n") else ""
+
+def _load_ckpt(agent, path, st):
+    if OUTPUT_PAGE or REQ.get("searchHistory") or str(path).endswith(".zst"):
+        return None, None
+    import stat
+    try:
+        cpath = _chk_path(agent, str(path), st.st_ino)
+    except Exception:
+        return None, None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        info = os.lstat(cpath)
+        if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+            return None, cpath
+        with os.fdopen(os.open(cpath, flags), "rb") as s:
+            finfo = os.fstat(s.fileno())
+            if not stat.S_ISREG(finfo.st_mode) or (os.name == "posix" and (finfo.st_uid != os.getuid() or finfo.st_mode & 0o077)):
+                return None, cpath
+            ckpt = json.loads(s.read().decode("utf-8"))
+        if not isinstance(ckpt, dict) or ckpt.get("v") != 1 or ckpt.get("agent") != agent:
+            return None, cpath
+        if ckpt.get("path") != str(path) or ckpt.get("ino") != st.st_ino:
+            return None, cpath
+        offset = ckpt.get("offset")
+        if type(offset) is not int or offset <= 0 or st.st_size < offset:
+            return None, cpath
+        if int(ckpt.get("maxTurns") or 0) < MAX_TURNS:
+            return None, cpath
+        tail_hex = _tail_hex(path, offset)
+        if not tail_hex or tail_hex != ckpt.get("tailHex"):
+            return None, cpath
+        return ckpt, cpath
+    except Exception:
+        return None, cpath
+
+def _save_ckpt(cpath, ckpt):
+    if not cpath or not ckpt or ckpt.get("offset", 0) <= 0:
+        return
+    import tempfile
+    d = os.path.dirname(cpath)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="chk-", suffix=".part", dir=d)
+        try:
+            with os.fdopen(fd, "wb") as s:
+                s.write(json.dumps(ckpt, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "surrogatepass"))
+            os.replace(tmp, cpath)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        files = []
+        for name in os.listdir(d):
+            if name.startswith("chk-") and name.endswith(".json"):
+                fp = os.path.join(d, name)
+                try:
+                    files.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    pass
+        if len(files) > 16:
+            files.sort(reverse=True)
+            for _, old in files[16:]:
+                try:
+                    os.unlink(old)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+def _read_complete_lines(path, offset, as_bytes=False):
+    with open(path, "rb") as f:
+        f.seek(offset)
+        chunk = f.read()
+    last_nl = chunk.rfind(b"\n")
+    if last_nl < 0:
+        return [], offset, _tail_hex(path, offset)
+    complete = chunk[:last_nl + 1]
+    new_offset = offset + len(complete)
+    if len(complete) >= 64:
+        tail_hex = complete[-64:].hex()
+    else:
+        tail_hex = _tail_hex(path, new_offset)
+    lines = complete.splitlines(True) if as_bytes else complete.decode("utf-8", "replace").splitlines(True)
+    return lines, new_offset, tail_hex
+
+class TurnState:
+    def __init__(self, ckpt=None):
+        self.keep = max(MAX_TURNS + 4, 48) if ckpt is not None else None
+        if ckpt:
+            self.turns = list(ckpt.get("turns") or [])
+            self.total_turns = int(ckpt.get("totalTurns") or 0)
+            self.first_user = ckpt.get("firstUser")
+            self.cur = ckpt.get("cur")
+            self.pending_older = set(ckpt.get("pendingOlder") or [])
+            self.pending = {}
+            if self.cur:
+                blocks = self.cur.get("raw_blocks") or []
+                for cid, idx in (ckpt.get("pendingCur") or {}).items():
+                    if 0 <= idx < len(blocks) and blocks[idx].get("kind") == "activity":
+                        self.pending[cid] = blocks[idx]["item"]
+            self.agy_calls = {}
+            if self.cur and ckpt.get("agyCalls"):
+                blocks = self.cur.get("raw_blocks") or []
+                for k, idxs in ckpt["agyCalls"].items():
+                    self.agy_calls[k] = [blocks[i]["item"] for i in idxs if 0 <= i < len(blocks) and blocks[i].get("kind") == "activity"]
+        else:
+            self.turns = []
+            self.total_turns = 0
+            self.first_user = None
+            self.cur = None
+            self.pending = {}
+            self.pending_older = set()
+            self.agy_calls = {}
+
+    def _trim(self):
+        if self.keep is not None and len(self.turns) > self.keep:
+            del self.turns[:-self.keep]
+
+    def finalize_cur(self):
+        if self.cur is not None:
+            if finalize_assistant(self.turns, self.cur, self.total_turns):
+                self.total_turns += 1
+                self._trim()
+            self.cur = None
+            if self.keep is not None and self.pending:
+                self.pending_older.update(self.pending.keys())
+                self.pending.clear()
+            self.agy_calls.clear()
+
+    def add_user(self, row, explicit_id=None):
+        self.finalize_cur()
+        row = dict(row)
+        if not row.get("id"):
+            row["id"] = explicit_id or f"u-{self.total_turns}"
+        self.turns.append(row)
+        self.total_turns += 1
+        if self.first_user is None:
+            self.first_user = row
+        self._trim()
+        return row
+
+    def ensure_cur(self, model=None, ts=None, native_id=None):
+        self.cur = ensure_assistant(self.cur, model, ts, native_id)
+        return self.cur
+
+    def pop_pending(self, cid):
+        if isinstance(cid, str) and cid in self.pending_older:
+            raise AbortIncremental()
+        return self.pending.pop(cid, None)
+
+    def get_pending(self, cid):
+        if isinstance(cid, str) and cid in self.pending_older:
+            raise AbortIncremental()
+        return self.pending.get(cid)
+
+    def has_pending(self, cid):
+        return isinstance(cid, str) and (cid in self.pending or cid in self.pending_older)
+
+    def clone_for_snap(self):
+        import copy
+        snap = TurnState()
+        snap.keep = max(MAX_TURNS + 4, 48)
+        keep_n = snap.keep
+        snap.turns = list(self.turns[-keep_n:]) if len(self.turns) > keep_n else list(self.turns)
+        snap.total_turns = self.total_turns
+        snap.first_user = self.first_user
+        snap.pending_older = set(self.pending_older)
+        by_id = {id(b["item"]): i for i, b in enumerate(self.cur.get("raw_blocks") or []) if b.get("kind") == "activity" and "item" in b} if self.cur is not None else {}
+        if self.cur is not None:
+            snap.cur = copy.deepcopy(self.cur)
+            s_blocks = snap.cur.get("raw_blocks") or []
+        else:
+            s_blocks = []
+        for cid, item in self.pending.items():
+            idx = by_id.get(id(item))
+            if idx is not None and idx < len(s_blocks):
+                snap.pending[cid] = s_blocks[idx]["item"]
+            else:
+                snap.pending_older.add(cid)
+        return snap
+
+    def snapshot_for_ckpt(self):
+        keep_n = max(MAX_TURNS + 4, 48)
+        turns_out = self.turns[-keep_n:] if len(self.turns) > keep_n else list(self.turns)
+        pending_cur = {}
+        older = set(self.pending_older)
+        agy = {}
+        blocks = (self.cur.get("raw_blocks") or []) if self.cur else []
+        by_id = {id(b["item"]): i for i, b in enumerate(blocks) if b.get("kind") == "activity" and "item" in b}
+        for cid, item in self.pending.items():
+            if id(item) in by_id:
+                pending_cur[cid] = by_id[id(item)]
+            else:
+                older.add(cid)
+        if self.cur:
+            for k, items in self.agy_calls.items():
+                idxs = [by_id[id(it)] for it in items if id(it) in by_id]
+                if idxs:
+                    agy[k] = idxs
+        return {
+            "turns": turns_out,
+            "totalTurns": self.total_turns,
+            "firstUser": self.first_user,
+            "cur": self.cur,
+            "pendingCur": pending_cur,
+            "pendingOlder": list(older),
+            "agyCalls": agy,
+        }
+
+def _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta=None, snap_state=None):
+    resp_turns = list(state.turns)
+    added = finalize_assistant(resp_turns, state.cur, state.total_turns)
+    resp_total = state.total_turns + (1 if added else 0)
+    page = history_page(resp_turns, first_user=state.first_user, total_turns=resp_total)
+    if cpath and ckpt_meta and ckpt_meta.get("offset", 0) > 0:
+        save_st = snap_state or state
+        _save_ckpt(cpath, {
+            "v": 1,
+            "agent": AGENT,
+            "path": str(path),
+            "ino": st.st_ino,
+            "rev": rev,
+            "maxTurns": MAX_TURNS,
+            "hasEarlier": page["hasEarlier"],
+            "window": page["messages"],
+            **save_st.snapshot_for_ckpt(),
+            **ckpt_meta,
+        })
+    if (ALLOW_DELTA and prev_ckpt and PREV_REV and PREV_REV == prev_ckpt.get("rev")
+            and PREV_SID == sid and prev_ckpt.get("maxTurns") == MAX_TURNS):
+        prev_w = prev_ckpt.get("window") or []
+        new_w = page["messages"]
+        if not new_w:
+            drop_head = len(prev_w)
+            keep_count = 0
+        else:
+            first_id = new_w[0].get("id")
+            drop_head = next((i for i, m in enumerate(prev_w) if m.get("id") == first_id), None)
+            keep_count = 0
+            if drop_head is not None:
+                limit = min(len(prev_w) - drop_head, len(new_w))
+                while keep_count < limit and prev_w[drop_head + keep_count] == new_w[keep_count]:
+                    keep_count += 1
+        if drop_head is not None and keep_count > 0:
+            delta_page = {
+                "delta": True,
+                "dropHead": drop_head,
+                "keepCount": keep_count,
+                "messages": new_w[keep_count:],
+                "hasEarlier": page["hasEarlier"],
+            }
+            if "firstUser" in page and not prev_ckpt.get("hasEarlier"):
+                delta_page["firstUser"] = page["firstUser"]
+            return delta_page, True
+    return page, False
+
+def short(s, limit=90):
+    s = re.sub(r"\s+", " ", str(s or "")).strip().strip('"').strip("'")
+    return s if len(s) <= limit else s[:limit - 1] + "…"
+
+def fmt_tool(name, args):
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            return f"{name} {short(args, 70)}".strip() if args else str(name)
+    if not isinstance(args, dict):
+        return str(name)
+    for k in ("toolSummary", "CommandLine", "command", "cmd", "Path", "file_path", "filePath", "path", "pattern", "query", "url", "Description"):
+        if args.get(k):
+            return f"{name} {short(args[k], 72)}"
+    for v in args.values():
+        if isinstance(v, str) and v.strip():
+            return f"{name} {short(v, 72)}"
+    return str(name)
+
+def tool_detail(args):
+    if args is None:
+        return None
+    if isinstance(args, str):
+        s = args.strip()
+    else:
+        s = json.dumps(args, ensure_ascii=False, indent=2)
+    return s[:900] + ("…" if len(s) > 900 else "") if s else None
+
+def plan_steps(name, args):
+    key = str(name).lower().split(".")[-1]
+    if key not in ("update_plan", "todowrite"):
+        return None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if not isinstance(args, dict):
+        return None
+    rows = args.get("plan") if key == "update_plan" else args.get("todos")
+    if not isinstance(rows, list):
+        return None
+    steps = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        label = row.get("step") or row.get("content")
+        if not isinstance(label, str) or not label.strip():
+            continue
+        status = row.get("status")
+        if status not in ("pending", "in_progress", "completed", "cancelled"):
+            status = "unknown"
+        steps.append({"label": label.strip(), "status": status})
+    return steps
+
+# In a saved result OSC (links, titles, progress) ends at BEL or ST. The
+# other string controls end at ST only. A new escape restarts parsing, and
+# a clipped control must not hide the next line of a log.
+RESULT_CONTROLS = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x18\x1a\x1b\x9c\r\n]*(?:\x1b\\|[\x07\x18\x1a\x9c])?"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x18\x1a\x1b\x9c\r\n]*(?:\x1b\\|[\x18\x1a\x9c])?"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?"
+    r"|\x1b[ -/]*[0-~]?|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+RESULT_CURSOR_UP = re.compile(r"(?:\x1b\[|\x9b)\d{0,4}A")
+RESULT_ERASE_LINE = re.compile(r"^\r*(?:\x1b\[|\x9b)2K")
+RESULT_FRAME = re.compile(r"^\r*(?:\x1b\[|\x9b)(\d{0,4})A\r*(?:\x1b\[|\x9b)2K")
+RESULT_HAS_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+def result_text(output):
+    if ("\x1b" in output or "\x9b" in output) and RESULT_CURSOR_UP.search(output):
+        # A CLI can repaint several progress lines in one saved tool result.
+        # Only replace a whole frame when each of its rows is explicitly erased.
+        # Strip OSC and other controls before interpreting cursor instructions.
+        def keep_redraw(match):
+            control = match.group()
+            return control if RESULT_CURSOR_UP.fullmatch(control) or RESULT_ERASE_LINE.fullmatch(control) else ""
+        source = RESULT_CONTROLS.sub(keep_redraw, output).replace("\r\n", "\n").split("\n")
+        rows, i = [], 0
+        while i < len(source):
+            frame = RESULT_FRAME.match(source[i])
+            if frame:
+                count = int(frame[1] or 1) or 1
+                if count <= len(rows) and i + count <= len(source) and all(
+                    RESULT_ERASE_LINE.match(source[i + j]) for j in range(1, count)
+                ):
+                    del rows[-count:]
+                    rows.append(source[i][frame.end():])
+                    rows.extend(source[i + 1:i + count])
+                    i += count
+                    continue
+            rows.append(source[i])
+            i += 1
+        output = "\n".join(rows)
+    if RESULT_HAS_CTRL.search(output):
+        output = RESULT_CONTROLS.sub("", output)
+    output = output.replace("\r\n", "\n")
+    if "\r" in output:
+        output = "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in output.split("\n"))
+    return output.strip()
+
+def attach_result(item, output, status="returned"):
+    global captured_output_page
+    if item is None:
+        return
+    if isinstance(output, list):
+        # Text blocks only. Tool responses can also contain base64 images and documents.
+        output = "\n".join(b["text"] for b in output if isinstance(b, dict)
+                           and b.get("type") in ("text", "input_text", "output_text") and isinstance(b.get("text"), str))
+    if not isinstance(output, str):
+        output = ""
+    output = result_text(output)
+    result = {"status": status, "text": output}
+    if len(output) > 1200:
+        import hashlib
+        digest = hashlib.sha256(output.encode("utf-8", "surrogatepass")).hexdigest()
+        result.update(text=output[:720] + "\n…\n" + output[-440:], ref=digest, length=len(output))
+        offset = OUTPUT_PAGE.get("offset")
+        if (captured_output_page is None and OUTPUT_PAGE.get("ref") == digest and type(offset) is int and 0 <= offset < len(output)
+                and offset % OUTPUT_PAGE_SIZE == 0):
+            captured_output_page = {"text": output[offset:offset + OUTPUT_PAGE_SIZE], "offset": offset,
+                                    "size": OUTPUT_PAGE_SIZE, "length": len(output), "ref": digest}
+    item["result"] = result
+
+def record_call(cur, pending, call_id, name, args):
+    item = tool_activity(name, args)
+    cur["raw_blocks"].append({"kind": "activity", "item": item})
+    if isinstance(call_id, str) and call_id:
+        pending[call_id] = item
+    return item
+
+def edit_preview(name, args):
+    # The tool's requested edit, including calls still awaiting approval.
+    key = str(name).lower().split(".")[-1]
+    if key not in ("apply_patch", "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content"):
+        return None
+    if isinstance(args, str):
+        if args.startswith("*** Begin Patch"):
+            args = {"patch": args}
+        else:
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return None
+    if not isinstance(args, dict):
+        return None
+    files, lines = [], []
+    if key == "apply_patch":
+        patch = args.get("patch") or args.get("patchText") or args.get("input")
+        if not isinstance(patch, str) or not patch.startswith("*** Begin Patch"):
+            return None
+        for line in patch.splitlines()[1:]:
+            header = re.match(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", line)
+            if header:
+                files.append(header[1])
+                lines.append("@@ " + header[1])
+            elif line.startswith((" ", "+", "-", "@@")):
+                lines.append(line)
+            elif line.startswith("*** Move to: "):
+                lines.append("@@ " + line[4:])
+    else:
+        path = args.get("file_path") or args.get("filePath") or args.get("path") or args.get("TargetFile")
+        if not isinstance(path, str):
+            return None
+        files.append(path)
+        edits = args.get("edits") or args.get("ReplacementChunks") or [args]
+        if not isinstance(edits, list):
+            return None
+        for edit in edits:
+            if not isinstance(edit, dict):
+                continue
+            old = edit.get("old_string", edit.get("oldText", edit.get("TargetContent")))
+            new = edit.get("new_string", edit.get("newText", edit.get("ReplacementContent")))
+            if not isinstance(old, str) or not isinstance(new, str):
+                continue
+            if max(len(old), len(new)) > 80000:
+                return None
+            import difflib
+            hunk = list(difflib.unified_diff(old.splitlines(), new.splitlines(), n=2, lineterm=""))
+            # Excerpt-relative coordinates are not file line numbers.
+            lines.extend("@@" if line.startswith("@@") else line for line in hunk[2:])
+    if not files or not lines:
+        return None
+    return {
+        "file": files[0] if len(files) == 1 else f"{len(files)} files",
+        "added": sum(line.startswith("+") for line in lines),
+        "removed": sum(line.startswith("-") for line in lines),
+        "lines": [line[:200] + ("…" if len(line) > 200 else "") for line in lines[:36]],
+        "hidden": max(0, len(lines) - 36),
+    }
+
+def tool_activity(name, args):
+    # Codex can record a single tool invocation inside its JavaScript dispatcher.
+    # Decode only a literal patch argument. Never evaluate the recorded program.
+    if str(name).split(".")[-1] == "exec" and isinstance(args, str):
+        call = re.fullmatch(r'\s*(?:text\(\s*)?await\s+tools\.apply_patch\(\s*("(?:[^"\\]|\\.)*")\s*\)\s*\)?\s*;?\s*', args)
+        if call:
+            try:
+                patch = json.loads(call[1])
+            except ValueError:
+                patch = None
+            if isinstance(patch, str) and patch.startswith("*** Begin Patch"):
+                name, args = "apply_patch", patch
+    steps = plan_steps(name, args)
+    if steps is not None:
+        return {"kind": "tool", "title": "Update plan", "steps": steps}
+    preview = edit_preview(name, args)
+    if preview:
+        return {"kind": "tool", "category": "edit", "title": f"{name} · {preview['file']}", "patch": preview}
+    kind = str(name).lower().split(".")[-1]
+    item = {"kind": "tool", "title": fmt_tool(name, args), "detail": tool_detail(args)}
+    if kind in ("view_file", "read", "read_file", "cat"):
+        item["category"] = "read"
+    elif kind in ("bash", "exec_command", "run_command", "shell", "shell_command"):
+        item["category"] = "command"
+    elif kind in ("glob", "grep", "find_by_name", "grep_search", "search_web", "web_search_call", "websearch"):
+        item["category"] = "search"
+    return item
+
+def tail_text(path, size=24576):
+    try:
+        if path.endswith(".jsonl.zst"):
+            # Matching the terminal needs decompressed text. Keep only a tail
+            # in memory even if the decoder cannot seek.
+            with codex_stream(path) as stream:
+                tail = b""
+                for chunk in iter(lambda: stream.read(262144), b""):
+                    tail = (tail + chunk)[-size:]
+                return tail.decode("utf-8", "replace")
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            end = f.tell()
+            f.seek(max(0, end - size))
+            return f.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+def pick_by_fingerprint(paths, require_match=False):
+    if not paths:
+        return None
+    if not FPS:
+        return None if require_match else paths[0]
+    best, best_score, tied = paths[0], 0, False
+    tail_size = min(24576, (32 * 1024 * 1024) // len(paths))
+    for p in paths:
+        buf = tail_text(p, tail_size)
+        score = sum(1 for fp in FPS if fp in buf)
+        if score > best_score:
+            best_score = score
+            best = p
+            tied = False
+        elif score == best_score:
+            tied = True
+    if best_score > 0 and not (require_match and tied):
+        return best
+    return None if require_match else paths[0]
+
+def is_fresh_stale(mtime_sec, path):
+    if not CREATED_MS or IS_RESUMED:
+        return False
+    if int(mtime_sec * 1000) >= int(CREATED_MS) - 5000:
+        return False
+    if FPS:
+        buf = tail_text(path)
+        if any(fp in buf for fp in FPS):
+            return False
+    return True
+
+def codex_thread_id(filename):
+    match = re.search(r"-([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?$", filename, re.I)
+    return match[1].lower() if match else None
+
+def launch_match(paths, id_for, require_match=False):
+    if not LAUNCH_ID or RESET_AT:
+        return pick_by_fingerprint(paths, require_match=require_match)
+    if FPS:
+        return pick_by_fingerprint(paths, require_match=True)
+    previous = REQ.get("lastResolvedSession")
+    if previous and AGENT == "codex":
+        previous = codex_thread_id(previous)
+    if previous and previous != LAUNCH_ID:
+        return None
+    matches = [path for path in paths if id_for(path) == LAUNCH_ID]
+    return matches[0] if len(matches) == 1 else None
+
+def earlier_matches(turns, search):
+    # Send just the matching turns. The client finds individual occurrences
+    # with native UTF-16 offsets after this inexpensive candidate filter.
+    before = next((i for i, turn in enumerate(turns) if turn["id"] == search.get("before")), None)
+    phrase = search.get("query")
+    if before is None or not isinstance(phrase, str) or not 0 < len(phrase) <= 256:
+        return {"searchChanged": True}
+    pattern = re.compile(re.escape(phrase), re.IGNORECASE)
+
+    def values(turn):
+        yield turn.get("text")
+        files = turn.get("attachments") or 0
+        count = len(files) if isinstance(files, list) else files
+        if count:
+            yield f"{count} attachment" + ("s" if count != 1 else "")
+        if isinstance(files, list):
+            for f in files:
+                yield (f.get("name") or f.get("path")) if isinstance(f, dict) else f
+        for block in turn.get("blocks") or []:
+            yield block.get("text")
+            for step in block.get("steps") or []:
+                yield " · ".join(filter(None, (step.get("label"), (step.get("status") or "").replace("_", " "))))
+            for item in block.get("items") or []:
+                yield item.get("title")
+                yield item.get("detail")
+                result, patch = item.get("result") or {}, item.get("patch") or {}
+                yield result.get("text")
+                yield result.get("status")
+                yield patch.get("file")
+                yield from patch.get("lines") or []
+                for step in item.get("steps") or []:
+                    yield step.get("label")
+
+    matches, context = [], {}
+    more = False
+    for index in range(before - 1, -1, -1):
+        turn = turns[index]
+        if any(isinstance(value, str) and pattern.search(value) for value in values(turn)):
+            if len(matches) == 12:
+                more = True
+                break
+            matches.append(turn)
+            adjacent = index + (1 if turn["role"] == "user" else -1)
+            if 0 <= adjacent < len(turns) and turns[adjacent]["role"] != turn["role"]:
+                context[turn["id"]] = turns[adjacent]
+    return {"messages": matches[::-1], "matchContext": context, "hasEarlierMatches": more}
+
+def history_page(turns, first_user=None, total_turns=None):
+    if OUTPUT_PAGE:
+        turn = next((m for m in turns if m["id"] == OUTPUT_PAGE.get("messageId")), {})
+        block, item = OUTPUT_PAGE.get("block"), OUTPUT_PAGE.get("item")
+        blocks = turn.get("blocks") or []
+        items = blocks[block].get("items", []) if type(block) is int and 0 <= block < len(blocks) else []
+        result = items[item].get("result", {}) if type(item) is int and 0 <= item < len(items) else {}
+        return {"outputPage": captured_output_page if result.get("ref") == OUTPUT_PAGE.get("ref") else None}
+    if REQ.get("searchHistory"):
+        return earlier_matches(turns, REQ["searchHistory"])
+    messages = turns[-MAX_TURNS:]
+    total = len(turns) if total_turns is None else total_turns
+    page = {"messages": messages, "hasEarlier": total > MAX_TURNS}
+    if page["hasEarlier"]:
+        first = first_user or next((row for row in turns if row["role"] == "user"), None)
+        if first and all(row["id"] != first["id"] for row in messages):
+            text = first["text"]
+            if len(text) > 2200:
+                text = text[:1650] + "\n…\n" + text[-547:]
+            page["firstUser"] = {"role": "user", "id": first["id"], "text": text,
+                                 "attachments": first.get("attachments", 0)}
+    return page
+
+def notice(cur, title, detail=None, failed=False):
+    item = {"kind": "notice", "title": title}
+    if failed:
+        attach_result(item, detail, "failed")
+    elif isinstance(detail, str) and detail:
+        item["detail"] = detail[:1200]
+    cur["raw_blocks"].append({"kind": "activity", "item": item})
+
+def finalize_assistant(turns, cur, total_turns=None):
+    if not cur:
+        return False
+    blocks = []
+    pending_acts = []
+    # Keep prior updates in the work log; the latest snapshot gets its own card.
+    latest_plan = next((b.get("item") for b in reversed(cur["raw_blocks"])
+                        if "steps" in b.get("item", {}) and b["item"].get("result", {}).get("status") != "failed"), None)
+    for b in cur["raw_blocks"]:
+        if b["kind"] == "activity":
+            if b["item"] is latest_plan:
+                if pending_acts:
+                    blocks.append({"kind": "activities", "items": pending_acts})
+                    pending_acts = []
+                blocks.append({"kind": "plan", "steps": latest_plan["steps"]})
+            else:
+                pending_acts.append(b["item"])
+        else:
+            if pending_acts:
+                blocks.append({"kind": "activities", "items": pending_acts})
+                pending_acts = []
+            txt = (b.get("text") or "").strip()
+            if txt:
+                proposal = re.fullmatch(r"<proposed_plan>\s*([\s\S]+?)\s*</proposed_plan>", txt) if AGENT == "codex" else None
+                if proposal:
+                    blocks.append({"kind": "proposal", "text": proposal[1]})
+                elif blocks and blocks[-1]["kind"] == "markdown":
+                    blocks[-1]["text"] += "\n\n" + txt
+                else:
+                    blocks.append({"kind": "markdown", "text": txt})
+    if pending_acts:
+        blocks.append({"kind": "activities", "items": pending_acts})
+    if blocks:
+        idx = len(turns) if total_turns is None else total_turns
+        turns.append({
+            "id": cur.get("id") or f"a-{idx}",
+            "role": "assistant",
+            "model": cur.get("model"),
+            "timestamp": cur.get("timestamp"),
+            "blocks": blocks,
+        })
+        return True
+    return False
+
+def ensure_assistant(cur, model=None, ts=None, native_id=None):
+    if cur is None:
+        cur = {"model": model, "timestamp": ts, "raw_blocks": []}
+        if isinstance(native_id, str) and native_id:
+            cur["id"] = "a-" + native_id
+    else:
+        if model:
+            cur["model"] = model
+        if ts:
+            cur["timestamp"] = ts
+    return cur
+
+def clean_user_text(s):
+    s = re.sub(r"<system-reminder>[\s\S]*?</system-reminder>", "", s)
+    return s.strip()
+
+def claude_input(text):
+    # Claude persists shell output and background notifications in user records.
+    if text.startswith("<task-notification>") or re.fullmatch(
+        r"(?:<(local-command-stdout|local-command-stderr|local-command-caveat|bash-stdout|bash-stderr)>[\s\S]*?</\1>\s*)+", text):
+        return ""
+    shell = re.fullmatch(r"<bash-input>([\s\S]*)</bash-input>", text)
+    if shell:
+        return "!" + shell[1]
+    if re.fullmatch(r"(?:<command-(name|message|args)>[\s\S]*?</command-\1>\s*)+", text):
+        fields = dict(re.findall(r"<command-(name|message|args)>([\s\S]*?)</command-\1>", text))
+        name = fields.get("name") or "/" + fields.get("message", "").lstrip("/")
+        args = fields.get("args", "").strip()
+        if not args and name.lstrip("/") in ("login", "logout", "mcp", "clear", "help", "config", "status", "doctor", "model", "effort", "permissions", "theme", "exit", "quit", "compact"):
+            return ""
+        return (name + " " + args).strip()
+    return text
+
+def after_reset(session_id, updated_ms):
+    return not RESET_AT or (session_id not in CLEARED_SESSIONS and updated_ms >= RESET_AT)
+
+def paths_after_reset(paths, session_id):
+    if not RESET_AT:
+        return paths
+    return [p for p in paths if after_reset(session_id(p), os.path.getmtime(p) * 1000)]
+
+def rev_for_file(path):
+    st = os.stat(path)
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+def history_revision(path):
+    st = os.stat(path)
+    return f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
+
+def profile_setting(key):
+    # hc may spawn the reader from a different shell/profile than the target CLI.
+    if PID:
+        try:
+            with open(f"/proc/{PID}/environ", "rb") as f:
+                data = f.read()
+            for field in data.split(b"\0"):
+                name, _, value = field.partition(b"=")
+                if name == key.encode():
+                    return os.fsdecode(value)
+            return None
+        except OSError:
+            pass
+    return os.environ.get(key)
+
+def profile_home():
+    return profile_setting("HOME") or profile_setting("USERPROFILE") or os.path.expanduser("~")
+
+def copilot_root_event(event, data):
+    if not isinstance(data, dict) or event.get("agentId") or data.get("parentToolCallId"):
+        return False
+    if not data.get("parentAgentTaskId"):
+        return True
+    # Current Copilot assigns a parent task even to text submitted from the
+    # main editor. Spawned task input lacks this user-submission envelope.
+    return (event.get("type") == "user.message" and data.get("source") in (None, "user")
+            and data.get("hasSubmittedTask") is True and data.get("interactionId")
+            and data.get("messageId") and data.get("turnId") is not None)
+
+def copilot_owner():
+    from pathlib import Path
+    # Copilot CLI puts the PID in both the filename and contents of its
+    # session lock. A freshly launched process can reuse a dead process's PID.
+    directory = REQ.get("copilotConfigDir") or profile_setting("COPILOT_HOME") or os.path.join(profile_home(), ".copilot")
+    if not os.path.isabs(directory):
+        if not REQ.get("copilotLaunchCwd"):
+            return None
+        directory = os.path.join(REQ["copilotLaunchCwd"], directory)
+    root = Path(directory) / "session-state"
+    if REQ.get("copilotRemote") or not root.is_dir():
+        return None
+    owned = []
+    if PID:
+        for lock in root.glob("*/inuse." + str(int(PID)) + ".lock"):
+            try:
+                if CREATED_MS and lock.stat().st_mtime * 1000 < int(CREATED_MS) - 5000:
+                    continue
+                with lock.open("rb") as f:
+                    if f.read(32).strip() == str(PID).encode():
+                        owned.append(lock.parent.name)
+            except OSError:
+                continue
+    # On resume/switch the new lock can precede the new file. Wait for it
+    # even if a sibling in the same repository already has a complete log.
+    if len(owned) > 1:
+        return None
+    selected = owned[0] if owned else SEL_ID
+    real_uuid = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+    if selected and not real_uuid.fullmatch(selected):
+        return None
+    cold = LAUNCH_ID if not RESET_AT and REQ.get("lastResolvedSession") in (None, LAUNCH_ID) else None
+    if not selected and not cold and (not CWD or not FPS):
+        return None
+    exact = selected or (cold if not FPS else None)
+    paths = [root / exact / "events.jsonl"] if exact else root.glob("*/events.jsonl")
+    candidates, launch = [], None
+    for path in paths:
+        sid = path.parent.name
+        if not real_uuid.fullmatch(sid):
+            continue
+        try:
+            updated = path.stat().st_mtime * 1000
+            if not after_reset(sid, updated):
+                continue
+            if not selected and cold != sid and CREATED_MS and not IS_RESUMED and updated < int(CREATED_MS) - 5000:
+                continue
+            with path.open("rb") as f:
+                header = json.loads(f.readline(256 * 1024))
+            data = header.get("data") or {}
+            if header.get("type") != "session.start" or data.get("sessionId") != sid:
+                continue
+            if selected == sid:
+                return path
+            if cold == sid:
+                launch = path
+            cwd = (data.get("context") or {}).get("cwd")
+            if CWD and isinstance(cwd, str) and os.path.normcase(os.path.normpath(cwd)) == os.path.normcase(CWD):
+                candidates.append(path)
+        except (OSError, ValueError, AttributeError):
+            continue
+    if selected or not FPS:
+        return launch
+    # The prompt and session.start both contain workspace/model metadata.
+    # Only corroborate against visible root conversation text, never a tool
+    # result, injected skill, child task, or metadata shared by sibling tabs.
+    hits = []
+    size = min(256 * 1024, (16 * 1024 * 1024) // max(1, len(candidates)))
+    for path in candidates:
+        texts = []
+        for line in tail_text(str(path), size).splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            data = event.get("data")
+            if copilot_root_event(event, data) and (
+                event.get("type") == "assistant.message" or event.get("type") == "user.message" and
+                data.get("source") in (None, "user")
+            ) and isinstance(data.get("content"), str):
+                texts.append(data["content"])
+        matched = {fp for fp in FPS if len(fp.strip()) >= 12 and any(fp in text for text in texts)}
+        if matched:
+            hits.append((path, matched))
+    best = sorted(hits, key=lambda item: len(item[1]), reverse=True)
+    if best and (len(best) == 1 or len(best[0][1]) > len(best[1][1])):
+        unique = best[0][1].difference(*(row[1] for row in best[1:]))
+        if len(unique) >= 2 or any(len(fp) >= 32 for fp in unique):
+            return best[0][0]
+    return None
+
+def _copilot_step(event, state, model, context, title):
+    data = event.get("data")
+    if not copilot_root_event(event, data):
+        return model, context, title
+    kind, ts, eid = event.get("type"), event.get("timestamp"), event.get("id")
+    if kind in ("session.start", "session.resume", "session.model_change"):
+        model = data.get("selectedModel") or data.get("newModel") or model
+        context = None
+    elif kind == "session.title_changed":
+        title = data.get("title") or title
+    elif kind == "session.usage_info":
+        tokens, limit = data.get("currentTokens"), data.get("tokenLimit")
+        if isinstance(tokens, int) and isinstance(limit, int) and limit > 0:
+            context = f"{tokens:,} / {limit:,} tokens"
+    elif kind == "user.message":
+        if data.get("source") not in (None, "user"):
+            return model, context, title
+        text = data.get("content")
+        files = data.get("attachments")
+        count = len(files) if isinstance(files, list) else 0
+        if not isinstance(text, str) or not (text.strip() or count):
+            return model, context, title
+        state.add_user({"role": "user", "text": text, "attachments": count, "timestamp": ts}, explicit_id=eid)
+    elif kind in ("assistant.message", "tool.execution_start", "tool.execution_complete", "tool.user_requested",
+                  "session.error", "abort", "session.compaction_complete", "session.task_complete"):
+        if kind == "assistant.message" and data.get("model"):
+            if model != data["model"]:
+                context = None
+            model = data["model"]
+        cur = state.ensure_cur(model, ts)
+        if eid and not cur.get("id"):
+            cur["id"] = eid
+        if kind == "assistant.message":
+            thinking, text = data.get("reasoningText"), data.get("content")
+            if isinstance(thinking, str) and thinking.strip():
+                cur["raw_blocks"].append({"kind": "activity", "item": {"kind": "thinking", "title": "Thought", "detail": thinking[:1200]}})
+            if isinstance(text, str) and text.strip():
+                cur["raw_blocks"].append({"kind": "markdown", "text": text})
+        if kind in ("assistant.message", "tool.execution_start", "tool.user_requested"):
+            calls = (data.get("toolRequests") or []) if kind == "assistant.message" else [data]
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                cid = call.get("toolCallId")
+                if not isinstance(cid, str) or not cid or state.has_pending(cid):
+                    continue
+                name = call.get("name") or call.get("toolName") or "tool"
+                args = call.get("arguments")
+                if name == "edit" and isinstance(args, dict) and "old_str" in args:
+                    args = {**args, "old_string": args["old_str"], "new_string": args.get("new_str")}
+                item = record_call(cur, state.pending, cid, name, args)
+                if name == "view":
+                    item["category"] = "read"
+                elif name == "powershell":
+                    item["category"] = "command"
+        elif kind == "tool.execution_complete":
+            result, error = data.get("result") or {}, data.get("error") or {}
+            output = (result.get("content") or result.get("contents")) if isinstance(result, dict) else None
+            if not output and isinstance(error, dict):
+                output = error.get("message")
+            attach_result(state.get_pending(data.get("toolCallId")), output, "failed" if data.get("success") is False else "returned")
+        elif kind == "session.error":
+            notice(cur, "Provider error", data.get("message"), failed=True)
+        elif kind == "abort":
+            notice(cur, "Turn interrupted", data.get("reason"))
+        elif kind == "session.compaction_complete":
+            ok = data.get("success") is not False
+            notice(cur, "Context compacted" if ok else "Compaction failed", data.get("summaryContent"), failed=not ok)
+        elif kind == "session.task_complete" and isinstance(data.get("summary"), str):
+            notice(cur, "Task complete" if data.get("success") is not False else "Task failed",
+                   data["summary"], failed=data.get("success") is False)
+    return model, context, title
+
+def run_copilot():
+    path = copilot_owner()
+    if not path:
+        return {"ok": False, "noSession": True, "error": "no active Copilot session"}
+    sid = path.parent.name
+    st = os.stat(path)
+    rev = f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
+    spath, sdir = str(path), os.path.dirname(str(path))
+    if PREV_REV == rev:
+        return {"ok": True, "unchanged": True, "rev": rev, "sessionId": sid, "sessionPath": spath, "sessionDir": sdir}
+    prev_ckpt, cpath = _load_ckpt("copilot", path, st)
+    for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
+        try:
+            if use_ckpt:
+                state = TurnState(use_ckpt)
+                model, context, title = use_ckpt.get("model"), use_ckpt.get("context"), use_ckpt.get("title")
+                offset = use_ckpt["offset"]
+            else:
+                state = TurnState()
+                model = context = title = None
+                offset = 0
+            lines, new_offset, tail_hex = _read_complete_lines(path, offset)
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    model, context, title = _copilot_step(event, state, model, context, title)
+            snap_state = state.clone_for_snap() if (not OUTPUT_PAGE and not REQ.get("searchHistory") and new_offset < st.st_size and offset == 0) else None
+            if snap_state is not None:
+                with open(path, "rb") as f:
+                    f.seek(new_offset)
+                    tail_line = f.read().decode("utf-8", "replace")
+                try:
+                    event = json.loads(tail_line)
+                    if isinstance(event, dict):
+                        model, context, title = _copilot_step(event, state, model, context, title)
+                except ValueError:
+                    pass
+            ckpt_meta = {"offset": new_offset, "tailHex": tail_hex, "model": model, "context": context, "title": title} if cpath else None
+            page, _ = _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state)
+            resolved_title = title or (state.first_user["text"][:64] if state.first_user else None)
+            return {"ok": True, "agent": "copilot", "sessionId": sid, "sessionPath": spath, "sessionDir": sdir,
+                    "model": model, "context": context, "title": resolved_title, "rev": rev, **page}
+        except AbortIncremental:
+            continue
+
+def grok_owner(root):
+    import datetime
+    from pathlib import Path
+    # The npm launcher starts one native Grok child. A running shell, tool or
+    # background agent elsewhere in its process tree does not own this pane.
+    pids = {int(PID)} if PID else set()
+    if PID:
+        proc = Path("/proc") / str(PID)
+        try:
+            if Path(os.readlink(proc / "exe")).name in ("node", "bun"):
+                for child in (proc / "task" / str(PID) / "children").read_text().split():
+                    exe = Path(os.readlink(Path("/proc") / child / "exe")).name
+                    if re.fullmatch(r"grok(?:-\d+(?:\.\d+)+(?:-[\w.-]+)?)?", exe):
+                        pids.add(int(child))
+        except (OSError, ValueError):
+            pass
+    owned = set()
+    try:
+        registry = json.loads((root / "active_sessions.json").read_bytes())
+    except (OSError, ValueError):
+        registry = []
+    for row in registry if isinstance(registry, list) else []:
+        if not isinstance(row, dict) or row.get("pid") not in pids or not isinstance(row.get("session_id"), str):
+            continue
+        try:
+            ticks = int((Path("/proc") / str(row["pid"]) / "stat").read_text().rsplit(")", 1)[1].split()[19])
+        except (OSError, ValueError, IndexError):
+            ticks = None
+        if ticks is not None and isinstance(row.get("pid_start"), int):
+            if row["pid_start"] != ticks:
+                continue
+        else:
+            try:
+                opened = datetime.datetime.fromisoformat(row["opened_at"].replace("Z", "+00:00")).timestamp() * 1000
+                if not CREATED_MS or opened < int(CREATED_MS) - 5000:
+                    continue
+            except (KeyError, ValueError, TypeError, AttributeError):
+                continue
+        owned.add(row["session_id"])
+    base = (root / "sessions").resolve()
+    for pid in pids:
+        for fd in (Path("/proc") / str(pid) / "fd").glob("*"):
+            try:
+                path = Path(os.readlink(fd))
+                if path.name in ("events.jsonl", "updates.jsonl") and path.parents[2] == base:
+                    owned.add(path.parent.name)
+            except (OSError, IndexError):
+                continue
+    if len(owned) > 1:
+        return None
+    sid = next(iter(owned), None)
+    if not sid and not RESET_AT and REQ.get("lastResolvedSession") in (None, LAUNCH_ID):
+        sid = LAUNCH_ID
+    if not isinstance(sid, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", sid, re.I):
+        return None
+    # Long worktree paths use Grok's slug+hash directory. An exact UUID and
+    # matching summary work for both layouts and for a resumed different cwd.
+    dirs = list(base.glob("*/" + sid))
+    if len(dirs) != 1:
+        return None
+    folder = dirs[0]
+    try:
+        summary = json.loads((folder / "summary.json").read_bytes())
+        if (summary.get("info") or {}).get("id") != sid or summary.get("hidden"):
+            return None
+        path = folder / "updates.jsonl"
+        if not after_reset(sid, path.stat().st_mtime * 1000):
+            return None
+        return path, summary
+    except (OSError, ValueError, AttributeError):
+        return None
+
+def grok_rows(stream, sid):
+    # Match the native replay filter. A rewind target is the zero-based
+    # opening prompt to discard; old builds have unmarked user chunk runs.
+    offsets, starts = [], []
+    in_user = marked = False
+    previous_index = None
+    def read(line):
+        try:
+            envelope = json.loads(line)
+            params = envelope.get("params", envelope)
+            # Native fork replay rewrites copied notifications to the new ID.
+            if not isinstance(params, dict) or params.get("sessionId") != sid:
+                return None
+            event = params.get("update")
+            if isinstance(event, dict):
+                return envelope.get("method", "session/update"), event, envelope.get("timestamp")
+        except (ValueError, AttributeError):
+            pass
+        return None
+    while True:
+        offset = stream.tell()
+        line = stream.readline()
+        if not line:
+            break
+        row = read(line)
+        if not row:
+            continue
+        method, event, _ = row
+        kind = event.get("sessionUpdate")
+        meta = event.get("_meta") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        if method == "_x.ai/session/update" and kind == "rewind_marker":
+            target = event.get("target_prompt_index")
+            if isinstance(target, int) and 0 <= target < len(starts):
+                del offsets[starts[target]:]
+                del starts[target:]
+            in_user = False
+            continue
+        if method == "session/update" and kind == "user_message_chunk" and not meta.get("hostTurn"):
+            index = meta.get("promptIndex")
+            marked |= index is not None
+            if (not in_user or index != previous_index) and (index is not None or not marked):
+                starts.append(len(offsets))
+                offsets.append((offset, True))
+            elif index is not None or not marked:
+                offsets.append((offset, False))
+            in_user, previous_index = True, index
+        else:
+            in_user = False
+            if kind != "user_message_chunk":
+                offsets.append((offset, False))
+    for offset, new_user in offsets:
+        stream.seek(offset)
+        row = read(stream.readline())
+        if row:
+            yield offset, new_user, *row
+
+def _grok_step(offset, new_user, method, event, ts, state, model, user):
+    kind = event.get("sessionUpdate")
+    content = event.get("content") or {}
+    meta = event.get("_meta") or {}
+    if method == "_x.ai/session/update":
+        reason = event.get("stop_reason")
+        if kind == "turn_completed" and reason in ("cancelled", "rate_limit", "max_tokens", "refusal"):
+            cur = state.ensure_cur(model, ts)
+            notice(cur, "Turn interrupted" if reason == "cancelled" else "Turn stopped", reason.replace("_", " "))
+        return user
+    if method != "session/update":
+        return user
+    if kind == "user_message_chunk" and isinstance(content, dict):
+        cm = content.get("_meta") or {}
+        if not isinstance(cm, dict) or cm.get("bashCommand") is not None:
+            return user
+        if new_user:
+            state.finalize_cur()
+            user = None
+        text = cm.get("displayText") or (content.get("text") if content.get("type") == "text" else "")
+        if isinstance(text, str):
+            text = re.sub(r"<(fork-context|resume-context)>[\s\S]*?</\1>\s*", "", text)
+        else:
+            text = ""
+        attachment = content.get("type") in ("image", "audio", "resource", "resource_link")
+        if not text and not attachment:
+            return user
+        if user is None:
+            user = state.add_user({"id": f"u-{offset}", "role": "user", "text": "", "attachments": 0, "timestamp": ts})
+        user["text"] += text
+        user["attachments"] += int(attachment)
+        return user
+    if kind not in ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"):
+        return user
+    user = None
+    cur = state.ensure_cur(model, ts)
+    cur.setdefault("id", f"a-{offset}")
+    blocks = cur["raw_blocks"]
+    if kind in ("agent_message_chunk", "agent_thought_chunk"):
+        text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
+        if not isinstance(text, str) or not text:
+            return user
+        if kind == "agent_message_chunk":
+            if blocks and blocks[-1]["kind"] == "markdown":
+                blocks[-1]["text"] += text
+            else:
+                blocks.append({"kind": "markdown", "text": text})
+        elif blocks and blocks[-1].get("item", {}).get("kind") == "thinking":
+            item = blocks[-1]["item"]
+            item["detail"] = (item["detail"] + text)[:1200]
+        else:
+            blocks.append({"kind": "activity", "item": {"kind": "thinking", "title": "Thought", "detail": text[:1200]}})
+    elif kind == "plan":
+        entries = event.get("entries") or []
+        steps = [{"step": e.get("content"), "status": e.get("status")} for e in entries if isinstance(e, dict)]
+        blocks.append({"kind": "activity", "item": tool_activity("update_plan", {"plan": steps})})
+    else:
+        cid = event.get("toolCallId")
+        if not isinstance(cid, str) or not cid:
+            return user
+        tool = (meta.get("x.ai/tool") or {}) if isinstance(meta, dict) else {}
+        name = tool.get("name") if isinstance(tool, dict) else None
+        item = state.get_pending(cid)
+        raw = event.get("rawInput")
+        args = {k: raw[k] for k in ("command", "description", "path", "file_path", "target_file", "pattern", "query")
+                if isinstance(raw, dict) and isinstance(raw.get(k), str)}
+        if item is None:
+            item = record_call(cur, state.pending, cid, name or event.get("title") or "Tool", args or None)
+        elif args:
+            item["detail"] = tool_detail(args)
+        if isinstance(event.get("title"), str) and event["title"].strip():
+            item["title"] = short(event["title"], 160)
+        if event.get("kind") in ("read", "edit", "search", "execute"):
+            item["category"] = "command" if event["kind"] == "execute" else event["kind"]
+        pieces = []
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "diff":
+                patch = edit_preview("edit", {"path": part.get("path"), "oldText": part.get("oldText") or "", "newText": part.get("newText") or ""})
+                if patch:
+                    item["patch"] = patch
+            if part.get("type") == "content" and isinstance(part.get("content"), dict):
+                pieces.append(part["content"])
+        status = event.get("status")
+        if pieces:
+            attach_result(item, pieces, status or "in_progress")
+        elif status in ("completed", "failed"):
+            item.setdefault("result", {"text": ""})["status"] = status
+    return user
+
+def run_grok():
+    from pathlib import Path
+    directory = profile_setting("GROK_HOME") or os.path.join(profile_home(), ".grok")
+    owner = grok_owner(Path(directory)) if os.path.isabs(directory) else None
+    if not owner:
+        return {"ok": False, "noSession": True, "error": "no confirmed Grok session"}
+    path, summary = owner
+    sid = path.parent.name
+    st = os.stat(path)
+    rev = f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}:" + rev_for_file(path.with_name("summary.json"))
+    spath, sdir = str(path), os.path.dirname(str(path))
+    if PREV_REV == rev:
+        return {"ok": True, "unchanged": True, "rev": rev, "sessionId": sid, "sessionPath": spath, "sessionDir": sdir}
+    model = summary.get("current_model_id")
+    prev_ckpt, cpath = _load_ckpt("grok", path, st)
+    if prev_ckpt and prev_ckpt.get("model") != model:
+        prev_ckpt = None
+    for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
+        try:
+            if use_ckpt:
+                state = TurnState(use_ckpt)
+                user = state.turns[-1] if use_ckpt.get("inUser") and state.turns and state.turns[-1].get("role") == "user" else None
+                if user and state.first_user and state.first_user.get("id") == user.get("id"):
+                    state.first_user = user
+                in_user = bool(use_ckpt.get("grokInUser"))
+                marked = bool(use_ckpt.get("grokMarked"))
+                prev_index = use_ckpt.get("grokPrevIndex")
+                offset = use_ckpt["offset"]
+                lines, new_offset, tail_hex = _read_complete_lines(path, offset, as_bytes=True)
+                pos = offset
+                for raw_line in lines:
+                    line_off = pos
+                    pos += len(raw_line)
+                    try:
+                        envelope = json.loads(raw_line)
+                        params = envelope.get("params", envelope)
+                        if not isinstance(params, dict) or params.get("sessionId") != sid:
+                            continue
+                        event = params.get("update")
+                        if not isinstance(event, dict):
+                            continue
+                        method = envelope.get("method", "session/update")
+                        ts = envelope.get("timestamp")
+                    except (ValueError, AttributeError):
+                        continue
+                    kind = event.get("sessionUpdate")
+                    meta = event.get("_meta") or {}
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    if method == "_x.ai/session/update" and kind == "rewind_marker":
+                        raise AbortIncremental()
+                    if method == "session/update" and kind == "user_message_chunk" and not meta.get("hostTurn"):
+                        index = meta.get("promptIndex")
+                        marked |= index is not None
+                        if (not in_user or index != prev_index) and (index is not None or not marked):
+                            new_user = True
+                        elif index is not None or not marked:
+                            new_user = False
+                        else:
+                            in_user, prev_index = True, index
+                            continue
+                        in_user, prev_index = True, index
+                        user = _grok_step(line_off, new_user, method, event, ts, state, model, user)
+                    else:
+                        in_user = False
+                        if kind != "user_message_chunk":
+                            user = _grok_step(line_off, False, method, event, ts, state, model, user)
+            else:
+                state = TurnState()
+                user = None
+                in_user = marked = False
+                prev_index = None
+                with open(path, "rb") as stream:
+                    for line_off, new_user, method, event, ts in grok_rows(stream, sid):
+                        kind = event.get("sessionUpdate")
+                        meta = event.get("_meta") or {}
+                        if not isinstance(meta, dict):
+                            meta = {}
+                        if method == "session/update" and kind == "user_message_chunk" and not meta.get("hostTurn"):
+                            index = meta.get("promptIndex")
+                            marked |= index is not None
+                            in_user, prev_index = True, index
+                        else:
+                            in_user = False
+                        user = _grok_step(line_off, new_user, method, event, ts, state, model, user)
+                    stream.seek(0, os.SEEK_END)
+                    end_pos = stream.tell()
+                    new_offset = end_pos if end_pos == 0 or _tail_hex(path, end_pos) else 0
+                    if new_offset == 0 and end_pos > 0:
+                        stream.seek(0)
+                        data_b = stream.read()
+                        nl = data_b.rfind(b"\n")
+                        new_offset = nl + 1 if nl >= 0 else 0
+                    tail_hex = _tail_hex(path, new_offset)
+            ckpt_meta = {
+                "offset": new_offset, "tailHex": tail_hex, "model": model,
+                "inUser": user is not None, "grokInUser": in_user,
+                "grokMarked": marked, "grokPrevIndex": prev_index,
+            } if cpath else None
+            page, _ = _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta)
+            title = summary.get("generated_title") or summary.get("session_summary") or (state.first_user["text"][:64] if state.first_user else None)
+            return {"ok": True, "agent": "grok", "sessionId": sid, "sessionPath": spath, "sessionDir": sdir,
+                    "rev": rev, "model": model, "title": title, **page}
+        except AbortIncremental:
+            continue
+
+def opencode_activity(block):
+    state = block.get("state") or {}
+    item = tool_activity(block.get("tool") or block.get("name") or "tool", state.get("input"))
+    if state.get("status") in ("completed", "error"):
+        failed = state["status"] == "error"
+        output = state.get("error") if failed else state.get("content", state.get("output"))
+        if isinstance(output, dict):
+            output = output.get("message")
+        attach_result(item, output, "failed" if failed else "completed")
+    return {"kind": "activity", "item": item}
+
+# ---------------- ANTIGRAVITY ----------------
+def _agy_step(o, state, model, context):
+    t = o.get("type")
+    if t == "USER_INPUT" and o.get("source") == "USER_EXPLICIT":
+        state.agy_calls.clear()
+        state.finalize_cur()
+        raw = o.get("content") or ""
+        m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
+        txt = m.group(1).strip() if m else re.sub(r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>", "", raw).strip()
+        media = o.get("media") or []
+        if txt or media:
+            state.add_user({
+                "role": "user",
+                "text": txt or "[image]",
+                "attachments": len(media),
+                "timestamp": o.get("created_at"),
+            })
+    elif t == "PLANNER_RESPONSE":
+        model = o.get("model") or model
+        inp = (o.get("input_tokens") or 0) + (o.get("cache_read_tokens") or 0)
+        outp = o.get("output_tokens") or 0
+        if inp or outp:
+            context = f"{inp // 1000}K in · {outp} out"
+        cur = state.ensure_cur(model, o.get("created_at"))
+        th = (o.get("thinking") or "").strip()
+        if th:
+            cur["raw_blocks"].append({"kind": "activity", "item": {"kind": "thinking", "title": "Thought", "detail": th[:1200]}})
+        state.agy_calls.clear()
+        for tc in (o.get("tool_calls") or []):
+            if isinstance(tc, dict):
+                name = tc.get("name") or "tool"
+                item = tool_activity(name, tc.get("args"))
+                cur["raw_blocks"].append({"kind": "activity", "item": item})
+                state.agy_calls.setdefault(str(name).upper(), []).append(item)
+        cnt = (o.get("content") or "").strip()
+        if cnt:
+            cur["raw_blocks"].append({"kind": "markdown", "text": cnt})
+    elif t in state.agy_calls and len(state.agy_calls[t]) == 1:
+        # A transcript step has a type but may omit its call ID.
+        # Repeated same-name calls in a parallel batch are ambiguous.
+        state_str = str(o.get("status") or "").upper()
+        if state_str in ("DONE", "ERROR", "FAILED"):
+            attach_result(state.agy_calls.pop(t)[0], o.get("content"), "completed" if state_str == "DONE" else "failed")
+    elif t == "ERROR_MESSAGE":
+        cur = state.ensure_cur(model, o.get("created_at"))
+        notice(cur, "Provider error", o.get("content"), failed=True)
+    return model, context
+
+def _agy_prefer_full(p):
+    if os.path.basename(p) == "transcript.jsonl":
+        full = os.path.join(os.path.dirname(p), "transcript_full.jsonl")
+        try:
+            if os.path.isfile(full) and (os.path.getsize(full) > 0 or os.path.getsize(p) == 0):
+                return full
+        except OSError:
+            pass
+    return p
+
+def run_antigravity():
+    base = os.path.join(profile_home(), ".gemini", "antigravity-cli", "brain")
+    target_uuid = SEL_ID
+    if not target_uuid and PID:
+        fd_dir = f"/proc/{PID}/fd"
+        if os.path.isdir(fd_dir):
+            for name in os.listdir(fd_dir):
+                try:
+                    lnk = os.readlink(os.path.join(fd_dir, name))
+                except Exception:
+                    continue
+                m = re.search(r"/(?:presence|conversations)/([0-9a-f-]{36})\.(?:lock|db)", lnk)
+                if m:
+                    target_uuid = m.group(1)
+                    break
+    path = None
+    cands = None
+    if target_uuid and not RESET_AT and PREV_PATH and os.path.isfile(PREV_PATH):
+        parts = PREV_PATH.split(os.sep)
+        if len(parts) >= 4 and parts[-4] == target_uuid:
+            path = _agy_prefer_full(PREV_PATH)
+    if not path:
+        import glob
+        by_uid = {}
+        for p in glob.glob(os.path.join(base, "*/.system_generated/logs/transcript.jsonl")):
+            by_uid[p.split(os.sep)[-4]] = _agy_prefer_full(p)
+        for p in glob.glob(os.path.join(base, "*/.system_generated/logs/transcript_full.jsonl")):
+            by_uid.setdefault(p.split(os.sep)[-4], p)
+        all_paths = paths_after_reset(
+            list(by_uid.values()),
+            lambda p: p.split(os.sep)[-4],
+        )
+        all_paths.sort(key=os.path.getmtime, reverse=True)
+        cands = []
+        for p in all_paths[:8]:
+            uid = p.split(os.sep)[-4]
+            cands.append({"id": uid, "title": uid[:8], "updated": int(os.path.getmtime(p))})
+        if target_uuid:
+            path = next((p for p in all_paths if p.split(os.sep)[-4] == target_uuid), None)
+        elif HINT:
+            matches = [p for p in all_paths if p.split(os.sep)[-4].lower().startswith(HINT)]
+            path = matches[0] if len(matches) == 1 else pick_by_fingerprint(matches, require_match=True)
+        else:
+            path = launch_match(all_paths, lambda p: p.split(os.sep)[-4].lower(), require_match=bool(PID or CWD))
+    if not path or not os.path.exists(path):
+        return {"ok": False, "noSession": True, "error": "no antigravity transcript"}
+    st = os.stat(path)
+    if not target_uuid and is_fresh_stale(st.st_mtime, path):
+        return {"ok": False, "noSession": True, "error": "stale antigravity transcript"}
+
+    sid = path.split(os.sep)[-4]
+    rev = f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
+    sdir = os.path.dirname(path)
+    if PREV_REV == rev:
+        return {"ok": True, "unchanged": True, "rev": rev, "sessionId": sid, "sessionPath": path, "sessionDir": sdir}
+    if cands is None:
+        cands = [{"id": sid, "title": sid[:8], "updated": int(st.st_mtime)}]
+
+    prev_ckpt, cpath = _load_ckpt("antigravity", path, st)
+    if prev_ckpt:
+        state = TurnState(prev_ckpt)
+        model, context = prev_ckpt.get("model"), prev_ckpt.get("context")
+        offset = prev_ckpt["offset"]
+    else:
+        state = TurnState()
+        model = context = None
+        offset = 0
+    lines, new_offset, tail_hex = _read_complete_lines(path, offset)
+    for line in lines:
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(o, dict):
+            model, context = _agy_step(o, state, model, context)
+    snap_state = state.clone_for_snap() if (not OUTPUT_PAGE and not REQ.get("searchHistory") and new_offset < st.st_size and offset == 0) else None
+    if snap_state is not None:
+        with open(path, "rb") as f:
+            f.seek(new_offset)
+            try:
+                o = json.loads(f.read().decode("utf-8", "replace"))
+                if isinstance(o, dict):
+                    model, context = _agy_step(o, state, model, context)
+            except Exception:
+                pass
+    ckpt_meta = {"offset": new_offset, "tailHex": tail_hex, "model": model, "context": context} if cpath else None
+    page, used_delta = _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state)
+    title = (state.first_user["text"][:48] if state.first_user and state.first_user.get("text") else sid[:8])
+    res = {
+        "ok": True, "unchanged": False, "agent": "antigravity",
+        "sessionId": sid, "sessionPath": path, "sessionDir": sdir,
+        "title": title, "model": model, "context": context, "rev": rev, **page,
+    }
+    if not used_delta:
+        res["candidates"] = cands
+    return res
+
+# ---------------- CLAUDE CODE ----------------
+def _claude_step(o, state, model, title, custom_title, context, seen_entries, seen_prompts):
+    t = o.get("type")
+    entry_id = o.get("uuid")
+    if t in ("user", "assistant", "attachment") and (o.get("isSidechain") or o.get("isMeta") or o.get("isCompactSummary")):
+        return model, title, custom_title, context
+    if t in ("user", "assistant", "attachment", "system") and isinstance(entry_id, str) and entry_id:
+        if entry_id in seen_entries:
+            return model, title, custom_title, context
+        seen_entries.add(entry_id)
+    if t == "ai-title" and o.get("aiTitle"):
+        title = o["aiTitle"]
+    elif t == "custom-title" and isinstance(o.get("customTitle"), str):
+        custom_title = o["customTitle"].strip() or None
+    elif t == "cost-state" and o.get("totalCostUSD") is not None:
+        context = "$" + f"{float(o['totalCostUSD']):.3f}"
+    elif t == "system" and o.get("subtype") == "compact_boundary":
+        cur = state.ensure_cur(model, o.get("timestamp"), entry_id)
+        notice(cur, "Context compacted")
+    elif t in ("user", "attachment"):
+        prompt_id = entry_id
+        if t == "attachment":
+            # A prompt delivered during a tool turn may exist only as
+            # this attachment. Queue-operation rows also cover inputs
+            # that the user took back before delivery.
+            queued = o.get("attachment")
+            if not isinstance(queued, dict) or queued.get("type") != "queued_command" or queued.get("commandMode") != "prompt":
+                return model, title, custom_title, context
+            origin = queued.get("origin")
+            author = origin.get("kind") if isinstance(origin, dict) else None
+            if (author != "human" and not (author is None and queued.get("typedByPerson") is True)) or queued.get("isMeta") or queued.get("promptRewritten"):
+                return model, title, custom_title, context
+            c = queued.get("prompt")
+            prompt_id = queued.get("source_uuid") or entry_id
+        else:
+            c = (o.get("message") or {}).get("content")
+        txt = ""
+        attachments = 0
+        if isinstance(c, str):
+            txt = clean_user_text(c)
+        elif isinstance(c, list):
+            attachments = sum(1 for b in c if isinstance(b, dict) and b.get("type") in ("image", "document"))
+            for b in c:
+                if t == "user" and isinstance(b, dict) and b.get("type") == "tool_result":
+                    item = state.pop_pending(b.get("tool_use_id"))
+                    status = {"interrupted": "interrupted", "user-rejected": "rejected"}.get(o.get("toolDenialKind"))
+                    attach_result(item, b.get("content"), status or ("failed" if b.get("is_error") else "returned"))
+            parts = [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"]
+            txt = clean_user_text("\n".join(parts))
+        if txt or attachments:
+            if not attachments and txt in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+                cur = state.ensure_cur(model, o.get("timestamp"), entry_id)
+                notice(cur, "Turn interrupted")
+                return model, title, custom_title, context
+            txt = claude_input(txt)
+            if not txt and not attachments:
+                return model, title, custom_title, context
+            row_id = None
+            if isinstance(prompt_id, str) and prompt_id:
+                if prompt_id in seen_prompts:
+                    return model, title, custom_title, context
+                seen_prompts.add(prompt_id)
+                row_id = "u-" + prompt_id
+            state.add_user({"role": "user", "text": txt, "attachments": attachments, "timestamp": o.get("timestamp")}, explicit_id=row_id)
+    elif t == "assistant":
+        msg = o.get("message") or {}
+        if msg.get("model") and msg["model"] != "<synthetic>":
+            model = msg["model"]
+        cur = state.ensure_cur(model, o.get("timestamp"), entry_id)
+        c = msg.get("content")
+        if isinstance(c, list):
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "thinking":
+                    th = (b.get("thinking") or "").strip()
+                    if th:
+                        cur["raw_blocks"].append({"kind": "activity", "item": {"kind": "thinking", "title": "Thought", "detail": th[:1200]}})
+                elif bt == "tool_use":
+                    record_call(cur, state.pending, b.get("id"), b.get("name", "tool"), b.get("input"))
+                elif bt == "text":
+                    txt = (b.get("text") or "").strip()
+                    if txt:
+                        if o.get("isApiErrorMessage"):
+                            notice(cur, "Provider error", txt, failed=True)
+                        else:
+                            cur["raw_blocks"].append({"kind": "markdown", "text": txt})
+    return model, title, custom_title, context
+
+def run_claude():
+    config = profile_setting("CLAUDE_CONFIG_DIR") or os.path.join(profile_home(), ".claude")
+    base = os.path.join(config, "projects")
+    session_id = SEL_ID
+    if PID and not session_id:
+        try:
+            with open(os.path.join(config, "sessions", f"{PID}.json")) as f:
+                owner = json.load(f)
+            if str(owner.get("pid")) == str(PID):
+                session_id = owner.get("sessionId")
+        except (OSError, ValueError):
+            pass
+    def claude_id(p):
+        return os.path.splitext(os.path.basename(p))[0].lower()
+
+    path = None
+    cands = None
+    pdir = os.path.join(base, re.sub(r"[^A-Za-z0-9]", "-", CWD)) if CWD else None
+    if PID and not SEL_ID and not RESET_AT and session_id and PREV_PATH and os.path.isfile(PREV_PATH):
+        if claude_id(PREV_PATH) == session_id.lower() and (not pdir or os.path.dirname(PREV_PATH) == pdir):
+            path = PREV_PATH
+
+    if not path:
+        import glob
+        paths = []
+        if pdir:
+            if os.path.isdir(pdir):
+                paths = glob.glob(os.path.join(pdir, "*.jsonl"))
+        else:
+            paths = glob.glob(os.path.join(base, "*/*.jsonl"))
+        if LAUNCH_ID and not RESET_AT:
+            paths = list(set(paths).union(glob.glob(os.path.join(base, "*", LAUNCH_ID + ".jsonl"))))
+        paths = paths_after_reset(paths, lambda p: os.path.splitext(os.path.basename(p))[0])
+        paths.sort(key=os.path.getmtime, reverse=True)
+        if not paths:
+            return {"ok": False, "noSession": True, "error": "no claude sessions"}
+        cands = [{"id": os.path.splitext(os.path.basename(p))[0], "title": os.path.splitext(os.path.basename(p))[0][:12], "updated": int(os.path.getmtime(p))} for p in paths[:8]]
+        path = next((p for p in paths if claude_id(p) == session_id.lower()), None) if session_id else launch_match(paths, claude_id, require_match=len(paths) > 1)
+    if not path or not os.path.exists(path):
+        return {"ok": False, "noSession": True, "error": "no active claude session"}
+    st = os.stat(path)
+    if is_fresh_stale(st.st_mtime, path):
+        return {"ok": False, "noSession": True, "error": "no active claude session"}
+
+    sid = os.path.splitext(os.path.basename(path))[0]
+    rev = f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
+    sdir = os.path.dirname(path)
+    if PREV_REV == rev:
+        return {"ok": True, "unchanged": True, "rev": rev, "sessionId": sid, "sessionPath": path, "sessionDir": sdir}
+    if cands is None:
+        cands = [{"id": sid, "title": sid[:12], "updated": int(st.st_mtime)}]
+
+    prev_ckpt, cpath = _load_ckpt("claude", path, st)
+    for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
+        try:
+            if use_ckpt:
+                state = TurnState(use_ckpt)
+                model = use_ckpt.get("model")
+                title = use_ckpt.get("title")
+                custom_title = use_ckpt.get("customTitle")
+                context = use_ckpt.get("context")
+                seen_entries = set(use_ckpt.get("seenEntries") or [])
+                seen_prompts = set(use_ckpt.get("seenPrompts") or [])
+                offset = use_ckpt["offset"]
+            else:
+                state = TurnState()
+                model = title = custom_title = context = None
+                seen_entries = set()
+                seen_prompts = set()
+                offset = 0
+            lines, new_offset, tail_hex = _read_complete_lines(path, offset)
+            for line in lines:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(o, dict):
+                    model, title, custom_title, context = _claude_step(o, state, model, title, custom_title, context, seen_entries, seen_prompts)
+            snap_state = state.clone_for_snap() if (not OUTPUT_PAGE and not REQ.get("searchHistory") and new_offset < st.st_size and offset == 0) else None
+            if snap_state is not None:
+                with open(path, "rb") as f:
+                    f.seek(new_offset)
+                    try:
+                        o = json.loads(f.read().decode("utf-8", "replace"))
+                        if isinstance(o, dict):
+                            model, title, custom_title, context = _claude_step(o, state, model, title, custom_title, context, seen_entries, seen_prompts)
+                    except Exception:
+                        pass
+            ckpt_meta = {
+                "offset": new_offset, "tailHex": tail_hex, "model": model, "title": title,
+                "customTitle": custom_title, "context": context,
+                "seenEntries": list(seen_entries), "seenPrompts": list(seen_prompts),
+            } if cpath else None
+            page, used_delta = _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state)
+            resolved_title = custom_title or title or (state.first_user["text"][:64] if state.first_user else None)
+            res = {
+                "ok": True, "unchanged": False, "agent": "claude",
+                "sessionId": sid, "sessionPath": path, "sessionDir": sdir,
+                "title": resolved_title, "model": model, "context": context, "rev": rev, **page,
+            }
+            if not used_delta:
+                res["candidates"] = cands
+            return res
+        except AbortIncremental:
+            continue
+
+# ---------------- PI AGENT ----------------
+PI_PROGRESS_ENV = {}
+
+def pi_sources():
+    from pathlib import Path
+    # Pi resolves these from the agent's environment, which may differ from hc.
+    keys = ("PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "HOME", "USERPROFILE", "PI_SUBAGENTS_TEMP_ROOT", "TMPDIR")
+    env = {k: os.environ.get(k) for k in keys}
+    argv = REQ.get("piSessionArgs") or []
+    started_ms = CREATED_MS or 0
+    if PID:
+        proc = Path("/proc") / str(PID)
+        try:
+            foreground = os.fsdecode((proc / "cmdline").read_bytes()).split("\0")
+            if REQ.get("piSessionArgs") is None:
+                argv = foreground[:foreground.index("--")] if "--" in foreground else foreground
+            # A shell terminal can predate the Pi program launched inside it.
+            ticks = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+            boot = next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
+            started_ms = max(started_ms, int((int(boot) + ticks / os.sysconf("SC_CLK_TCK")) * 1000))
+        except (OSError, ValueError, IndexError, StopIteration, AttributeError):
+            pass
+        try:
+            process_env = {}
+            for setting in (proc / "environ").read_bytes().split(b"\0"):
+                k, _, v = setting.partition(b"=")
+                if os.fsdecode(k) in keys:
+                    process_env[os.fsdecode(k)] = os.fsdecode(v)
+            env = process_env
+        except OSError:
+            pass
+    PI_PROGRESS_ENV.update(env)
+    def option(name):
+        for index in range(len(argv) - 2, -1, -1):
+            if argv[index] == name:
+                return argv[index + 1]
+        return None
+    session = option("--session")
+    requested_id = option("--session-id")
+    resumed = IS_RESUMED or bool(session or requested_id) or any(arg in ("--continue", "-c", "--resume", "-r") for arg in argv)
+    if "--no-session" in argv:
+        return [], started_ms, resumed, None, False
+    home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
+    def anchored(value, base):
+        value = str(value)
+        if value == "~" or value.startswith(("~/", "~\\")):
+            return home / value[2:]
+        return Path(base) / value
+    launch_cwd = REQ.get("piLaunchCwd") or CWD
+    agent_dir = anchored(env.get(keys[0]) or "~/.pi/agent", launch_cwd)
+    custom_dir = option("--session-dir") or env.get(keys[1])
+    if not custom_dir:
+        for settings in (Path(CWD) / ".pi/settings.json", agent_dir / "settings.json"):
+            try:
+                custom_dir = json.loads(settings.read_text(encoding="utf8")).get("sessionDir")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(custom_dir, str) and custom_dir:
+                break
+    custom = isinstance(custom_dir, str) and bool(custom_dir)
+    def header(path):
+        if not path.is_file():
+            return {}
+        try:
+            with path.open("rb") as stream:
+                row = json.loads(stream.readline(65536))
+            return row if isinstance(row, dict) else {}
+        except (ValueError, OSError):
+            return {}
+    roots = {CWD} if CWD else set()
+    explicit = None
+    if session:
+        # The foreground process may have started inside a shell that changed
+        # directory since its terminal was created. Prefer its actual cwd.
+        for anchor in dict.fromkeys((CWD, launch_cwd)):
+            path = anchored(session, anchor).resolve()
+            meta = header(path)
+            if meta.get("type") == "session" and isinstance(meta.get("cwd"), str):
+                explicit = path
+                roots.add(meta["cwd"])
+                break
+    preferred = str(explicit) if explicit else None
+    stores = set()
+    if custom:
+        stores.add(anchored(custom_dir, CWD))
+    else:
+        for root in roots:
+            encoded = "--" + re.sub(r"[/\\:]", "-", re.sub(r"^[/\\]", "", root)) + "--"
+            stores.add(agent_dir / "sessions" / encoded)
+    if explicit:
+        # Pi saves /new next to the originally opened file, even when its
+        # saved project differs from the shell's working directory.
+        stores.add(explicit.parent)
+    candidates = {p for directory in stores for p in directory.glob("*.jsonl")}
+    if not stores and not CWD:
+        candidates.update((agent_dir / "sessions").glob("*/*.jsonl"))
+    if explicit:
+        candidates.add(explicit)
+    matches, id_matches = [], []
+    roots = {os.path.normcase(os.path.normpath(r)) for r in roots}
+    for path in candidates:
+        meta = header(path)
+        if meta.get("type") == "session":
+            saved = meta.get("cwd")
+            if not isinstance(saved, str) or (roots and os.path.normcase(os.path.normpath(saved)) not in roots):
+                continue
+            sid = meta.get("id")
+            if isinstance(sid, str) and (sid == requested_id or (session and not explicit and sid.startswith(session))):
+                id_matches.append(str(path))
+        elif custom or explicit or not meta:
+            continue
+        matches.append(str(path))
+    if not preferred and len(id_matches) == 1:
+        preferred = id_matches[0]
+    return matches, started_ms, resumed, preferred, bool(session or requested_id)
+
+_PI_NONWORD_RE = re.compile(r"[\W_]+")
+_PI_ASCII_DEL = bytes(b for b in range(128) if not (48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122))
+_PI_ASCII_DEL_HIGH = _PI_ASCII_DEL + bytes(range(128, 256))
+_PI_ASCII_LOWER = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
+
+def _tail_bytes(path, size):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            end = f.tell()
+            f.seek(max(0, end - size))
+            return f.read()
+    except OSError:
+        return b""
+
+def _pi_exact_hits(raw, cand_samples):
+    b_low = raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL)
+    has_weird = b"\xc4\xb0" in b_low or b"\xe2\x84\xaa" in b_low
+    hits = set()
+    undecided = []
+    b_asc = None
+    for s in cand_samples:
+        sb = s.encode("utf-8")
+        if sb in b_low:
+            hits.add(s)
+            continue
+        if has_weird or not s.isascii():
+            undecided.append(s)
+            continue
+        if b_asc is None:
+            b_asc = raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH)
+        if sb in b_asc:
+            undecided.append(s)
+    if undecided:
+        tail = _PI_NONWORD_RE.sub("", b_low.decode("utf-8", "replace")).lower()
+        for s in undecided:
+            if s in tail:
+                hits.add(s)
+    return hits
+
+def pi_session_match(paths, samples, started_ms, resumed, preferred, has_selector, prev_path=None):
+    if SEL_ID:
+        selected = [p for p in paths if os.path.basename(p) == SEL_ID]
+        return selected[0] if len(selected) == 1 else None
+    if not has_selector and len(paths) == 1 and (resumed or os.path.getmtime(paths[0]) * 1000 >= started_ms - 5000):
+        return paths[0]
+    if not samples:
+        match = pick_by_fingerprint(paths, require_match=True) if len(paths) <= 6 else None
+        if match:
+            return match
+        if not FPS and preferred in paths and not RESET_AT and not any(
+            p != preferred and os.path.getmtime(p) * 1000 >= started_ms - 5000 for p in paths
+        ):
+            return preferred
+        return None
+    # Match the terminal's rendered letters and digits. Markdown punctuation,
+    # TUI borders, wrapping and JSON quoting often hide every verbatim match.
+    # Refuse ties and insist on evidence unique to this file.
+    # Long-lived workspaces can have hundreds of sessions. Compare every
+    # candidate within the read budget instead of dropping the entire lookup.
+    tail_size = min(512 * 1024, (32 * 1024 * 1024) // len(paths))
+    probe_first = prev_path if prev_path in paths else (preferred if preferred in paths else paths[0])
+    raw0 = _tail_bytes(probe_first, tail_size)
+    hits0 = _pi_exact_hits(raw0, samples)
+    n_total = len(samples)
+    k_hits = len(hits0)
+    witness_pool = []
+    for s in sorted(hits0, key=lambda item: (0 if item.isascii() else 1, -len(item))):
+        if s.isascii():
+            witness_pool.append((s, (True, s.encode("ascii"), None)))
+        else:
+            req_asc = [m.group(0).encode("ascii") for m in re.finditer(r"[a-z0-9]{4,}", s)]
+            req_raw = [ch.encode("utf-8") for ch in dict.fromkeys(
+                c for c in s if ord(c) >= 128 and c == c.lower() == c.upper()
+            )][:6]
+            if req_asc or req_raw:
+                witness_pool.append((s, (False, req_asc, req_raw)))
+    if k_hits > 0 and witness_pool:
+        need = max(1 if len(witness_pool[0][0]) >= 32 else 2, n_total - k_hits + 1)
+        if len(witness_pool) >= need:
+            witnesses = witness_pool[:need]
+            if len(witnesses) >= 2 or any(len(s) >= 32 for s, _ in witnesses):
+                need_b_asc = any(kind[0] or kind[1] for _, kind in witnesses)
+                all_clear = True
+                for p in paths:
+                    if p == probe_first:
+                        continue
+                    raw = _tail_bytes(p, tail_size)
+                    if b"\xc4\xb0" in raw or b"\xe2\x84\xaa" in raw:
+                        all_clear = False
+                        break
+                    b_asc = raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH) if need_b_asc else None
+                    for _, kind in witnesses:
+                        if kind[0]:
+                            if kind[1] in b_asc:
+                                all_clear = False
+                                break
+                        else:
+                            _, req_asc, req_raw = kind
+                            if (not req_raw or all(r in raw for r in req_raw)) and (not req_asc or all(r in b_asc for r in req_asc)):
+                                all_clear = False
+                                break
+                    if not all_clear:
+                        break
+                if all_clear:
+                    return probe_first
+
+    ascii_map = {}
+    mixed = []
+    for s in samples:
+        if s.isascii():
+            ascii_map[s.encode("ascii")] = s
+        else:
+            req_raw = [ch.encode("utf-8") for ch in dict.fromkeys(
+                c for c in s if ord(c) >= 128 and c == c.lower() == c.upper()
+            )][:6]
+            req_asc = [m.group(0).encode("ascii") for m in re.finditer(r"[a-z0-9]{4,}", s)]
+            mixed.append((s, req_raw, req_asc))
+    asc_keys = list(ascii_map.keys())
+    raws = {}
+    entries = [(probe_first, hits0, True)] if hits0 else []
+    for p in paths:
+        if p == probe_first:
+            continue
+        raw = _tail_bytes(p, tail_size)
+        if b"\xc4\xb0" in raw or b"\xe2\x84\xaa" in raw:
+            hits = _pi_exact_hits(raw, samples)
+            if hits:
+                entries.append((p, hits, True))
+            continue
+        b_asc = raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH)
+        uhits = {ascii_map[sb] for sb in asc_keys if sb in b_asc}
+        for s, req_raw, req_asc in mixed:
+            if req_asc and not all(r in b_asc for r in req_asc):
+                continue
+            if req_raw and not all(r in raw for r in req_raw):
+                continue
+            uhits.add(s)
+        if uhits:
+            raws[p] = raw
+            entries.append((p, uhits, False))
+    while True:
+        entries.sort(key=lambda pair: len(pair[1]), reverse=True)
+        if not entries or not entries[0][1]:
+            return None
+        bp, bh, b_exact = entries[0]
+        if not b_exact:
+            entries[0] = (bp, _pi_exact_hits(raws[bp], bh), True)
+            continue
+        refined_tie = False
+        for i in range(1, len(entries)):
+            op, oh, o_exact = entries[i]
+            if len(oh) >= len(bh):
+                if not o_exact:
+                    entries[i] = (op, _pi_exact_hits(raws[op], oh), True)
+                    refined_tie = True
+                    break
+                return None
+        if refined_tie:
+            continue
+        unique = bh.difference(*(oh for _, oh, _ in entries[1:]))
+        if len(unique) >= 2 or any(len(s) >= 32 for s in unique):
+            return bp
+        refined_overlap = False
+        for i in range(1, len(entries)):
+            op, oh, o_exact = entries[i]
+            if not o_exact and (bh & oh):
+                entries[i] = (op, _pi_exact_hits(raws[op], oh), True)
+                refined_overlap = True
+                break
+        if refined_overlap:
+            continue
+        return None
+
+def pi_branch(path):
+    # On reload Pi 1.5 sets the persisted leaf to the last non-header entry.
+    # Index offsets, not raw messages (a single tool result can contain media).
+    with open(path, "rb") as stream:
+        nodes, sequential = {}, []
+        leaf = None
+        while True:
+            offset = stream.tell()
+            line = stream.readline()
+            if not line:
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("type") == "session":
+                continue
+            key = row.get("id")
+            if isinstance(key, str) and "parentId" in row:
+                nodes[key] = (offset, row.get("parentId"))
+                leaf = key
+            elif leaf is None:
+                sequential.append(offset)
+        if leaf is None:
+            offsets = sequential   # Pi v1 logs were linear.
+        else:
+            offsets, visited = [], set()
+            while isinstance(leaf, str) and leaf in nodes and leaf not in visited:
+                visited.add(leaf)
+                offset, leaf = nodes[leaf]
+                offsets.append(offset)
+            offsets.reverse()
+        for offset in offsets:
+            stream.seek(offset)
+            yield json.loads(stream.readline())
+
+def progress_json(path):
+    try:
+        if path.is_symlink() or not path.is_file():
+            return {}
+        with path.open("rb") as stream:
+            raw = stream.read(2 * 1024 * 1024)
+        value = json.JSONDecoder().raw_decode(raw.decode("utf-8", "ignore").lstrip())[0]
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+def pi_goal_summary(goal):
+    if not isinstance(goal, dict) or not isinstance(goal.get("objective"), str):
+        return None
+    tasks = []
+    def visit(items, depth):
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+                continue
+            tasks.append({"title": short(item["title"], 240), "status": short(item.get("status"), 32),
+                          "current": bool(item.get("id") and item["id"] == goal.get("currentTaskId")), "depth": depth})
+            if depth < 12:
+                visit(item.get("subtasks"), depth + 1)
+    task_list = goal.get("taskList")
+    if isinstance(task_list, dict):
+        visit(task_list.get("tasks"), 0)
+    return {"id": goal.get("id"), "objective": short(goal["objective"], 800), "status": short(goal.get("status"), 32),
+            "tasks": tasks[:80], "total": len(tasks), "done": sum(t["status"] == "complete" for t in tasks),
+            "skipped": sum(t["status"] == "skipped" for t in tasks),
+            "current": next((t["title"] for t in tasks if t["current"]), None),
+            "reason": short(goal.get("pauseReason"), 320), "verify": short(goal.get("verificationContract"), 400)}
+
+def pi_progress(sid, source):
+    if not isinstance(source, dict) or source.get("sessionId") != sid:
+        return {}
+    import hashlib
+    from pathlib import Path
+    goal_id = source.get("goalId")
+    files = []
+    if isinstance(goal_id, str) and goal_id:
+        root = Path(source["storageRoot"]) if source.get("storageRoot") else Path(source.get("cwd") or CWD) / ".pi" / "goals"
+        suffix = re.sub(r"[^a-zA-Z0-9_-]", "_", goal_id)[:80]
+        for folder, prefix in [(root, "active_goal_"), (root / "archived", "goal_")]:
+            if not folder.is_symlink():
+                files.extend(("goal", p) for p in sorted(folder.glob(prefix + "*_" + suffix + ".md"), reverse=True)[:4])
+    runs = source.get("runs") or []
+    calls = source.get("calls") or []
+    if runs or calls:
+        import tempfile
+        from urllib.parse import quote
+        custom = PI_PROGRESS_ENV.get("PI_SUBAGENTS_TEMP_ROOT")
+        scope = "uid-" + str(os.getuid()) if hasattr(os, "getuid") else "user-" + (re.sub(r"[^a-zA-Z0-9._-]+", "-", os.environ.get("USERNAME", "unknown")).strip("-") or "unknown")
+        base = Path(custom) if custom else Path(PI_PROGRESS_ENV.get("TMPDIR") or tempfile.gettempdir()) / ("pi-subagents-" + scope)
+        base = base / "async-subagent-runs"
+        # A run can already be working while its tool invocation is still open.
+        run_ids = dict.fromkeys(r for r in runs if isinstance(r, str) and re.fullmatch(r"[\w-]{1,160}", r))
+        for call in calls:
+            if not isinstance(call, str) or not call:
+                continue
+            # pi-subagents uses encodeURIComponent for portable names and a digest otherwise.
+            segment = quote(call, safe="-_.!~*'()")
+            if (len(segment) > 255 or segment.endswith(".") or "%5C" in segment.upper()
+                    or re.search(r"\.[A-Za-z][A-Za-z0-9]{0,7}$", segment)
+                    or re.match(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", segment, re.I)):
+                segment = "~sha256-" + hashlib.sha256(call.encode()).hexdigest()
+            for marker in (base / ".active-runs" / "tool-calls" / segment).glob("*"):
+                if re.fullmatch(r"[\w-]{1,160}", marker.name):
+                    run_ids[marker.name] = None
+            for marker in (base / ".terminal-runs" / "@tool-calls" / segment).glob("*.json"):
+                rid = progress_json(marker).get("runId")
+                if isinstance(rid, str) and re.fullmatch(r"[\w-]{1,160}", rid):
+                    run_ids[rid] = None
+        files += [("run", base / rid / "status.json") for rid in run_ids if not (base / rid).is_symlink()]
+    readable = []
+    for kind, p in files:
+        try:
+            readable.append((kind, p, rev_for_file(p)))
+        except OSError:
+            pass
+    stamp = hashlib.sha256(json.dumps([(str(p), rev) for _, p, rev in readable]).encode()).hexdigest()
+    if REQ.get("progressRev") == stamp and PREV_REV and source == REQ.get("progressSource"):
+        return {"progressRev": stamp}
+    goal, members = None, []
+    for kind, p, _ in readable:
+        value = progress_json(p)
+        if kind == "goal":
+            if not goal and value.get("id") == goal_id:
+                goal = pi_goal_summary(value)
+            continue
+        if value.get("sessionId") not in (source.get("owner"), source.get("path")) or not value.get("sessionId"):
+            continue
+        steps = value.get("steps")
+        if not isinstance(steps, list) or not steps:
+            steps = [{"agent": value.get("mode") or "Subagent", "status": value.get("state")}]
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            members.append({"name": short(step.get("agent") or step.get("sessionName") or "Subagent", 90),
+                            "status": short(step.get("status") or value.get("state"), 32),
+                            "detail": short(step.get("progressText") or step.get("description") or step.get("sessionName"), 300)})
+    return {"progressRev": stamp, "progress": {"goal": goal, "members": members}}
+
+def _pi_step(o, state, source, model, provider, thinking_lvl, legacy_goal, sync_members):
+    t = o.get("type")
+    if t == "custom":
+        data = o.get("data")
+        if isinstance(data, dict) and o.get("customType") == "pi-goal-focus":
+            source["goalId"] = data.get("focusedGoalId")
+            source["storageRoot"] = data.get("storageRoot") if isinstance(data.get("storageRoot"), str) else None
+            legacy_goal = None
+        elif isinstance(data, dict) and o.get("customType") == "pi-goal-state" and "goalId" not in source:
+            legacy_goal = pi_goal_summary(data.get("goal"))
+    elif t == "model_change":
+        model = o.get("modelId") or model
+        provider = o.get("provider") or provider
+    elif t == "thinking_level_change":
+        thinking_lvl = o.get("thinkingLevel") or thinking_lvl
+    elif t == "compaction":
+        cur = state.ensure_cur(model, o.get("timestamp"))
+        notice(cur, "Context compacted", o.get("summary"))
+    elif t == "custom_message" and o.get("display") is True:
+        content = o.get("content")
+        detail = content if isinstance(content, str) else "\n".join(b["text"] for b in (content or []) if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+        cur = state.ensure_cur(model, o.get("timestamp"))
+        cur["raw_blocks"].append({"kind": "activity", "item": {"kind": "notice", "title": str(o.get("customType") or "Session notice")[:100], "detail": detail[:1200]}})
+    elif t == "message":
+        msg = o.get("message") or {}
+        role = msg.get("role")
+        c = msg.get("content")
+        if role == "user":
+            txt = c if isinstance(c, str) else "\n".join(b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text")
+            txt = txt.strip()
+            attachments = sum(1 for b in c if isinstance(b, dict) and b.get("type") == "image") if isinstance(c, list) else 0
+            if txt or attachments:
+                state.add_user({"role": "user", "text": txt, "attachments": attachments, "timestamp": o.get("timestamp")})
+        elif role == "toolResult":
+            if msg.get("toolName") == "subagent" and isinstance(msg.get("details"), dict):
+                details = msg["details"]
+                rid = details.get("asyncId") or details.get("runId")
+                if isinstance(rid, str):
+                    source["runs"].append(rid)
+                    if msg.get("toolCallId") in source["calls"]:
+                        source["calls"].remove(msg["toolCallId"])
+                for result in details.get("results") or []:
+                    if isinstance(result, dict) and not details.get("asyncId") and result.get("agent") and isinstance(result.get("exitCode"), int):
+                        sync_members.append({"name": short(result["agent"]), "detail": short(result.get("task"), 300),
+                                             "status": "complete" if result["exitCode"] == 0 else "failed"})
+            attach_result(state.pop_pending(msg.get("toolCallId")), c, "failed" if msg.get("isError") else "returned")
+        elif role == "assistant":
+            model = msg.get("model") or model
+            provider = msg.get("provider") or provider
+            cur = state.ensure_cur(model, o.get("timestamp"))
+            for b in c if isinstance(c, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "thinking":
+                    th = (b.get("thinking") or "").strip()
+                    if th:
+                        cur["raw_blocks"].append({"kind": "activity", "item": {"kind": "thinking", "title": "Thought", "detail": th[:1200]}})
+                elif bt == "toolCall":
+                    if b.get("name") == "subagent" and isinstance(b.get("id"), str):
+                        source["calls"].append(b["id"])
+                    record_call(cur, state.pending, b.get("id"), b.get("name", "tool"), b.get("arguments"))
+                elif bt == "text":
+                    txt = (b.get("text") or "").strip()
+                    if txt:
+                        cur["raw_blocks"].append({"kind": "markdown", "text": txt})
+            if msg.get("stopReason") == "error":
+                notice(cur, "Provider error", msg.get("errorMessage"), failed=True)
+            elif msg.get("stopReason") == "aborted":
+                notice(cur, "Turn interrupted")
+    return model, provider, thinking_lvl, legacy_goal
+
+def run_pi():
+    import hashlib
+    paths, started_ms, resumed, preferred, has_selector = pi_sources()
+    paths = paths_after_reset(paths, os.path.basename)
+    stats = {p: os.stat(p) for p in paths}
+    paths.sort(key=lambda p: (stats[p].st_mtime, p), reverse=True)
+    if not paths:
+        return {"ok": False, "noSession": True, "error": "no pi sessions"}
+
+    cands = [{"id": os.path.basename(p), "title": os.path.basename(p).split("_")[-1].replace(".jsonl", "")[:12], "updated": int(stats[p].st_mtime)} for p in paths[:8]]
+    samples = [s for s in REQ.get("piScreen", []) if isinstance(s, str) and len(s) >= 18]
+    keep_prev = bool(REQ.get("keepPrevOnStreaming")) and not RESET_AT
+    # Unchanged screen, process and candidate revisions mean the same answer.
+    stamps = {p: f"{s.st_ino}:{s.st_mtime_ns}:{s.st_size}" for p, s in stats.items()}
+    digest = hashlib.sha256(json.dumps([PID, CWD, SEL_ID, resumed, started_ms, preferred, has_selector, MAX_TURNS, stamps, samples, FPS, keep_prev]).encode()).hexdigest()
+    previous = PREV_REV.split(":", 3) if isinstance(PREV_REV, str) else []
+    if len(previous) == 4 and previous[:2] == ["pi", digest]:
+        res = {"ok": True, "unchanged": True, "rev": PREV_REV, "historyRev": previous[2], "sessionId": previous[3], **pi_progress(previous[3], REQ.get("progressSource"))}
+        if PREV_PATH and os.path.basename(PREV_PATH) == previous[3] and os.path.isfile(PREV_PATH):
+            res["sessionPath"] = PREV_PATH
+            res["sessionDir"] = os.path.dirname(PREV_PATH)
+        return res
+    path = pi_session_match(paths, samples, started_ms, resumed, preferred, has_selector, prev_path=PREV_PATH)
+    if not path and keep_prev and PREV_PATH in stats:
+        path = PREV_PATH
+    if not path:
+        return {"ok": False, "noSession": True, "error": "no active pi session"}
+
+    sid = os.path.basename(path)
+    spath, sdir = str(path), os.path.dirname(str(path))
+    # A redraw can change the matching evidence without changing the file.
+    # Reconfirm ownership above, then skip replay and the large wire response.
+    history = hashlib.sha256(json.dumps([PID, path, stamps[path], MAX_TURNS, cands]).encode()).hexdigest()
+    rev = ":".join(("pi", digest, history, sid))
+    if len(previous) == 4 and previous[0] == "pi" and previous[2:] == [history, sid]:
+        return {"ok": True, "unchanged": True, "rev": rev, "historyRev": history, "sessionId": sid, "sessionPath": spath, "sessionDir": sdir, **pi_progress(sid, REQ.get("progressSource"))}
+
+    st = stats[path]
+    prev_ckpt, cpath = _load_ckpt("pi", path, st)
+    for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
+        try:
+            if use_ckpt:
+                state = TurnState(use_ckpt)
+                model = use_ckpt.get("model")
+                provider = use_ckpt.get("provider")
+                thinking_lvl = use_ckpt.get("thinkingLvl")
+                source = dict(use_ckpt.get("source") or {})
+                source["runs"] = list(source.get("runs") or [])
+                source["calls"] = list(source.get("calls") or [])
+                legacy_goal = use_ckpt.get("legacyGoal")
+                sync_members = list(use_ckpt.get("syncMembers") or [])
+                leaf_id = use_ckpt.get("leafId")
+                pi_v1 = bool(use_ckpt.get("piV1"))
+                offset = use_ckpt["offset"]
+                lines, new_offset, tail_hex = _read_complete_lines(path, offset, as_bytes=True)
+                for raw_line in lines:
+                    try:
+                        o = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if not isinstance(o, dict) or o.get("type") == "session":
+                        continue
+                    key = o.get("id")
+                    if isinstance(key, str) and "parentId" in o:
+                        if (leaf_id is not None and o.get("parentId") != leaf_id) or pi_v1:
+                            raise AbortIncremental()
+                        leaf_id = key
+                    else:
+                        if leaf_id is not None:
+                            raise AbortIncremental()
+                        pi_v1 = True
+                    model, provider, thinking_lvl, legacy_goal = _pi_step(
+                        o, state, source, model, provider, thinking_lvl, legacy_goal, sync_members)
+            else:
+                state = TurnState()
+                model = provider = thinking_lvl = legacy_goal = None
+                sync_members = []
+                with open(path, "rb") as stream:
+                    try:
+                        header = json.loads(stream.readline())
+                    except ValueError:
+                        header = {}
+                    stream.seek(0)
+                    source = {"sessionId": sid, "owner": header.get("id") if isinstance(header, dict) and header.get("type") == "session" else None,
+                              "path": spath, "cwd": header.get("cwd") if isinstance(header, dict) else CWD, "runs": [], "calls": []}
+                    nodes, sequential = {}, []
+                    leaf_id = None
+                    linear = True
+                    new_offset = 0
+                    while True:
+                        off = stream.tell()
+                        raw_line = stream.readline()
+                        if not raw_line:
+                            break
+                        if raw_line.endswith(b"\n"):
+                            new_offset = off + len(raw_line)
+                        try:
+                            row = json.loads(raw_line)
+                        except ValueError:
+                            continue
+                        if not isinstance(row, dict) or row.get("type") == "session":
+                            continue
+                        key = row.get("id")
+                        if isinstance(key, str) and "parentId" in row:
+                            parent_id = row.get("parentId")
+                            if linear and (sequential or key in nodes or (leaf_id is None and parent_id is not None) or (leaf_id is not None and parent_id != leaf_id)):
+                                linear = False
+                            nodes[key] = (off, parent_id)
+                            leaf_id = key
+                        elif leaf_id is None:
+                            sequential.append(off)
+                        else:
+                            continue
+                        if linear:
+                            model, provider, thinking_lvl, legacy_goal = _pi_step(
+                                row, state, source, model, provider, thinking_lvl, legacy_goal, sync_members)
+                    pi_v1 = leaf_id is None
+                    if not linear:
+                        state = TurnState()
+                        model = provider = thinking_lvl = legacy_goal = None
+                        sync_members = []
+                        source = {"sessionId": sid, "owner": header.get("id") if isinstance(header, dict) and header.get("type") == "session" else None,
+                                  "path": spath, "cwd": header.get("cwd") if isinstance(header, dict) else CWD, "runs": [], "calls": []}
+                        if pi_v1:
+                            offsets = sequential
+                        else:
+                            offsets, visited = [], set()
+                            cur_leaf = leaf_id
+                            while isinstance(cur_leaf, str) and cur_leaf in nodes and cur_leaf not in visited:
+                                visited.add(cur_leaf)
+                                off, cur_leaf = nodes[cur_leaf]
+                                offsets.append(off)
+                            offsets.reverse()
+                        for off in offsets:
+                            stream.seek(off)
+                            o = json.loads(stream.readline())
+                            model, provider, thinking_lvl, legacy_goal = _pi_step(
+                                o, state, source, model, provider, thinking_lvl, legacy_goal, sync_members)
+                tail_hex = _tail_hex(path, new_offset)
+            source_ckpt = {**source, "runs": list(source["runs"]), "calls": list(source["calls"])}
+            source_out = dict(source)
+            for key in ("calls", "runs"):
+                source_out[key] = list(dict.fromkeys(source_out[key]))[-48:]
+            ckpt_meta = {
+                "offset": new_offset, "tailHex": tail_hex, "leafId": leaf_id, "piV1": pi_v1,
+                "model": model, "provider": provider, "thinkingLvl": thinking_lvl,
+                "source": source_ckpt, "legacyGoal": legacy_goal, "syncMembers": sync_members[-32:],
+            } if cpath else None
+            page, used_delta = _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta)
+            disp_model = f"{model} • {thinking_lvl}" if (model and thinking_lvl) else model
+            title = (state.first_user["text"][:48] if state.first_user and state.first_user.get("text") else sid[:12])
+            res = {
+                "ok": True, "unchanged": False, "agent": "pi",
+                "progressSource": source_out, "legacyGoal": legacy_goal, "syncMembers": sync_members[-32:], **pi_progress(sid, source_out),
+                "sessionId": sid, "sessionPath": spath, "sessionDir": sdir,
+                "title": title, "model": disp_model, "modelId": model, "provider": provider,
+                "thinkingLevel": thinking_lvl, "context": None,
+                "rev": rev, "historyRev": history, **page,
+            }
+            if not used_delta:
+                res["candidates"] = cands
+            return res
+        except AbortIncremental:
+            continue
+
+# ---------------- CODEX ----------------
+CODEX_SKIP_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<INSTRUCTIONS>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<user_instructions>",
+    "<skill>",
+    "<turn_aborted>",
+)
+
+def codex_records(stream):
+    # Codex can log a prompt as event_msg, response_item or both, with generated
+    # context sharing the response's turn_id. Reconcile only this input batch.
+    batch = []
+    def flush():
+        events, native, skip, paired_turns = {}, {}, set(), set()
+        for index, (row, text, _, _) in enumerate(batch):
+            if row["type"] == "event_msg" and row["payload"].get("type") == "item_completed" and text is not None:
+                native.setdefault(text.strip(), []).append(index)
+        for index, (row, text, _, _) in enumerate(batch):
+            if row["type"] == "event_msg" and text is not None:
+                if row["payload"].get("type") == "user_message" and native.get(text.strip()):
+                    match = native[text.strip()].pop(0)
+                    batch[match][3] = max(batch[match][3], batch[index][3])
+                    skip.add(index)
+                    continue
+                events.setdefault(text.strip(), []).append(index)
+        for index, (row, text, turn_id, media) in enumerate(batch):
+            if text is None or row["type"] != "response_item" or not events.get(text.strip()):
+                continue
+            match = events[text.strip()].pop(0)
+            batch[match][3] = max(batch[match][3], media)
+            skip.add(index)
+            if turn_id:
+                paired_turns.add(turn_id)
+        for index, (row, text, turn_id, media) in enumerate(batch):
+            if index in skip or (row["type"] == "response_item" and turn_id and turn_id in paired_turns):
+                continue
+            if text is not None:
+                row = {**row, "type": "visible_user", "text": text if text.strip() else "", "attachments": media}
+            yield row
+        batch.clear()
+
+    for line in stream:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+            continue
+        kind, payload = row.get("type"), row["payload"]
+        pt = payload.get("type")
+        item = payload.get("item")
+        if kind == "event_msg" and pt == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
+            content = [b for b in item.get("content") or [] if isinstance(b, dict)]
+            text = "\n".join(b["text"] for b in content if b.get("type") == "text" and isinstance(b.get("text"), str))
+            media = sum(b.get("type") in ("image", "local_image", "localImage") for b in content)
+            batch.append([row, text, None, media])
+        elif kind == "event_msg" and pt == "user_message":
+            text = payload.get("message") or ""
+            if isinstance(text, str):
+                media = len(payload.get("images") or []) + len(payload.get("local_images") or [])
+                batch.append([row, text, None, media])
+        elif kind == "response_item" and pt == "message" and payload.get("role") == "user":
+            blocks = [b for b in payload.get("content") or [] if isinstance(b, dict)]
+            texts = [b["text"] for b in blocks if b.get("type") in ("input_text", "text") and isinstance(b.get("text"), str)]
+            text = "\n".join(t for t in texts if t.strip() and not t.lstrip().startswith(CODEX_SKIP_PREFIXES))
+            media = sum(b.get("type") in ("input_image", "image") for b in blocks)
+            meta = payload.get("internal_chat_message_metadata_passthrough")
+            batch.append([row, text, meta.get("turn_id") if isinstance(meta, dict) else None, media])
+        elif kind == "response_item" or pt in ("thread_rolled_back", "turn_aborted", "error", "task_started", "turn_started"):
+            yield from flush()
+            yield row
+        elif batch:
+            batch.append([row, None, None, 0])
+        else:
+            yield row
+    yield from flush()
+
+class codex_stream:
+    def __init__(self, path):
+        self.path = path
+        self.stream = None
+        self.child = None
+
+    def __enter__(self):
+        if not self.path.endswith(".zst"):
+            self.stream = open(self.path, "rb")
+            return self.stream
+        try:
+            from compression import zstd
+        except ImportError:
+            import shutil, subprocess
+            command = shutil.which("zstd")
+            if not command:
+                raise OSError("Compressed Codex history needs Python 3.14+ or zstd")
+            self.child = subprocess.Popen([command, "-dc", "--", self.path], stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL)
+            return self.child.stdout
+        self.stream = zstd.open(self.path, "rb")
+        return self.stream
+
+    def __exit__(self, *exc):
+        if self.child is not None:
+            try:
+                self.child.stdout.close()
+            finally:
+                if self.child.poll() is None:
+                    self.child.terminate()
+                self.child.wait()
+        elif self.stream is not None:
+            self.stream.close()
+
+def codex_input_segments(base, path):
+    # A rewind creates another rollout whose history_base names a byte prefix
+    # of a previous rollout. Never include the discarded suffix or guess a base.
+    segments = [(path, None)]
+    visited = {path}
+    while True:
+        current, limit = segments[-1]
+        with codex_stream(current) as stream:
+            header = stream.readline(limit if limit is not None else -1)
+        meta = json.loads(header).get("payload", {}) if header.strip() else {}
+        parent = meta.get("history_base")
+        if not parent:
+            break
+        uid, stop = parent.get("thread_id"), parent.get("end_byte_offset")
+        if not isinstance(uid, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", uid) or type(stop) is not int or stop < 0:
+            return None
+        if not stop:
+            break
+        import glob
+        matches = []
+        for root in (os.path.join(base, "*", "*", "*"), os.path.join(os.path.dirname(base), "archived_sessions")):
+            for separator in ("-", "_"):
+                stem = os.path.join(root, "rollout-*" + separator + uid + ".jsonl")
+                matches.extend(glob.glob(stem) or glob.glob(stem + ".zst"))
+        if len(matches) != 1 or matches[0] in visited:
+            return None
+        # Offsets refer to complete JSONL records; a replaced/truncated base
+        # must not silently contribute an unrelated prefix.
+        if not matches[0].endswith(".zst"):
+            with open(matches[0], "rb") as stream:
+                stream.seek(stop - 1)
+                if stream.read(1) != b"\n":
+                    return None
+        visited.add(matches[0])
+        segments.append((matches[0], stop))
+    return list(reversed(segments))
+
+def codex_lines(path, limit):
+    with codex_stream(path) as stream:
+        for line in stream:
+            if limit is not None:
+                limit -= len(line)
+                if limit < 0:
+                    raise ValueError("Invalid Codex history prefix")
+            yield line
+            if limit == 0:
+                if not line.endswith(b"\n"):
+                    raise ValueError("Incomplete Codex history prefix")
+                return
+        if limit:
+            raise ValueError("Incomplete Codex history prefix")
+
+def codex_progress(home, thread):
+    goal, members = None, []
+    if not thread:
+        return {"goal": goal, "members": members}
+    import sqlite3
+    from pathlib import Path
+    def read(name, sql):
+        db = Path(home) / name
+        if not db.is_file():
+            return []
+        try:
+            with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15) as conn:
+                return list(conn.execute(sql, (thread,)))
+        except (OSError, sqlite3.Error):
+            return []
+    for objective, status, budget, used in read("goals_1.sqlite", "SELECT objective,status,token_budget,tokens_used FROM thread_goals WHERE thread_id=?"):
+        goal = {"objective": short(objective, 800), "status": status, "tasks": [], "total": 0,
+                "usage": f"{used:,} / {budget:,} tokens" if isinstance(budget, int) and isinstance(used, int) else ""}
+    for nick, role, state in read("state_5.sqlite", """SELECT t.agent_nickname,t.agent_role,e.status
+            FROM thread_spawn_edges e JOIN threads t ON t.id=e.child_thread_id
+            WHERE e.parent_thread_id=? ORDER BY t.updated_at DESC LIMIT 48"""):
+        members.append({"name": short(nick or role or "Subagent"), "detail": short(role), "status": state})
+    return {"goal": goal, "members": members}
+
+def _codex_step(o, state, model, context, finished, allow_rollback=True):
+    t = o.get("type")
+    p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
+    pt = p.get("type")
+    if t == "visible_user":
+        if o["text"] or o["attachments"]:
+            state.add_user({"role": "user", "text": o["text"],
+                            "attachments": o["attachments"], "timestamp": o.get("timestamp")})
+    elif t == "turn_context" and p.get("model"):
+        model = p["model"]
+    elif t == "event_msg" and pt == "thread_rolled_back":
+        if not allow_rollback:
+            raise AbortIncremental()
+        count = p.get("num_turns")
+        if type(count) is int and count > 0:
+            users = [i for i, row in enumerate(state.turns) if row["role"] == "user"]
+            if users:
+                del state.turns[users[-min(count, len(users))]:]
+                state.total_turns = len(state.turns)
+                state.first_user = next((row for row in state.turns if row["role"] == "user"), None)
+                state.cur = None
+                state.pending.clear()
+                state.pending_older.clear()
+                finished.clear()
+                context = None
+    elif t == "event_msg" and pt == "model_reroute" and isinstance(p.get("to_model"), str):
+        model = p["to_model"]
+        state.ensure_cur(model, o.get("timestamp"))
+    elif t == "event_msg" and pt in ("error", "turn_aborted", "context_compacted"):
+        cur = state.ensure_cur(model, o.get("timestamp"))
+        notice(cur, {"error": "Provider error", "turn_aborted": "Turn interrupted",
+                     "context_compacted": "Context compacted"}[pt], p.get("message"), failed=pt == "error")
+    elif t == "event_msg" and pt == "item_completed" and isinstance(p.get("item"), dict):
+        native = p["item"]
+        call_id = native.get("id")
+        if native.get("type") not in ("CommandExecution", "FileChange") or not isinstance(call_id, str):
+            return model, context
+        cur = state.ensure_cur(model, o.get("timestamp"))
+        item = state.get_pending(call_id)
+        if native["type"] == "CommandExecution":
+            command = native.get("command") or []
+            command = " ".join(command) if isinstance(command, list) else command
+            if item is None:
+                item = record_call(cur, state.pending, call_id, "exec_command", {"cmd": command})
+            output = native.get("aggregated_output")
+        else:
+            if item is None:
+                files = list(native.get("changes") or {})
+                item = record_call(cur, state.pending, call_id, "apply_patch", {"files": files})
+                item["category"] = "edit"
+            output = "\n".join(v for v in (native.get("stdout"), native.get("stderr")) if isinstance(v, str) and v)
+        st_str = native.get("status")
+        status = "interrupted" if st_str in ("cancelled", "interrupted") else (
+            "failed" if st_str in ("failed", "declined") or native.get("exit_code") not in (None, 0) else "completed")
+        attach_result(item, output, status)
+        finished.add(call_id)
+    elif t == "event_msg" and pt == "token_count":
+        u = (p.get("info") or {}).get("total_token_usage") or {}
+        if u.get("total_tokens"):
+            context = f"{u['total_tokens'] // 1000}K tokens total"
+    elif t == "response_item":
+        if pt == "message":
+            role = p.get("role")
+            blocks = p.get("content") or []
+            if role == "assistant":
+                cur = state.ensure_cur(model, o.get("timestamp"))
+                for b in blocks:
+                    if isinstance(b, dict) and b.get("type") in ("output_text", "text"):
+                        txt = (b.get("text") or "").strip()
+                        if txt:
+                            cur["raw_blocks"].append({"kind": "markdown", "text": txt})
+        elif pt in ("custom_tool_call", "function_call", "web_search_call"):
+            cur = state.ensure_cur(model, o.get("timestamp"))
+            arg = p.get("input") or p.get("arguments") or p.get("action")
+            call_id = p.get("call_id")
+            if call_id in finished:
+                # Completion can precede the raw call; retain its outcome
+                # while enriching the existing item with the requested patch.
+                item = state.get_pending(call_id)
+                if item is None:
+                    raise AbortIncremental()
+                item.update(tool_activity(p.get("name", pt), arg))
+            else:
+                record_call(cur, state.pending, call_id, p.get("name", pt), arg)
+        elif pt in ("function_call_output", "custom_tool_call_output"):
+            call_id = p.get("call_id")
+            if call_id not in finished:
+                attach_result(state.get_pending(call_id), p.get("output"))
+        elif pt == "reasoning":
+            cur = state.ensure_cur(model, o.get("timestamp"))
+            summary = "\n".join(s.get("text", "") for s in (p.get("summary") or []) if isinstance(s, dict) and s.get("text")).strip()
+            if summary:
+                cur["raw_blocks"].append({"kind": "activity", "item": {"kind": "thinking", "title": "Thought", "detail": summary[:1200]}})
+    return model, context
+
+def run_codex():
+    import hashlib
+    base = os.path.join(profile_setting("CODEX_HOME") or os.path.join(profile_home(), ".codex"), "sessions")
+    # A new CLI may hold its writer lock before its first rollout is written.
+    # In that interval a more recently modified sibling transcript belongs to another tab.
+    owned, open_files = set(), set()
+    if PID:
+        fd_dir = f"/proc/{PID}/fd"
+        try:
+            fd_names = os.listdir(fd_dir)
+        except OSError:
+            fd_names = []
+        for name in fd_names:
+            try:
+                target = os.readlink(os.path.join(fd_dir, name))
+            except OSError:
+                continue
+            lock = re.fullmatch(r"(.+)/thread-writer-locks/([a-fA-F0-9-]{36})\.lock", target)
+            if lock:
+                owned.add(lock.group(2))
+                base = os.path.join(lock.group(1), "sessions")
+            else:
+                rollout = re.search(r"/rollout-[^/]+-([a-fA-F0-9-]{36})(?:_[a-fA-F0-9-]{36})?\.jsonl$", target)
+                if rollout and os.path.isfile(target):
+                    owned.add(rollout.group(1))
+                    open_files.add(target)
+
+    path = None
+    cands = None
+    if PID and not SEL_ID and not RESET_AT and PREV_PATH and os.path.isfile(PREV_PATH):
+        prev_tid = codex_thread_id(os.path.basename(PREV_PATH))
+        if (open_files == {PREV_PATH}) or (not open_files and len(owned) == 1 and prev_tid in owned):
+            path = PREV_PATH
+
+    if not path:
+        import glob
+        pattern = os.path.join(base, "*/*/*/rollout-")
+        if open_files:
+            files = list(open_files)
+        elif owned:
+            import sqlite3
+            from pathlib import Path
+            files = []
+            for uid in owned:
+                # The thread row names the active incarnation after a rewind.
+                db = Path(base).parent / "state_5.sqlite"
+                active_path = None
+                if db.is_file():
+                    try:
+                        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as con:
+                            row = con.execute("SELECT rollout_path FROM threads WHERE id=?", (uid,)).fetchone()
+                        if row and row[0] and os.path.isfile(row[0]) and os.path.basename(row[0]).endswith((".jsonl", ".jsonl.zst")):
+                            active_path = row[0]
+                    except (OSError, sqlite3.Error, ValueError):
+                        pass
+                rollouts = [pattern + "*-" + uid + tail + ".jsonl" for tail in ("", "_*")]
+                files.extend([active_path] if active_path else
+                             [p for stem in rollouts for p in (glob.glob(stem) or glob.glob(stem + ".zst"))])
+        else:
+            files = glob.glob(pattern + "*.jsonl") + glob.glob(pattern + "*.jsonl.zst")
+        all_p = paths_after_reset(files, os.path.basename)
+        all_p.sort(key=os.path.getmtime, reverse=True)
+        if not all_p:
+            return {"ok": False, "noSession": True, "error": "no codex sessions"}
+
+        matched = []
+        compression_error = None
+        recent = all_p[:40]
+        if LAUNCH_ID and not RESET_AT and not owned:
+            recent.extend(p for p in all_p[40:] if codex_thread_id(os.path.basename(p)) == LAUNCH_ID)
+        if RESET_AT:
+            import datetime
+        for p in recent:
+            try:
+                with codex_stream(p) as f:
+                    first = json.loads(f.readline())
+                if RESET_AT:
+                    started = first.get("timestamp") or first.get("payload", {}).get("timestamp")
+                    if started:
+                        started_ms = datetime.datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp() * 1000
+                        if started_ms < RESET_AT:
+                            continue
+                meta = first.get("payload", {})
+                if (isinstance(meta.get("source"), dict) and "subagent" in meta["source"]) or meta.get("thread_source") == "subagent":
+                    continue
+                scwd = meta.get("cwd")
+                exact_launch = LAUNCH_ID and not RESET_AT and meta.get("id", meta.get("session_id")) == LAUNCH_ID and codex_thread_id(os.path.basename(p)) == LAUNCH_ID
+                if owned or exact_launch or not CWD or (scwd and os.path.normcase(os.path.normpath(scwd)) == os.path.normcase(CWD)):
+                    matched.append(p)
+            except OSError as error:
+                if p.endswith(".zst"):
+                    compression_error = str(error)
+                continue
+            except (ValueError, TypeError, AttributeError):
+                continue
+        paths = matched
+        if not paths:
+            if compression_error:
+                return {"ok": False, "error": compression_error}
+            return {"ok": False, "noSession": True, "error": "no codex sessions"}
+        cands = [{"id": os.path.basename(p), "title": os.path.basename(p)[-18:-6], "updated": int(os.path.getmtime(p))} for p in paths[:8]]
+        if SEL_ID:
+            path = next((p for p in paths if os.path.basename(p) == SEL_ID), None)
+        elif owned:
+            path = pick_by_fingerprint(paths, require_match=len(paths) > 1)
+        else:
+            path = launch_match(paths, lambda p: codex_thread_id(os.path.basename(p)), require_match=len(paths) > 1)
+        if not path or (not owned and is_fresh_stale(os.path.getmtime(path), path)):
+            return {"ok": False, "noSession": True, "error": "no active codex session"}
+
+    sid = os.path.basename(path)
+    spath, sdir = str(path), os.path.dirname(str(path))
+    segments = codex_input_segments(base, path)
+    if segments is None:
+        return {"ok": False, "noSession": True, "error": "codex rewind history unavailable"}
+    rev = hashlib.sha256(json.dumps([(history_revision(p), n) for p, n in segments]).encode()).hexdigest()
+    progress = codex_progress(os.path.dirname(base), codex_thread_id(sid))
+    if PREV_REV == rev:
+        return {"ok": True, "progress": progress, "unchanged": True, "rev": rev, "sessionId": sid, "sessionPath": spath, "sessionDir": sdir}
+
+    st = os.stat(path)
+    if cands is None:
+        cands = [{"id": sid, "title": sid[-18:-6], "updated": int(st.st_mtime)}]
+
+    single_plain = len(segments) == 1 and segments[0][1] is None and not path.endswith(".zst")
+    prev_ckpt, cpath = _load_ckpt("codex", path, st) if single_plain else (None, None)
+
+    for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
+        try:
+            if single_plain:
+                if use_ckpt:
+                    state = TurnState(use_ckpt)
+                    model = use_ckpt.get("model")
+                    context = use_ckpt.get("context")
+                    finished = set(use_ckpt.get("finished") or [])
+                    offset = use_ckpt["offset"]
+                else:
+                    state = TurnState()
+                    model = context = None
+                    finished = set()
+                    offset = 0
+                lines, new_offset, tail_hex = _read_complete_lines(path, offset, as_bytes=True)
+                batch = []
+                batch_start = None
+                safe_snap = None
+                def flush_batch():
+                    nonlocal model, context
+                    events, native, skip, paired_turns = {}, {}, set(), set()
+                    for index, (row, text, _, _) in enumerate(batch):
+                        if row["type"] == "event_msg" and row["payload"].get("type") == "item_completed" and text is not None:
+                            native.setdefault(text.strip(), []).append(index)
+                    for index, (row, text, _, _) in enumerate(batch):
+                        if row["type"] == "event_msg" and text is not None:
+                            if row["payload"].get("type") == "user_message" and native.get(text.strip()):
+                                match = native[text.strip()].pop(0)
+                                batch[match][3] = max(batch[match][3], batch[index][3])
+                                skip.add(index)
+                                continue
+                            events.setdefault(text.strip(), []).append(index)
+                    for index, (row, text, turn_id, media) in enumerate(batch):
+                        if text is None or row["type"] != "response_item" or not events.get(text.strip()):
+                            continue
+                        match = events[text.strip()].pop(0)
+                        batch[match][3] = max(batch[match][3], media)
+                        skip.add(index)
+                        if turn_id:
+                            paired_turns.add(turn_id)
+                    for index, (row, text, turn_id, media) in enumerate(batch):
+                        if index in skip or (row["type"] == "response_item" and turn_id and turn_id in paired_turns):
+                            continue
+                        if text is not None:
+                            row = {**row, "type": "visible_user", "text": text if text.strip() else "", "attachments": media}
+                        model, context = _codex_step(row, state, model, context, finished, allow_rollback=(use_ckpt is None))
+                    batch.clear()
+
+                pos = offset
+                for raw_line in lines:
+                    line_off = pos
+                    pos += len(raw_line)
+                    try:
+                        row = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+                        continue
+                    kind, payload = row.get("type"), row["payload"]
+                    pt = payload.get("type")
+                    item = payload.get("item")
+                    entered = None
+                    if kind == "event_msg" and pt == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
+                        content = [b for b in item.get("content") or [] if isinstance(b, dict)]
+                        text = "\n".join(b["text"] for b in content if b.get("type") == "text" and isinstance(b.get("text"), str))
+                        media = sum(b.get("type") in ("image", "local_image", "localImage") for b in content)
+                        entered = [row, text, None, media]
+                    elif kind == "event_msg" and pt == "user_message":
+                        text = payload.get("message") or ""
+                        if isinstance(text, str):
+                            media = len(payload.get("images") or []) + len(payload.get("local_images") or [])
+                            entered = [row, text, None, media]
+                    elif kind == "response_item" and pt == "message" and payload.get("role") == "user":
+                        blocks = [b for b in payload.get("content") or [] if isinstance(b, dict)]
+                        texts = [b["text"] for b in blocks if b.get("type") in ("input_text", "text") and isinstance(b.get("text"), str)]
+                        text = "\n".join(t for t in texts if t.strip() and not t.lstrip().startswith(CODEX_SKIP_PREFIXES))
+                        media = sum(b.get("type") in ("input_image", "image") for b in blocks)
+                        meta = payload.get("internal_chat_message_metadata_passthrough")
+                        entered = [row, text, meta.get("turn_id") if isinstance(meta, dict) else None, media]
+                    if entered is not None:
+                        if not batch and line_off > 0 and cpath:
+                            batch_start = line_off
+                            safe_snap = (state.clone_for_snap(), model, context, list(finished))
+                        batch.append(entered)
+                    elif kind == "response_item" or pt in ("thread_rolled_back", "turn_aborted", "error", "task_started", "turn_started"):
+                        if batch:
+                            flush_batch()
+                            batch_start = None
+                            safe_snap = None
+                        model, context = _codex_step(row, state, model, context, finished, allow_rollback=(use_ckpt is None))
+                    elif batch:
+                        batch.append([row, None, None, 0])
+                    else:
+                        model, context = _codex_step(row, state, model, context, finished, allow_rollback=(use_ckpt is None))
+
+                snap_state = None
+                ckpt_meta = None
+                if batch:
+                    if safe_snap is not None and batch_start:
+                        snap_state, smodel, scontext, sfinished = safe_snap
+                        ckpt_meta = {"offset": batch_start, "tailHex": _tail_hex(path, batch_start),
+                                     "model": smodel, "context": scontext, "finished": sfinished}
+                    flush_batch()
+                elif cpath and new_offset > 0:
+                    ckpt_meta = {"offset": new_offset, "tailHex": tail_hex,
+                                 "model": model, "context": context, "finished": list(finished)}
+                page, used_delta = _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state)
+            else:
+                import itertools
+                state = TurnState()
+                model = context = None
+                finished = set()
+                for o in codex_records(itertools.chain.from_iterable(codex_lines(p, n) for p, n in segments)):
+                    model, context = _codex_step(o, state, model, context, finished, allow_rollback=True)
+                page, used_delta = _finish_page_and_ckpt(state, path, st, rev, sid, None, None)
+
+            title = (state.first_user["text"][:48] if state.first_user and state.first_user.get("text") else sid[:12])
+            res = {
+                "ok": True, "unchanged": False, "agent": "codex", "progress": progress,
+                "sessionId": sid, "sessionPath": spath, "sessionDir": sdir,
+                "title": title, "model": model, "context": context, "rev": rev, **page,
+            }
+            if not used_delta:
+                res["candidates"] = cands
+            return res
+        except AbortIncremental:
+            continue
+
+# ---------------- OPENCODE ----------------
+def opencode_user(mid, ts, data, parts, v2):
+    if v2:
+        text = data.get("text") or ""
+        files = data.get("files") or []
+    else:
+        visible = [p for p in parts if not p.get("synthetic") and not p.get("ignored")]
+        text = "\n".join(p["text"] for p in visible if p.get("type") == "text" and isinstance(p.get("text"), str))
+        files = [p for p in visible if p.get("type") == "file"]
+    if text.strip() or files:
+        return {"id": "u-" + mid, "role": "user", "text": text.strip(), "attachments": len(files), "timestamp": ts}
+
+def run_opencode():
+    import sqlite3
+    from pathlib import Path
+    data_home = profile_setting("XDG_DATA_HOME") or os.path.join(profile_home(), ".local", "share")
+    database = profile_setting("OPENCODE_DB") or "opencode.db"
+    db = os.path.join(data_home, "opencode", database)
+    if database == ":memory:" or not os.path.isfile(db):
+        return {"ok": False, "noSession": True, "error": "no on-disk opencode session"}
+    # Stamp before starting the snapshot: a write racing the read causes a refresh next poll.
+    stamp = history_revision(db)
+    try:
+        stamp += ":" + rev_for_file(db + "-wal")
+    except FileNotFoundError:
+        pass
+    con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=500")
+    con.execute("BEGIN")
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    sessions = []
+    launch_session = REQ.get("openCodeLaunchSession") if not RESET_AT else None
+    for table, required in (("session_v2", {"session_v2", "session_message"}), ("session", {"session", "message", "part"})):
+        if not required <= tables:
+            continue
+        columns = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        optional = ", ".join(k if k in columns else f"NULL AS {k}" for k in ("model", "tokens_input", "cost", "revert"))
+        conditions, args = [], []
+        if table == "session" and {"session_v2", "session_message"} <= tables:
+            # A migrated session may still have a legacy copy from before an undo.
+            conditions.append("NOT EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id=session.id)")
+        if CWD:
+            conditions.append("rtrim(directory, '/')=rtrim(?, '/') AND directory<>''")
+            args.append(CWD)
+        if SEL_ID:
+            conditions.append("id=?")
+            args.append(SEL_ID)
+        else:
+            if "parent_id" in columns:
+                conditions.append("(parent_id IS NULL OR id=?)")
+                args.append(launch_session)
+            if "time_archived" in columns:
+                conditions.append("time_archived IS NULL")
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        query = f"SELECT id, title, time_updated, {optional} FROM {table}" + where
+        sessions.extend((table == "session_v2", r) for r in con.execute(query, args)
+                        if after_reset(r["id"], r["time_updated"] or 0))
+    sessions.sort(key=lambda s: s[1]["time_updated"] or 0, reverse=True)
+    if not sessions:
+        return {"ok": False, "noSession": True, "error": "no opencode sessions"}
+
+    def visible_history(candidate):
+        v2, row = candidate
+        sid = row["id"]
+        if row["revert"]:
+            try:
+                marker = json.loads(row["revert"])
+            except (ValueError, TypeError):
+                marker = None
+            mid = marker.get("messageID") if isinstance(marker, dict) else None
+            if isinstance(mid, str) and mid:
+                # Staging /undo leaves the messages on disk for /redo. Look up
+                # the actual position: native IDs or equal timestamps alone do
+                # not define the display order.
+                table, order = ("session_message", "seq") if v2 else ("message", "time_created,id")
+                boundary = con.execute(f"SELECT {order} FROM {table} WHERE session_id=? AND id=?", (sid, mid)).fetchone()
+                if boundary is not None:
+                    return ("session_id=? AND seq < ?" if v2 else "session_id=? AND (time_created,id) < (?,?)",
+                            (sid, *boundary))
+        return "session_id=?", (sid,)
+
+    def score(candidate):
+        if not FPS:
+            return 0
+        v2, row = candidate
+        where, args = visible_history(candidate)
+        if v2:
+            query = f"SELECT data FROM session_message WHERE {where} ORDER BY seq DESC LIMIT 6"
+        else:
+            query = f"""SELECT data FROM part WHERE message_id IN
+                (SELECT id FROM message WHERE {where} ORDER BY time_created DESC, id DESC LIMIT 6)
+                ORDER BY time_created DESC, id DESC LIMIT 24"""
+        text = "\n".join(r[0] for r in con.execute(query, args))
+        if v2 and "session_part" in tables:
+            recent_parts = con.execute(f"""SELECT p.data FROM session_part AS p JOIN
+                (SELECT id, seq FROM session_message WHERE {where} ORDER BY seq DESC LIMIT 6) AS m
+                ON p.message_id=m.id WHERE p.session_id=? ORDER BY m.seq DESC, p.ordinal DESC LIMIT 24""",
+                (*args, row["id"]))
+            text += "\n" + "\n".join(p[0] for p in recent_parts)
+        return sum(fp in text for fp in FPS)
+
+    if len(sessions) == 1 and (not launch_session or sessions[0][1]["id"] == launch_session):
+        chosen = sessions[0]
+    else:
+        ranked = [(score(s), s) for s in sessions]
+        best = max(n for n, _ in ranked)
+        matched = [s for n, s in ranked if n == best] if best else [
+            s for s in sessions if not FPS and s[1]["id"] == launch_session]
+        if len(matched) != 1:
+            return {"ok": False, "noSession": True, "error": "no matching opencode session"}
+        chosen = matched[0]
+
+    use_v2, session = chosen
+    sid, title = session["id"], session["title"]
+    if CREATED_MS and not IS_RESUMED and sid != launch_session and (session["time_updated"] or 0) < int(CREATED_MS) - 5000 and not score(chosen):
+        return {"ok": False, "noSession": True, "error": "stale opencode session"}
+    rev = f"{sid}:{use_v2}:{stamp}"
+    sdir = os.path.dirname(db)
+    if PREV_REV == rev:
+        return {"ok": True, "unchanged": True, "rev": rev, "sessionId": sid, "sessionPath": db, "sessionDir": sdir}
+    cands = [{"id": r["id"], "title": r["title"] or r["id"][:12], "updated": int((r["time_updated"] or 0) / 1000)}
+             for _, r in sessions[:8]]
+    model, provider = None, None
+    raw = session["model"]
+    if raw:
+        try:
+            obj = json.loads(raw)
+        except (ValueError, TypeError):
+            obj = raw
+        if isinstance(obj, dict):
+            model, provider = obj.get("id") or obj.get("modelID"), obj.get("providerID")
+            if model and obj.get("variant"):
+                model += " • " + obj["variant"]
+        elif isinstance(obj, str):
+            model = obj
+    cost, tin = session["cost"], session["tokens_input"]
+    context = ("$" + f"{cost:.3f}") if cost else (f"{tin // 1000}K in" if tin else None)
+
+    # Walk back to a *displayed* user boundary. A single turn can contain any
+    # number of tool steps, and synthetic messages must not consume page slots.
+    visible, visible_params = visible_history(chosen)
+    def rows(descending, users_only=False):
+        direction = "DESC" if descending else "ASC"
+        start = ""
+        params = list(visible_params)
+        if OUTPUT_PAGE:
+            mid = str(OUTPUT_PAGE.get("messageId", ""))[2:]
+            if use_v2:
+                start = " AND seq >= (SELECT seq FROM session_message WHERE session_id=? AND id=?)"
+            else:
+                start = " AND (time_created,id) >= (SELECT time_created,id FROM message WHERE session_id=? AND id=?)"
+            params.extend((sid, mid))
+        if use_v2:
+            types = "('user')" if users_only else "('user','assistant','compaction')"
+            sql = f"SELECT id, type, time_created, data FROM session_message WHERE {visible} AND type IN {types}{start} ORDER BY seq {direction}"
+        else:
+            sql = f"SELECT id, time_created, data FROM message WHERE {visible}{start} ORDER BY time_created {direction}, id {direction}"
+        for row in con.execute(sql, params):
+            try:
+                data = json.loads(row["data"])
+                if not isinstance(data, dict):
+                    continue
+                kind = row["type"] if use_v2 else data.get("role")
+                if users_only and kind != "user":
+                    continue
+                if use_v2:
+                    parts = data.get("content") or []
+                    if kind == "assistant" and "session_part" in tables:
+                        stored = con.execute(
+                            "SELECT data FROM session_part WHERE message_id=? AND session_id=? ORDER BY ordinal",
+                            (row["id"], sid))
+                        # Current OpenCode writes streaming blocks separately. Older
+                        # messages can still contain the entire ordered content inline.
+                        parts = [json.loads(p[0]) for p in stored] or parts
+                else:
+                    parts = [json.loads(p[0]) for p in con.execute(
+                        "SELECT data FROM part WHERE message_id=? ORDER BY time_created, id", (row["id"],))]
+                parts = [p for p in parts if isinstance(p, dict)]
+                user = opencode_user(row["id"], row["time_created"], data, parts, use_v2) if kind == "user" else None
+            except (ValueError, TypeError):
+                continue
+            yield row["id"], row["time_created"], kind, data, parts, user
+
+    recent = []
+    users = 0
+    for entry in rows(not OUTPUT_PAGE):
+        if OUTPUT_PAGE and entry[-1]:
+            break
+        recent.append(entry)
+        if entry[-1]:
+            users += 1
+            if users > MAX_TURNS and not REQ.get("searchHistory"):
+                break
+    turns, cur = [], None
+    for mid, ts, kind, data, parts, user in recent if OUTPUT_PAGE else reversed(recent):
+        if user:
+            finalize_assistant(turns, cur)
+            turns.append(user)
+            cur = None
+            continue
+        compact = kind == "compaction" or any(p.get("type") == "compaction" for p in parts)
+        if kind != "assistant" and not compact:
+            continue
+        if data.get("summary") is True:  # Legacy assistant summary following a compaction marker.
+            continue
+        native_model = data.get("model")
+        mid_model = native_model.get("id") if isinstance(native_model, dict) else data.get("modelID")
+        cur = ensure_assistant(cur, mid_model or model, ts)
+        cur.setdefault("id", "a-" + mid)
+        if compact:
+            notice(cur, "Context compacted" if data.get("status") != "failed" else "Compaction failed",
+                   data.get("summary"), failed=data.get("status") == "failed")
+            continue
+        for b in parts:
+            if b.get("ignored") or b.get("synthetic"):
+                continue
+            bt = b.get("type")
+            if bt == "reasoning" and (b.get("text") or "").strip():
+                cur["raw_blocks"].append({"kind": "activity", "item": {"kind": "thinking", "title": "Thought", "detail": b["text"].strip()[:1200]}})
+            elif bt == "tool":
+                cur["raw_blocks"].append(opencode_activity(b))
+            elif bt == "text" and (b.get("text") or "").strip():
+                cur["raw_blocks"].append({"kind": "markdown", "text": b["text"].strip()})
+        err = data.get("error")
+        if isinstance(err, dict):
+            detail = err.get("message") or (err.get("data") or {}).get("message")
+            if err.get("type") == "aborted" or err.get("name") == "MessageAbortedError":
+                notice(cur, "Turn interrupted")
+            else:
+                notice(cur, "Provider error", detail, failed=True)
+    finalize_assistant(turns, cur)
+    first = next((entry[-1] for entry in rows(False, True) if entry[-1]), None) if users > MAX_TURNS and not REQ.get("searchHistory") else None
+    return {
+        "ok": True, "unchanged": False, "agent": "opencode", "sessionId": sid,
+        "sessionPath": db, "sessionDir": sdir,
+        "title": title or next((t["text"][:64] for t in turns if t["role"] == "user"), None),
+        "model": model, "provider": provider, "context": context,
+        "rev": rev, "candidates": cands, **history_page(turns, first),
+    }
+
+DISPATCH = {
+    "antigravity": run_antigravity,
+    "claude": run_claude,
+    "codex": run_codex,
+    "copilot": run_copilot,
+    "grok": run_grok,
+    "pi": run_pi,
+    "opencode": run_opencode,
+}
+
+def emit(value):
+    # Some CLIs truncate UTF-16 by code unit. One orphan in a saved
+    # string must not make the entire UTF-8 response unreadable.
+    print(re.sub(r"[\ud800-\udfff]", "\ufffd", json.dumps(value, ensure_ascii=False)))
+
+try:
+    fn = DISPATCH.get(AGENT)
+    if not fn:
+        emit({"ok": False, "error": f"unsupported agent: {AGENT}"})
+    else:
+        result = fn()
+        if OUTPUT_PAGE:
+            page = result.get("outputPage") if result.get("sessionId") == OUTPUT_PAGE.get("sessionId") else None
+            result = ({"ok": True, "sessionId": result["sessionId"], "outputPage": page} if page else
+                      {"ok": False, "error": "This saved output changed or is unavailable."})
+        elif result.get("ok") and (not result.get("unchanged") or REQ.get("verifyProject")) and not REQ.get("searchHistory") and os.path.isabs(CWD):
+            # Resolve this on the provider's machine. Linked and nested Git
+            # worktrees each have their own .git entry, including gitfiles.
+            try:
+                if os.path.exists(CWD):
+                    cur_dir = os.path.realpath(CWD)
+                    root = cur_dir
+                    while True:
+                        if os.path.exists(os.path.join(cur_dir, ".git")):
+                            root = cur_dir
+                            break
+                        parent = os.path.dirname(cur_dir)
+                        if parent == cur_dir:
+                            break
+                        cur_dir = parent
+                    result["worktreeRoot"] = os.path.normcase(root)
+            except OSError:
+                pass
+        emit(result)
+except Exception as e:
+    emit({"ok": False, "error": str(e)})
+`;

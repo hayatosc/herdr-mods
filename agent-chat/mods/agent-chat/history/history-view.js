@@ -1,6 +1,7 @@
-import { div, svg } from "gpui-kit";
+import { div } from "gpui-kit";
 import { h_flex, v_flex, Button, Input, InputState, ScrollHandle } from "gpui-base";
-import { indexHistory, indexProjectHistory, HISTORY_PAGE_SIZE } from "./history-search.js";
+import { indexHistory, indexProjectHistory, HISTORY_PAGE_SIZE } from "./history-index.js";
+import { icon } from "../ui.js";
 
 const EMPTY = [];
 const ROW_HEIGHT = 29;
@@ -217,7 +218,7 @@ export class HistoryNavigator {
       .child(h_flex().h(30).items_center().gap(7)
         .child(h_flex().h_full().flex_1().min_w(0).items_center().px(8).gap(6).rounded(7)
           .border_1().border_color(t.border).bg(t.background)
-          .child(svg("mods/agent-chat/icons/turns.svg").size(13).flex_none().text_color(t.dim))
+          .child(icon("turns", 13, t.dim))
           .child(Input.new(this.input).h_full().flex_1().min_w(0).text_size(12).text_color(t.foreground)))
         .when(options.openChats?.length > 1, bar => bar.child(button(t, "history-scope",
           this.project ? "This chat" : "Visited open chats", cx => {

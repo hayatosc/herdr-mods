@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ComposerState, QueueDelivery } from "../mods/agent-chat/composer-state.js";
-import { sendVerifiedAction } from "../mods/agent-chat/terminal-action.js";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
+import { QueueDelivery } from "../mods/agent-chat/chat/queue-delivery.js";
+import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
 
 function storage() {
   const entries = new Map();

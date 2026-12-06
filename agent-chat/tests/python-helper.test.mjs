@@ -7,8 +7,8 @@ import { promisify } from "node:util";
 import test from "node:test";
 
 const execProgram = promisify(execFile);
-const implementation = await readFile(new URL("../mods/agent-chat/python-helper.js", import.meta.url), "utf8");
-const sessionModule = await readFile(new URL("../mods/agent-chat/session.js", import.meta.url), "utf8");
+const implementation = await readFile(new URL("../mods/agent-chat/agents/python-helper.js", import.meta.url), "utf8");
+const sessionModule = await readFile(new URL("../mods/agent-chat/agents/session-extractor.js", import.meta.url), "utf8");
 const realSession = sessionModule.split("const SESSION_EXTRACTOR_PY = String.raw" + String.fromCharCode(96))[1].split("\n" + String.fromCharCode(96) + ";")[0];
 const moduleUrl = source => "data:text/javascript," + encodeURIComponent(source);
 let serial = 0;
@@ -19,7 +19,7 @@ async function harness(t, alterResponse) {
   const calls = [];
   const name = "helperTest" + ++serial;
   globalThis[name] = async (bin, args) => {
-    const probe = args.at(-1) === "import sys; print(sys.version_info.major)";
+    const probe = args.at(-1) === "import sys; print('%d.%d' % sys.version_info[:2])";
     // Windows' python3 Store alias can launch an installer. Use the native
     // python executable for the protocol test.
     if (process.platform === "win32" && bin !== "python") return { code: 1, stdout: "", stderr: "not installed" };
@@ -46,6 +46,17 @@ async function harness(t, alterResponse) {
   const helper = await import(moduleUrl(implementation.replace('import { exec } from "herdr";', "const exec = globalThis." + name + ";")));
   return { make: helper.pythonHelper, calls, home };
 }
+
+test("missing Python names the requirement and terminal machine", async t => {
+  const name = "helperMissing" + ++serial;
+  globalThis[name] = async () => ({ code: 1, stdout: "", stderr: "not found" });
+  t.after(() => { delete globalThis[name]; });
+  const helper = await import(moduleUrl(implementation.replace('import { exec } from "herdr";', "const exec = globalThis." + name + ";")));
+  await assert.rejects(
+    helper.pythonHelper("missing", "print('x')\n", 6000)({}, "build-box"),
+    /Python 3\.9 or newer is required on build-box/,
+  );
+});
 
 test("one cold session install uses bounded argv and reuses the verified program", async t => {
   const h = await harness(t);

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTerminalOutput } from "../mods/agent-chat/parser.js";
-import { sessionTelemetry } from "../mods/agent-chat/model-picker.js";
-import { pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/terminal-action.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
+import { sessionTelemetry } from "../mods/agent-chat/screen/model-picker.js";
+import { pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
 
 const pi = [
   "Previous conversation", "─────────────────────────────", "Only showing models from configured providers.", ">",
@@ -407,7 +407,7 @@ test("Pi's filtered thinking menu keeps its native search editable with zero mat
 });
 
 test("a fixed-budget Antigravity model reports its refusal separately even for a repeated /effort", async () => {
-  const { extractSlashOutputDelta } = await import("../mods/agent-chat/parser.js");
+  const { extractSlashOutputDelta } = await import("../mods/agent-chat/screen/terminal-parser.js");
   const result = "Effort isn't adjustable for Orchestrator (Neon).";
   const receipt = ["> /effort", "  ⎿  " + result, ""];
   const chrome = ["────────────────", ">", "────────────────", " READY │  Orchestrator"];

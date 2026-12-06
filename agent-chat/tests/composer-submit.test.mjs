@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { loadNativeView } from "./native-view.mjs";
 import test from "node:test";
-import { ComposerState, QueueDelivery } from "../mods/agent-chat/composer-state.js";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
+import { QueueDelivery } from "../mods/agent-chat/chat/queue-delivery.js";
 
 // Load the real view and its event registration in Node. Only the three
 // native Herdr/GPUI modules are substituted.
@@ -293,7 +294,7 @@ function commandView() {
     view.dispatchSlashCommand({ mode: "immediate", dispatch: "/status" }, "/status", active, { ...active, pid: 42 }, cx) };
 }
 
-test("an acknowledged slash command with only its own echo or a failed read gets explicit unconfirmed feedback, replaced by later output", async t => {
+test("an acknowledged slash command whose result stays unconfirmed reports nothing", async t => {
   const { active, entry, tasks, timers, cx, view, dispatch } = commandView();
   globalThis.testSlashRead = async () => ({ code: 0, stdout: JSON.stringify({ text: "Previous reply" }) });
   t.after(() => { delete globalThis.testSlashRead; });
@@ -313,9 +314,7 @@ test("an acknowledged slash command with only its own echo or a failed read gets
     view.observeSlashResult(track, active, screen, cx);
   }
   assert.equal(view.slashFeedback.size, 0);
-  assert.equal(timers[0].ms, 5000);
-  timers.shift().run(cx);
-  assert.match(view.slashFeedback.get(active.address).text, /could not be confirmed/);
+  assert.equal(timers[0].ms, 15000);
   view.observeSlashResult(track, active, "Previous reply\n┃  /status\nWorkspace ready", cx);
   assert.equal(view.slashFeedback.get(active.address).text, "Workspace ready");
   assert.equal(view.pendingSlashTrack.size, 0);
@@ -336,16 +335,18 @@ test("late command evidence is bounded and never crosses a new provider session 
     if (change === "session") entry.sessionId = "session-b";
     if (change === "process") active.processId++;
     timers.shift().run(cx);
+    assert.equal(view.slashFeedback.size, 0);
     if (change === "none") {
-      assert.match(view.slashFeedback.get(active.address).text, /could not be confirmed/);
-      timers.shift().run(cx);
-    } else assert.equal(view.slashFeedback.size, 0);
+      assert.equal(view.pendingSlashTrack.size, 0);
+      view.observeSlashResult(track, active, "Late output after the window closed.", cx);
+      assert.equal(view.slashFeedback.size, 0);
+    }
     assert.equal(view.pendingSlashTrack.size, 0);
   }
 });
 
 test("a manually typed native command stays in the draft until the target can run it", async () => {
-  const { getStaticCommands } = await import("../mods/agent-chat/commands.js");
+  const { getStaticCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
   const { active, cx, view } = commandView();
   active.app = "pi";
   active.status = "working";
@@ -547,7 +548,7 @@ test("a remote Pi /model result is confirmed from its current footer without wai
 });
 
 test("activating /model dispatches the harness's model menu once, while Tab or arguments keep the draft editable", async t => {
-  const { getStaticCommands } = await import("../mods/agent-chat/commands.js");
+  const { getStaticCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
   globalThis.testSlashRead = async () => ({ code: 0, stdout: '{"text":"ready"}' });
   t.after(() => { delete globalThis.testSlashRead; });
   for (const agent of ["pi", "codex", "claude", "antigravity", "opencode", "grok", "copilot"]) {
@@ -602,7 +603,7 @@ test("a typed Pi effort alias confirms only the requested level on the live stat
 });
 
 test("the working Pi composer dispatches the armed thinking control while preserving queued follow-ups", async t => {
-  const { getStaticCommands } = await import("../mods/agent-chat/commands.js");
+  const { getStaticCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
   const { view, active, cx, tasks } = commandView();
   globalThis.testSlashRead = async () => ({ code: 0, stdout: '{"text":"ready"}' });
   t.after(() => { delete globalThis.testSlashRead; });

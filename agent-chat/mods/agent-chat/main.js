@@ -1,4 +1,4 @@
-import { View, div, svg, image } from "gpui-kit";
+import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Button, Input, InputState, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
   agents,
@@ -18,35 +18,43 @@ import {
   settings,
   closeOverlay,
   nextCommand,
+  watchFolder,
 } from "herdr";
-import { conversationProgress } from "./progress.js";
-import { WorkspaceReview } from "./review.js";
-import { createPromptReceipt, promptsForSession, withOptimisticPrompts } from "./optimistic.js";
-import { recentOutput, terminalView, userMarkdown, visibleMessageAt, messageTop } from "./transcript-state.js";
-import { buildHandoff } from "./handoff.js";
-import { ChatLauncher } from "./launcher.js";
-import { isInfoPanel, piLiveControl, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./terminal-action.js";
-import { piModelForCommand, piThinkingForCommand, sessionTelemetry } from "./model-picker.js";
-import { questionDraftScope, requestControls, requestIdentity } from "./terminal-request.js";
-import { HistoryNavigator } from "./history.js";
-import { historyHitKey, historyHitStillMatches, literalMatch, visitedProjectChats } from "./history-search.js";
-import { checkedAttachmentPath, localAttachmentPath, parseFileMention, matchingFiles, projectFiles } from "./files.js";
-import { ComposerState } from "./composer-state.js";
-import { FollowUpQueue } from "./outbox.js";
-import { slashCommandHead } from "./native-commands.js";
-import { parseTerminalOutput, reconcileLiveControls, extractSlashOutputDelta, terminalResetBaseline } from "./parser.js";
-import { detectFirstClassAgent, fetchAgentSession } from "./session.js";
-import { foregroundProgram } from "./agent-kind.js";
+import { conversationProgress } from "./chat/conversation-progress.js";
+import { WorkspaceReview } from "./review/review-view.js";
+import { createPromptReceipt, promptsForSession, withOptimisticPrompts } from "./chat/prompt-receipts.js";
+import { recentOutput, terminalView, userMarkdown, visibleMessageAt, messageTop } from "./chat/transcript-state.js";
+import { buildHandoff } from "./chat/handoff.js";
+import { ChatLauncher } from "./launch/launcher-view.js";
+import { isInfoPanel, piLiveControl, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.js";
+import { piModelForCommand, piThinkingForCommand, sessionTelemetry } from "./screen/model-picker.js";
+import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.js";
+import { HistoryNavigator } from "./history/history-view.js";
+import { historyHitKey, historyHitStillMatches, literalMatch, visitedProjectChats } from "./history/history-index.js";
+import { checkedAttachmentPath, localAttachmentPath, parseFileMention, matchingFiles, projectFiles } from "./chat/files.js";
+import { ComposerState } from "./chat/composer-state.js";
+import { FollowUpQueue } from "./chat/follow-up-queue.js";
+import { slashCommandHead } from "./slash/slash-native.js";
+import { parseTerminalOutput, reconcileLiveControls, extractSlashOutputDelta, terminalResetBaseline } from "./screen/terminal-parser.js";
+import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.js";
+import { foregroundProgram } from "./agents/agent-detect.js";
 import {
   getStaticCommands,
   discoversCommands,
   slashCommandsDisabled,
-  discoverAgentCommands,
   parseSlashDraft,
   matchArmedCommand,
   terminalCommandText,
   filterCommands,
-} from "./commands.js";
+} from "./slash/slash-catalog.js";
+import { discoverAgentCommands } from "./slash/slash-discovery.js";
+import { icon, programIcon, actionButton, chatButton } from "./ui.js";
+import {
+  cachedUserMarkdown, assistantCopyText, hasAnswerField, cleanTitle, targetDisplayName,
+  machineOf, findNode, terminalReadText, terminalSignature, controlEpoch, pendingBlockedRequest,
+  summarizeActivities, messageViewKey, planStartsOpen, terminalMessagesToBlocks,
+  SPIN, READ_LINES, STATUS_LABEL,
+} from "./chat/chat-helpers.js";
 
 const pickerCommands = new Set(["/model", "/models", "/thinking", "/effort", "/variants"]);
 
@@ -65,160 +73,8 @@ const READING_COMMANDS = "Reading this agent’s commands. Your draft is saved."
 const SLASH_ROW_H = 32;
 const CMD_CACHE_TTL_MS = 5 * 60 * 1000;
 const INTERACTIVE_SLASH_TTL_MS = 25 * 1000;
-
-const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const READ_LINES = "400";
-const ICONS = "mods/agent-chat/icons";
-
-const STATUS_LABEL = {
-  working: "Working",
-  blocked: "Needs input",
-  done: "Done",
-  idle: "Idle",
-};
-
-const iconSvg = (name, size, color) =>
-  svg(`${ICONS}/${name}.svg`).size(size).flex_none().text_color(color);
-
-function hasAnswerField(prompt) {
-  return prompt?.approvalKind === "codex-answer" || prompt?.approvalKind === "pi-answer";
-}
-
-function actionButton(t, id, label) {
-  return Button.new(id).h_flex().justify_start().tab_stop(true).accessibility_label(label).focus(s => s.bg(t.selected));
-}
-
-function chatButton(t, id, label, primary, onClick) {
-  return Button.new(id).tab_stop(true).accessibility_label(label)
-    .h(30).px(11).items_center().justify_center().rounded(7).border_1()
-    .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-    .text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium()
-    .cursor_pointer().hover(s => s.opacity(0.88)).focus(s => s.border_color(t.accent))
-    .on_click(onClick).child(label);
-}
-
-function programIcon(program, size, color) {
-  if (!program?.icon) return iconSvg("spark", size, color);
-  return program.tint
-    ? svg(program.icon).size(size).flex_none().text_color(color)
-    : image(program.icon).w(size).h(size).flex_none();
-}
-
-function cleanTitle(raw) {
-  return (raw ?? "")
-    .replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "")
-    .replace(/^\[ [!.] \] /, "")
-    .trim();
-}
-
-function targetDisplayName(target) {
-  if (!target) return "Terminal";
-  if (target.pane_name) return target.pane_name;
-  if (target.name) return target.name;
-  const prog = target.program?.name ?? "";
-  const live = cleanTitle(target.title);
-  const looksLikePath = /^[~/]|^[A-Za-z]:\\/.test(
-    (target.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "")
-  );
-  if (
-    live &&
-    live !== target.address &&
-    live !== prog &&
-    !looksLikePath &&
-    !live.includes("@") &&
-    live.toLowerCase() !== (target.program?.key ?? "").toLowerCase()
-  ) {
-    return live;
-  }
-  return target.space_name || prog || target.address;
-}
-
-function machineOf(address) {
-  if (!address || !address.includes("/")) return null;
-  return address.split("/")[0];
-}
-
-function findNode(node, id) {
-  if (!node || typeof node !== "object") return null;
-  if (node.id === id) return node;
-  for (const ch of node.children ?? []) {
-    const found = findNode(ch, id);
-    if (found) return found;
-  }
-  return null;
-}
-
-function terminalReadText(stdout) {
-  try {
-    const text = JSON.parse(stdout)?.text;
-    if (typeof text === "string") return text;
-  } catch {
-    // Older cores can return plain text.
-  }
-  return stdout ?? "";
-}
-
-function terminalSignature(target) {
-  return JSON.stringify([target.app, target.program?.key, target.cwd, target.processId]);
-}
-
-function controlEpoch(target) {
-  return JSON.stringify([target.app || target.program?.key, target.processId, target.status,
-    target.reportedAt ?? target.seq, target.turn]);
-}
-
-function pendingBlockedRequest(active, entry) {
-  if (active?.status !== "blocked") return false;
-  const parsed = entry?.termParsed;
-  return !parsed || Boolean(entry.error || parsed.retryControls) ||
-    (parsed.controlEpoch != null && parsed.controlEpoch !== controlEpoch(active)) ||
-    !(parsed.meta.picker || parsed.meta.approvalLines?.length);
-}
-
-function summarizeActivities(items) {
-  const thought = items.filter((a) => a.kind === "thinking").length;
-  const notices = items.filter((a) => a.kind === "notice").length;
-  const kinds = new Map();
-  for (const item of items) {
-    if (item.kind === "thinking" || item.kind === "notice") continue;
-    const kind = item.category || "action";
-    kinds.set(kind, (kinds.get(kind) || 0) + 1);
-  }
-  const parts = [];
-  if (thought) parts.push("Thought");
-  for (const [kind, count] of kinds) {
-    const plural = kind === "search" ? "searches" : kind + "s";
-    parts.push(`${count} ${count === 1 ? kind : plural}`);
-  }
-  if (notices) parts.push(`${notices} ${notices === 1 ? "notice" : "notices"}`);
-  const failed = items.filter((a) => a.result?.status === "failed").length;
-  if (failed) parts.push(`${failed} failed`);
-  return parts.join(" · ") || `${items.length} steps`;
-}
-
-const messageViewKey = (addr, session, id) => `tv-${addr}-${session ?? "live"}-${id}`;
-const planStartsOpen = steps => steps.length > 0 && steps.length <= 5;
-
-function terminalMessagesToBlocks(parsedMessages) {
-  return (parsedMessages ?? []).map((m) => {
-    if (m.role === "user") {
-      return { id: m.id, role: "user", text: m.text, attachments: 0 };
-    }
-    const blocks = [];
-    if (m.activities?.length) {
-      blocks.push({ kind: "activities", items: m.activities });
-    }
-    if (m.markdown?.trim()) {
-      blocks.push({ kind: "markdown", text: m.markdown.trim() });
-    }
-    return {
-      id: m.id,
-      role: "assistant",
-      duration: m.duration ?? null,
-      blocks,
-    };
-  });
-}
+const POLL_ACTIVE_MS = 200;
+const POLL_IDLE_MS = 1500;
 
 export default class AgentChat extends View {
   init(_props, cx) {
@@ -293,6 +149,13 @@ export default class AgentChat extends View {
     this.lastPollAt = 0;
     this.fastPollUntil = 0;
     this.pollScheduled = false;
+    this.pollScheduledDue = 0;
+    this.pollGen = 0;
+    this.sessionWatch = null;
+    this.unwatchableDirs = new Set();
+    this.watchDebounceGen = 0;
+    this.rowSizeNotifyScheduled = false;
+    this.frameSnapshot = null;
     this.paused = false;
     this.lastSeenSeq = null;
     this.stickToBottom = true;
@@ -341,8 +204,12 @@ export default class AgentChat extends View {
     this.answerEditor.on("change", (_e, cx) => {
       if (!this.answer) return;
       this.saveAnswer();
-      this.sendErrors.delete(this.answer.address);
-      cx.notify();
+      const hadError = this.sendErrors.delete(this.answer.address);
+      const hasText = Boolean(this.answerEditor.value().trim());
+      if (hadError || this.lastAnswerHasText !== hasText) {
+        this.lastAnswerHasText = hasText;
+        cx.notify();
+      }
     });
     this.answerEditor.on("focus", (_e, cx) => {
       this.answerFocused = true;
@@ -369,6 +236,7 @@ export default class AgentChat extends View {
         }
         bindings.push({ keystroke, action: "agent-chat-start", context: "AgentChatLauncher > Input" });
       }
+      bindings.push({ keystroke: "escape", action: "agent-chat-dismiss-picker", context: "AgentChatPicker > Input" });
       cx.bind_keys(bindings);
       editorKeysInstalled = true;
     }
@@ -392,6 +260,7 @@ export default class AgentChat extends View {
   }
 
   close() {
+    this.stopSessionWatch();
     this.outbox?.close();
     const index = commandDialogs.indexOf(this);
     if (index >= 0) commandDialogs.splice(index, 1);
@@ -430,14 +299,20 @@ export default class AgentChat extends View {
     }
   }
 
+  liveData() {
+    if (this.frameSnapshot) return this.frameSnapshot;
+    return { spaces: spaces(), panes: panes(), terminals: terminals(), agents: agents(), focused: focused() };
+  }
+
   buildTargetRecord(address) {
     if (!address) return null;
-    const agent = agents().find((a) => a.address === address);
-    const pane = panes().find((p) => p.terminal === address);
-    const term = terminals().find((t) => t.address === address);
+    const live = this.liveData();
+    const agent = live.agents.find((a) => a.address === address);
+    const pane = live.panes.find((p) => p.terminal === address);
+    const term = live.terminals.find((t) => t.address === address);
     if (!agent && !pane && !term) return null;
 
-    const spaceList = spaces();
+    const spaceList = live.spaces;
     const machine = machineOf(address);
     const qualifyLabel = id => {
       if (!id || !id.includes("/")) return id && machine ? machine + "/" + id : id;
@@ -484,18 +359,19 @@ export default class AgentChat extends View {
       return { active: explicit, tabPanes: [], activeTabId: null };
     }
 
-    const spaceList = spaces();
+    const live = this.liveData();
+    const spaceList = live.spaces;
     const activeSpace = spaceList.find((s) => s.active) ?? spaceList[0] ?? null;
     const activeTab =
       activeSpace?.tabs?.find((tb) => tb.active) ?? activeSpace?.tabs?.[0] ?? null;
     const activeTabId = activeTab?.id ?? null;
 
-    const allPanes = panes();
+    const allPanes = live.panes;
     const tabPanes = activeTabId
       ? allPanes.filter((pn) => pn.tab === activeTabId && pn.terminal)
       : [];
 
-    const f = focused();
+    const f = live.focused;
     let chosenAddr = null;
 
     if (tabPanes.length > 0) {
@@ -529,6 +405,7 @@ export default class AgentChat extends View {
 
   switchTarget(nextAddr, cx) {
     if (this.currentAddress === nextAddr) return;
+    this.stopSessionWatch();
     const pendingJump = this.pendingHistoryJump;
     const historyJump = pendingJump?.focusRequested && pendingJump.target.address === nextAddr &&
       this.historyOpen && this.history.generation === pendingJump.generation ? pendingJump : null;
@@ -697,7 +574,7 @@ export default class AgentChat extends View {
         ) {
           return;
         }
-        if (!this.isNearBottom() || Date.now() < this.scrollLockUntil) {
+        if (!this.isNearBottom()) {
           this.scrollToBottomNow(addr);
           cx.notify();
         }
@@ -709,16 +586,31 @@ export default class AgentChat extends View {
     const prevH = this.rowHeights.get(rowKey);
     if (prevH !== undefined && Math.abs(prevH - size.height) < 0.5) return;
     this.rowHeights.set(rowKey, size.height);
-    if (this.restorePosition) cx.notify();
-    if (
+    const needFollow =
       this.stickToBottom &&
       this.lastRowCount > 0 &&
       this.currentAddress &&
-      this.cache.has(this.currentAddress)
-    ) {
-      this.scrollToBottomNow(this.currentAddress);
+      this.cache.has(this.currentAddress);
+    if (!this.restorePosition && !needFollow) return;
+    if (needFollow) this.scrollToBottomNow(this.currentAddress);
+    if (!cx?.timer?.after) {
       cx.notify();
+      return;
     }
+    if (this.rowSizeNotifyScheduled) return;
+    this.rowSizeNotifyScheduled = true;
+    cx.timer.after(0, (cx) => {
+      this.rowSizeNotifyScheduled = false;
+      if (
+        this.stickToBottom &&
+        this.lastRowCount > 0 &&
+        this.currentAddress &&
+        this.cache.has(this.currentAddress)
+      ) {
+        this.scrollToBottomNow(this.currentAddress);
+      }
+      cx.notify();
+    });
   }
 
   handleViewportSizeChange(size, cx) {
@@ -796,17 +688,90 @@ export default class AgentChat extends View {
     });
   }
 
+  stopSessionWatch() {
+    if (this.sessionWatch?.watch) {
+      try { this.sessionWatch.watch.cancel?.(); } catch {}
+    }
+    this.sessionWatch = null;
+    this.watchDebounceGen = (this.watchDebounceGen ?? 0) + 1;
+  }
+
+  syncSessionWatch(active, entry, cx) {
+    if (checking() || !cx?.spawn || !cx?.timer?.after || !active || !this.isChatShown() ||
+        machineOf(active.address) || settings()?.wsl || !entry?.sessionDir) {
+      this.stopSessionWatch();
+      return;
+    }
+    const dir = entry.sessionDir;
+    if (this.unwatchableDirs?.has(dir)) {
+      this.stopSessionWatch();
+      return;
+    }
+    if (this.sessionWatch?.dir === dir && this.sessionWatch?.addr === active.address) return;
+    this.stopSessionWatch();
+    this.unwatchableDirs ??= new Set();
+    const state = { dir, addr: active.address, active: true, watch: null };
+    this.sessionWatch = state;
+    cx.spawn(async (cx) => {
+      try {
+        while (this.sessionWatch === state && state.active && this.isChatShown()) {
+          const w = watchFolder(dir);
+          state.watch = w;
+          const changed = await w;
+          if (state.watch === w) state.watch = null;
+          if (!state.active || this.sessionWatch !== state || !changed?.length) break;
+          const dgen = ++this.watchDebounceGen;
+          cx.timer.after(50, (cx) => {
+            if (dgen !== this.watchDebounceGen || !state.active || this.sessionWatch !== state || !this.isChatShown()) return;
+            this.refresh(cx, false);
+          });
+        }
+      } catch {
+        this.unwatchableDirs.add(dir);
+        if (this.sessionWatch === state) this.sessionWatch = null;
+      }
+    });
+  }
+
+  pollInterval(active) {
+    if (!active) return POLL_IDLE_MS;
+    const addr = active.address;
+    const fast =
+      active.status === "working" ||
+      active.status === "blocked" ||
+      Date.now() < (this.fastPollUntil ?? 0) ||
+      this.pendingSlashTrack?.has(addr) ||
+      this.activeInteractiveSlash?.has(addr);
+    return fast ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+  }
+
   schedulePoll(cx) {
-    if (this.pollScheduled) return;
-    this.pollScheduled = true;
-    cx.timer.after(700, (cx) => {
-      this.pollScheduled = false;
-      if (!this.isChatShown()) {
-        this.paused = true;
+    const { active } = this.resolveActiveTarget();
+    const interval = this.pollInterval(active);
+    const elapsed = Math.max(0, Date.now() - (this.lastPollAt || 0));
+    const delay = Math.max(40, interval - elapsed);
+    if (this.pollScheduled) {
+      if (this.pollScheduledDue && Date.now() + delay + 40 < this.pollScheduledDue) {
+        this.pollGen = (this.pollGen ?? 0) + 1;
+        this.pollScheduled = false;
+      } else {
         return;
       }
-      this.schedulePoll(cx);
+    }
+    this.pollScheduled = true;
+    this.pollScheduledDue = Date.now() + delay;
+    const gen = ++this.pollGen;
+    cx.timer.after(delay, (cx) => {
+      if (gen !== this.pollGen) return;
+      this.pollScheduled = false;
+      this.pollScheduledDue = 0;
+      if (!this.isChatShown()) {
+        this.paused = true;
+        this.stopSessionWatch();
+        return;
+      }
       this.tick(cx);
+      this.schedulePoll(cx);
     });
   }
 
@@ -839,12 +804,8 @@ export default class AgentChat extends View {
     if (wasFollowing !== this.stickToBottom) cx.notify();
 
     const now = Date.now();
-    const fast =
-      active.status === "working" ||
-      active.status === "blocked" ||
-      now < this.fastPollUntil;
-    const interval = fast ? 750 : 2500;
-    if (now - this.lastPollAt >= interval) {
+    const interval = this.pollInterval(active);
+    if (now - this.lastPollAt >= interval - 10) {
       this.refresh(cx, false);
     }
   }
@@ -882,6 +843,22 @@ export default class AgentChat extends View {
     return null;
   }
 
+  visibleControlsChanged(addr, prev, nextParsed, readError, status) {
+    if (!prev) return true;
+    if (prev.status !== status || (prev.error ?? null) !== (readError ?? null)) return true;
+    const pm = prev.termParsed?.meta;
+    const nm = nextParsed?.meta;
+    if (pm?.sideChat !== nm?.sideChat) return true;
+    if (pm?.activity !== nm?.activity) return true;
+    if (pm?.model !== nm?.model || pm?.activeModel !== nm?.activeModel ||
+        pm?.modelProvider !== nm?.modelProvider || pm?.context !== nm?.context) return true;
+    if (pm?.approvalKind !== nm?.approvalKind || pm?.approvalContext !== nm?.approvalContext) return true;
+    if (JSON.stringify(pm?.approvalLines ?? []) !== JSON.stringify(nm?.approvalLines ?? [])) return true;
+    if (JSON.stringify(pm?.picker ?? null) !== JSON.stringify(nm?.picker ?? null)) return true;
+    if (this.openTerminalOutput === addr && pm?.outputPreview !== nm?.outputPreview) return true;
+    return false;
+  }
+
   refresh(cx, force = false) {
     if (!this.isChatShown()) return;
     const { active } = this.resolveActiveTarget();
@@ -913,14 +890,45 @@ export default class AgentChat extends View {
         const previous = this.cache.get(addr);
         const menu = this.activeInteractiveSlash.get(addr);
         const expectPicker = Boolean(menu && Date.now() - menu.startedAt < INTERACTIVE_SLASH_TTL_MS);
-        // A remote scrollback request can time out while the current grid is available.
-        // Structured Pi history comes from its session file. Use scrollback for the fallback view.
-        const screenOnly = expectPicker || Boolean(previous?.termParsed?.meta?.picker) ||
-          (machineOf(addr) && detectFirstClassAgent(active, this.termMeta?.get(addr)) === "pi" &&
-            (!previous || previous.source === "session" || previous.error));
-        const [meta, readRes] = await Promise.all([
+        const sessionScreenOnly = !force && !reset && !slashTrack && previous?.source === "session" && Boolean(previous.sessionId);
+        // Structured Pi history comes from its session file. Read only the visible
+        // grid first and fall back to local scrollback only if session lookup misses.
+        const piFirstScreenOnly = !reset && !slashTrack && detectFirstClassAgent(active, this.termMeta?.get(addr)) === "pi" &&
+          (!previous || previous.source === "session" || previous.error);
+        const screenOnly = sessionScreenOnly || expectPicker || Boolean(previous?.termParsed?.meta?.picker) || piFirstScreenOnly;
+        const cachedMeta = this.termMeta?.get(addr);
+        const metaFresh = status !== "blocked" && cachedMeta?.signature === terminalSignature(active) &&
+          cachedMeta.epoch === epoch && Date.now() - cachedMeta.checkedAt < 30000;
+        const cachedAgent = metaFresh ? detectFirstClassAgent(active, cachedMeta) : null;
+        const canParallelSession = sessionScreenOnly && !expectPicker && status !== "blocked" && Boolean(cachedAgent) &&
+          (["claude", "codex", "antigravity", "copilot", "grok"].includes(cachedAgent) ||
+            (cachedAgent === "pi" && status !== "working" && Boolean(previous?.rawText)));
+        const parallelLookup = canParallelSession ? {
+          agent: cachedAgent,
+          termMeta: cachedMeta,
+          cwd: cachedMeta.fgCwd || active.cwd || "",
+          pid: cachedMeta.pid ?? null,
+          conversationHint: previous?.termParsed?.meta?.conversationHint ?? null,
+          fingerprint: previous?.termParsed?.meta?.fingerprint ?? [],
+          screenText: previous?.rawText ?? "",
+          selectedSessionId: null,
+          lastResolvedSession: this.lastResolvedSessions.get(addr),
+          progressSource: previous?.progressSource,
+          progressRev: force ? null : previous?.progressRev,
+          prevRev: force ? null : previous?.sessionRev ?? null,
+          prevSessionId: previous?.sessionId ?? null,
+          prevSessionPath: previous?.sessionPath ?? null,
+          allowDelta: !force && previous?.source === "session" && Boolean(previous?.sessionId && previous?.sessionRev),
+          maxTurns: this.turnLimits.get(addr) ?? 40,
+          createdMs: cachedMeta.createdMs ?? null,
+          resetAt: reset?.at,
+          clearedSessions: reset ? [...reset.clearedSessions] : undefined,
+        } : null;
+
+        const [meta, readRes, parallelSessionRes] = await Promise.all([
           this.ensureTermMeta(active, canApply),
           hc(["read", "--json", "--lines", screenOnly ? "0" : READ_LINES, addr]),
+          canParallelSession ? fetchAgentSession(active, parallelLookup) : Promise.resolve(null),
         ]);
         if (!canApply() || (active.processId != null && meta?.pid != null && meta.pid !== active.processId)) return;
 
@@ -984,8 +992,9 @@ export default class AgentChat extends View {
           return true;
         };
         if (showSideChat()) return;
-        this.ensureCommandsLoaded(active, meta, firstClass, false, cx);
+        if (!firstClass || prev?.source === "session") this.ensureCommandsLoaded(active, meta, firstClass, false, cx);
         let sessionRes = null;
+        let publishedControls = false;
         let lookup;
         if (firstClass) {
           // Publish PTY controls independently of transcript confirmation. A
@@ -993,8 +1002,10 @@ export default class AgentChat extends View {
           const publishControls = cx => {
             if (showSideChat()) return;
             const current = this.cache.get(addr) ?? { source: "terminal", pendingHistory: !reset, messages: [], sessionMessages: [] };
+            if (current.source === "session" && !this.visibleControlsChanged(addr, current, termParsed, readError, status)) return;
             this.cache.set(addr, { ...current, rawText, status, termParsed, expectPicker, error: readError,
               ...sessionTelemetry(termParsed.meta, null, current) });
+            publishedControls = true;
             cx.notify();
           };
           if (termChanged || !prev || prev.error !== readError) publishControls(cx);
@@ -1020,6 +1031,8 @@ export default class AgentChat extends View {
               });
             };
           }
+          const piStreaming = firstClass === "pi" && !reset &&
+            (status === "working" || status === "blocked" || Boolean(termParsed?.meta?.activity));
           lookup = {
             agent: firstClass,
             termMeta: meta,
@@ -1033,18 +1046,49 @@ export default class AgentChat extends View {
             progressSource: prev?.progressSource,
             progressRev: force ? null : prev?.progressRev,
             prevRev: force ? null : prev?.sessionRev ?? null,
+            prevSessionId: prev?.sessionId ?? null,
+            prevSessionPath: prev?.sessionPath ?? null,
+            keepPrevOnStreaming: piStreaming && prev?.source === "session" && Boolean(prev.sessionPath) &&
+              Boolean(prev.processId && prev.processId === meta?.pid),
+            allowDelta: !force && prev?.source === "session" && Boolean(prev?.sessionId && prev?.sessionRev),
             maxTurns: this.turnLimits.get(addr) ?? 40,
             createdMs: meta?.createdMs ?? null,
             resetAt: reset?.at,
             clearedSessions: reset ? [...reset.clearedSessions] : undefined,
           };
-          sessionRes = await fetchAgentSession(active, lookup);
+          if (parallelSessionRes && parallelLookup.agent === firstClass && parallelLookup.pid === lookup.pid &&
+              parallelLookup.cwd === lookup.cwd && (firstClass !== "pi" || parallelLookup.screenText === rawText)) {
+            sessionRes = parallelSessionRes;
+          } else {
+            sessionRes = await fetchAgentSession(active, lookup);
+          }
           if (!canApply() || termParsed.meta.sideChat) return;
+          if ((sessionScreenOnly || (piFirstScreenOnly && !machineOf(addr))) && sessionRes?.noSession) {
+            const fullRead = await hc(["read", "--json", "--lines", READ_LINES, addr]);
+            if (!canApply()) return;
+            if (fullRead.code === 0) {
+              rawText = terminalReadText(fullRead.stdout);
+              slashScreen = rawText;
+              termParsed = parseTerminalOutput(rawText, parseOptions);
+              lookup = {
+                ...lookup,
+                conversationHint: termParsed?.meta?.conversationHint ?? null,
+                fingerprint: termParsed?.meta?.fingerprint ?? [],
+                screenText: rawText,
+                spreadPiScreen: piStreaming,
+                prevRev: null,
+                allowDelta: false,
+              };
+              sessionRes = await fetchAgentSession(active, lookup);
+              if (!canApply() || termParsed.meta.sideChat) return;
+            }
+          }
           if (sessionRes?.unchanged && (prev?.source !== "session" || sessionRes.sessionId !== prev.sessionId)) {
-            sessionRes = await fetchAgentSession(active, { ...lookup, prevRev: null });
+            sessionRes = await fetchAgentSession(active, { ...lookup, prevRev: null, allowDelta: false });
           }
           if (!canApply() || termParsed.meta.sideChat) return;
         }
+        if (firstClass && prev?.source !== "session") this.ensureCommandsLoaded(active, meta, firstClass, false, cx);
 
         if (sessionRes?.ok && sessionRes.sessionId) {
           this.lastResolvedSessions.set(addr, sessionRes.sessionId);
@@ -1065,40 +1109,52 @@ export default class AgentChat extends View {
         if (sessionRes?.ok && sessionRes.unchanged && prev?.source === "session" && sessionRes.sessionId === prev.sessionId) {
           // A changed terminal fingerprint can verify the same on-disk revision.
           // Use the new lookup token on the next poll without rebuilding the rows.
-          if (sessionRes.rev) prev.sessionRev = sessionRes.rev;
-          prev.historyRev = sessionRes.historyRev ?? sessionRes.rev;
-          prev.sessionLookup = lookup;
-          if (sessionRes.progressRev) prev.progressRev = sessionRes.progressRev;
-          if (sessionRes.progress && JSON.stringify(prev.progress) !== JSON.stringify(sessionRes.progress)) {
-            prev.progress = sessionRes.progress;
-            cx.notify();
+          const targetEntry = this.cache.get(addr) ?? prev;
+          if (sessionRes.rev) targetEntry.sessionRev = sessionRes.rev;
+          targetEntry.historyRev = sessionRes.historyRev ?? sessionRes.rev;
+          if (sessionRes.sessionPath) targetEntry.sessionPath = sessionRes.sessionPath;
+          if (sessionRes.sessionDir) targetEntry.sessionDir = sessionRes.sessionDir;
+          targetEntry.sessionLookup = lookup;
+          if (sessionRes.progressRev) targetEntry.progressRev = sessionRes.progressRev;
+          let progressNotified = false;
+          if (sessionRes.progress && JSON.stringify(targetEntry.progress) !== JSON.stringify(sessionRes.progress)) {
+            targetEntry.progress = sessionRes.progress;
+            progressNotified = true;
           }
-          const liveChanged =
-            termChanged || hasExpiredEcho || prev.error !== readError || prev.sessionError ||
-            prev.termParsed?.meta?.activity !== termParsed?.meta?.activity ||
-            JSON.stringify(prev.termParsed?.meta?.approvalLines ?? []) !==
-              JSON.stringify(termParsed?.meta?.approvalLines ?? []);
+          const uiChanged = this.visibleControlsChanged(addr, prev, termParsed, readError, status);
+          const layoutTriggerChanged = hasExpiredEcho ||
+            JSON.stringify(prev.termParsed?.meta?.approvalLines ?? []) !== JSON.stringify(termParsed?.meta?.approvalLines ?? []) ||
+            JSON.stringify(prev.termParsed?.meta?.picker ?? null) !== JSON.stringify(termParsed?.meta?.picker ?? null) ||
+            (this.openTerminalOutput === addr && prev.termParsed?.meta?.outputPreview !== termParsed?.meta?.outputPreview);
+          const liveChanged = uiChanged || hasExpiredEcho || Boolean(prev.sessionError);
           if (liveChanged) {
-            this.cache.set(addr, {
-              ...prev,
+            const nextMessages = hasExpiredEcho
+              ? withOptimisticPrompts(targetEntry.sessionMessages, sentPrompts, Date.now(), "session")
+              : targetEntry.messages;
+            const nextEntry = {
+              ...targetEntry,
               rawText,
               status,
               termParsed,
-              ...sessionTelemetry(termParsed.meta, null, prev),
+              ...sessionTelemetry(termParsed.meta, null, targetEntry),
               expectPicker,
-              messages: withOptimisticPrompts(prev.sessionMessages, sentPrompts, Date.now(), "session"),
+              messages: nextMessages,
               error: readError,
               sessionError: null,
               fetchedAt: Date.now(),
-            });
-            if (shouldFollow) {
+            };
+            this.cache.set(addr, nextEntry);
+            if (shouldFollow && layoutTriggerChanged) {
               this.stickToBottom = true;
               this.pendingScrollBottom = true;
               this.scrollLockUntil = Date.now() + 600;
               this.scheduleScrollSettle(cx, addr);
             }
+            if (!(firstClass && publishedControls) || hasExpiredEcho || Boolean(prev.sessionError) || progressNotified) cx.notify();
+          } else if (progressNotified) {
             cx.notify();
           }
+          this.syncSessionWatch(active, this.cache.get(addr), cx);
           if (!readError) this.outbox.advance(active, cx, false, sessionRes.sessionId);
           return;
         }
@@ -1117,12 +1173,30 @@ export default class AgentChat extends View {
               this.focusEditor();
             }
           }
-          const sessionMessages = sessionRes.messages ?? [];
-          this.cache.set(addr, {
+          let sessionMessages;
+          if (
+            sessionRes.delta === true &&
+            prev?.source === "session" &&
+            prev.sessionId === sessionRes.sessionId &&
+            prev.sessionRev === lookup.prevRev &&
+            Array.isArray(prev.sessionMessages) &&
+            Number.isInteger(sessionRes.dropHead) &&
+            Number.isInteger(sessionRes.keepCount) &&
+            sessionRes.dropHead >= 0 &&
+            sessionRes.keepCount >= 0 &&
+            sessionRes.dropHead + sessionRes.keepCount <= prev.sessionMessages.length
+          ) {
+            sessionMessages = prev.sessionMessages
+              .slice(sessionRes.dropHead, sessionRes.dropHead + sessionRes.keepCount)
+              .concat(sessionRes.messages ?? []);
+          } else {
+            sessionMessages = sessionRes.messages ?? [];
+          }
+          const nextEntry = {
             source: "session",
             processId: meta?.pid,
             historyPane: panes().find(p => p.terminal === addr)?.pane,
-            worktreeRoot: sessionRes.worktreeRoot,
+            worktreeRoot: sessionRes.worktreeRoot ?? (sessionRes.delta ? prev?.worktreeRoot : undefined),
             sessionLookup: lookup,
             progress: sessionRes.progress ?? (sessionRes.sessionId === prev?.sessionId ? prev?.progress : null),
             progressRev: sessionRes.progressRev,
@@ -1138,15 +1212,21 @@ export default class AgentChat extends View {
             sessionMessages,
             messages: withOptimisticPrompts(sessionMessages, sentPrompts, Date.now(), "session"),
             sessionId: sessionRes.sessionId ?? null,
+            sessionPath: sessionRes.sessionPath ?? prev?.sessionPath ?? null,
+            sessionDir: sessionRes.sessionDir ?? prev?.sessionDir ?? null,
             sessionTitle: sessionRes.title ?? null,
-            firstUser: sessionRes.firstUser ?? null,
+            firstUser: sessionRes.firstUser !== undefined
+              ? sessionRes.firstUser
+              : (sessionRes.hasEarlier && sessionRes.delta ? prev?.firstUser ?? null : null),
             ...sessionTelemetry(termParsed.meta, sessionRes),
-            candidates: sessionRes.candidates ?? [],
+            candidates: sessionRes.candidates ?? (sessionRes.delta ? prev?.candidates ?? [] : []),
             sessionRev: sessionRes.rev ?? null,
             sessionError: null,
             error: readError,
             fetchedAt: Date.now(),
-          });
+          };
+          this.cache.set(addr, nextEntry);
+          this.syncSessionWatch(active, nextEntry, cx);
           if (!readError) this.outbox.advance(active, cx, false, sessionRes.sessionId);
           if (shouldFollow || sessionChanged) {
             this.stickToBottom = true;
@@ -1164,9 +1244,10 @@ export default class AgentChat extends View {
             : null;
         // A failed remote read should not replace a known conversation with an empty view.
         // A successful lookup reporting no matching session can indicate a new conversation.
-        // A model menu can cover all of the conversation text used to identify a Pi log.
-        const modelMenu = sessionRes?.noSession && termParsed.meta.picker?.kind === "pi";
-        if ((sessionErr || modelMenu) && prev?.source === "session" && prev.processId && prev.processId === meta?.pid) {
+        // A model menu or a long unpersisted thought can cover the text used to identify a Pi log.
+        const piTransientNoSession = firstClass === "pi" && sessionRes?.noSession && !reset &&
+          (termParsed.meta.picker?.kind === "pi" || status === "working" || status === "blocked" || Boolean(termParsed?.meta?.activity));
+        if ((sessionErr || piTransientNoSession) && prev?.source === "session" && prev.processId && prev.processId === meta?.pid) {
           this.cache.set(addr, { ...prev, rawText, status, termParsed, expectPicker,
             ...sessionTelemetry(termParsed.meta, null, prev),
             error: readError, sessionError: sessionErr, fetchedAt: Date.now() });
@@ -1268,7 +1349,7 @@ export default class AgentChat extends View {
   actionSnapshot(target, prompt = null) {
     if (!target) return null;
     const addr = target.address;
-    const terminal = terminals().find(term => term.address === addr);
+    const terminal = this.liveData().terminals.find(term => term.address === addr);
     const cached = this.termMeta.get(addr);
     const pid = terminal?.foreground?.pid ?? target.processId ?? cached?.pid ?? terminal?.pid;
     const meta = cached?.pid === pid ? cached : null;
@@ -1385,6 +1466,7 @@ export default class AgentChat extends View {
     }
     this.sendingTo.add(addr);
     this.sendErrors.delete(addr);
+    this.fastPollUntil = Date.now() + 9000;
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -1408,8 +1490,8 @@ export default class AgentChat extends View {
         }
         this.sendingTo.delete(addr);
         cx.notify();
-        await cx.sleep(300);
-        this.refresh(cx, true);
+        await cx.sleep(80);
+        this.refresh(cx, false);
       }
     });
   }
@@ -1431,8 +1513,6 @@ export default class AgentChat extends View {
 
   recordSentPrompt(addr, text, cx, receipt = this.promptReceipt(addr, text)) {
     if (!this.ownsPromptReceipt(addr, receipt)) return;
-    const track = this.pendingSlashTrack.get(addr);
-    if (track) this.showUnconfirmedSlash(track, cx);
     this.pendingSlashTrack.delete(addr);
     const cached = this.cache.get(addr);
     const prompts = [...(this.sentByAddress.get(addr) ?? []), receipt].slice(-12);
@@ -1475,9 +1555,9 @@ export default class AgentChat extends View {
         this.sendErrors.set(addr, String(e?.message ?? e));
       } finally {
         cx.notify();
-        await cx.sleep(250);
+        await cx.sleep(80);
         this.sendingTo.delete(addr);
-        if (this.currentAddress === addr) this.refresh(cx, true);
+        if (this.currentAddress === addr) this.refresh(cx, false);
         cx.notify();
       }
     });
@@ -1714,31 +1794,15 @@ export default class AgentChat extends View {
     return !owner.sessionId || !sessionId || sessionId === owner.sessionId;
   }
 
-  showUnconfirmedSlash(track, cx) {
-    const { owner, command } = track;
-    this.slashFeedback.set(owner.addr, { addr: owner.addr, owner, command,
-      text: "Sent to the terminal. The command’s result could not be confirmed." });
-    cx.notify();
-  }
-
   startSlashTrack(track, cx) {
     const { addr } = track.owner;
     if (!this.slashOwnerMatches(track.owner, this.resolveActiveTarget().active)) return;
     this.pendingSlashTrack.set(addr, track);
     // HC acknowledges the write, not the command's completion. Its response
-    // can be silent, or the next terminal/history read can fail altogether.
-    cx.timer.after(5000, cx => {
-      if (this.pendingSlashTrack.get(addr) !== track) return;
-      if (!this.slashOwnerMatches(track.owner, this.resolveActiveTarget().active)) {
-        this.pendingSlashTrack.delete(addr);
-        return;
-      }
-      this.showUnconfirmedSlash(track, cx);
-      // A delayed reply on this same conversation can replace the notice.
-      // Do not attribute arbitrarily later output to this command.
-      cx.timer.after(10000, () => {
-        if (this.pendingSlashTrack.get(addr) === track) this.pendingSlashTrack.delete(addr);
-      });
+    // can be silent, or the next terminal/history read can fail altogether, so
+    // stop attributing output once the command can no longer be confirmed.
+    cx.timer.after(15000, () => {
+      if (this.pendingSlashTrack.get(addr) === track) this.pendingSlashTrack.delete(addr);
     });
   }
 
@@ -1779,7 +1843,6 @@ export default class AgentChat extends View {
     const appended = anchor >= 0 || track.emptyHistory ? rows.slice(anchor + 1) : [];
     const user = appended.findIndex(row => row.role === "user");
     if (user >= 0 && appended[user].text.trim() !== track.submitted.trim()) {
-      this.showUnconfirmedSlash(track, cx);
       this.pendingSlashTrack.delete(addr);
       return;
     }
@@ -1817,12 +1880,10 @@ export default class AgentChat extends View {
       emptyHistory: prev?.source === "session" && prev.sessionMessages?.length === 0,
     };
     const submitted = this.composer.value();
-    const superseded = this.pendingSlashTrack.get(addr);
     this.pendingSlashTrack.delete(addr);
     this.sendingTo.add(addr);
     this.sendErrors.delete(addr);
-    if (superseded && this.slashOwnerMatches(superseded.owner, target)) this.showUnconfirmedSlash(superseded, cx);
-    else this.slashFeedback.delete(addr);
+    this.slashFeedback.delete(addr);
     this.fastPollUntil = Date.now() + 12000;
 
     if (item.mode === "interactive" || item.mode === "passthrough") {
@@ -1897,10 +1958,10 @@ export default class AgentChat extends View {
           }
         }
         cx.notify();
-        await cx.sleep(300);
-        this.refresh(cx, true);
-        await cx.sleep(900);
-        this.refresh(cx, true);
+        await cx.sleep(100);
+        this.refresh(cx, false);
+        await cx.sleep(450);
+        this.refresh(cx, false);
       }
     });
   }
@@ -2505,12 +2566,14 @@ export default class AgentChat extends View {
   renderModelLabel(t, entry, compact) {
     if (!entry?.model) return div();
     const description = [entry.modelProvider, entry.model].filter(Boolean).join(" · ");
-    return div().id("chat-model").accessibility_label(description).tooltip(description)
-      .min_w(0).max_w(compact ? 110 : 190).px(6).truncate().text_size(11.5).text_color(t.muted).child(entry.model);
+    return h_flex().id("chat-model").accessibility_label(description).tooltip(description)
+      .h(24).px(8).min_w(0).max_w(compact ? 104 : 180).flex_none().items_center()
+      .rounded(6).bg(t.surface).border_1().border_color(t.border)
+      .child(div().truncate().text_size(11).text_color(t.muted).child(entry.model));
   }
 
   renderProgress(t, active, entry) {
-    const groups = conversationProgress(active, entry, terminals());
+    const groups = conversationProgress(active, entry, this.liveData().terminals);
     if (!groups.length) return null;
     const scope = JSON.stringify([active.address, active.processId, entry?.sessionId]);
     return v_flex().w_full().flex_none().children(groups.map(group => {
@@ -2519,7 +2582,7 @@ export default class AgentChat extends View {
       return v_flex().w_full().child(actionButton(t, "chat-progress-" + group.id, group.title + ", " + group.summary)
         .w_full().h(28).gap(8).items_center().cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { this.progressOpen = open ? null : key; cx.notify(); })
-        .child(iconSvg(open ? "chevron-down" : "chevron-right", 12, t.muted))
+        .child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))
         .child(div().flex_none().text_size(12).font_semibold().child(group.title))
         .child(div().truncate().text_size(12).text_color(t.muted).child(group.summary))
         .when(Boolean(group.detail), el => el.child(div().flex_1().min_w(0).truncate().text_size(12)
@@ -2544,30 +2607,29 @@ export default class AgentChat extends View {
       Button.new(id).tab_stop(true).focus(s => s.bg(t.selected)).accessibility_label(label).tooltip(label)
         .h(28).px(7).gap(5).items_center().justify_center().rounded(6).flex_none()
         .when(selected, el => el.bg(t.raised)).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => action(cx)).child(iconSvg(glyph, 14, selected ? t.accent : t.muted))
+        .on_click((_e, cx) => action(cx)).child(icon(glyph, 14, selected ? t.accent : t.muted))
         .when(drawLabel, el => el.child(div().text_size(12).font_medium().text_color(selected ? t.foreground : t.muted).child(drawLabel === true ? label : drawLabel)));
     const compact = (this.bodyWidth ?? 800) < 550;
     const scope = [active?.space_name, active?.branch, machineOf(active?.address)].filter(Boolean).join("  /  ");
     return v_flex().w_full().flex_none().bg(t.background)
-      .child(h_flex().h(48).w_full().pl(compact ? 10 : 17).pr(props()?.stack ? 109 : 10)
+      .child(h_flex().h(props()?.stack ? 64 : 52).w_full().pl(compact ? 12 : 16).pr(props()?.stack ? 130 : (compact ? 10 : 14))
         .gap(8).items_center()
-        .child(h_flex().size(29).flex_none().items_center().justify_center().rounded(9).bg(t.surface)
-          .child(landing ? iconSvg("spark", 17, t.accent) : programIcon(active.program, 17, t.foreground)))
-        .child(v_flex().flex_1().min_w(0)
+        .child(h_flex().size(30).flex_none().items_center().justify_center().rounded(8).bg(t.surface)
+          .child(landing ? icon("spark", 17, t.accent) : programIcon(active.program, 17, t.foreground)))
+        .child(v_flex().flex_1().min_w(0).gap(1)
           .child(div().truncate().text_size(14).font_semibold().text_color(t.foreground).tooltip(title).child(title))
           .when(Boolean(scope), el => el.child(div().truncate().text_size(11).text_color(t.dim).tooltip(scope).child(scope))))
-        .when(!landing && Boolean(active.status) && !compact, el => el.child(
-          h_flex().gap(5).px(6).items_center().child(this.renderStatusDot(t, active.status, 6))
-            .child(div().text_size(11).text_color(t.muted).child(STATUS_LABEL[active.status] ?? active.status))))
-        .when(Boolean(active && !props()?.stack), el => el.child(button("chat-open-terminal", "terminal", "Open terminal", () => this.openUnderlyingTerminal(active))))
-        .when(Boolean(props()?.overlay), el => el.child(button("chat-close", "close", "Close", () => closeOverlay(props().overlay)))))
+        .child(h_flex().flex_none().gap(6).items_center()
+          .when(!landing && !review && Boolean(entry?.model), el => el.child(this.renderModelLabel(t, entry, compact)))
+          .when(!landing && Boolean(active.status) && !compact, el => el.child(
+            h_flex().gap(5).h(24).px(6).flex_none().items_center().child(this.renderStatusDot(t, active.status, 6))
+              .child(div().text_size(11.5).text_color(t.muted).child(STATUS_LABEL[active.status] ?? active.status))))
+          .when(!landing && !review, el => el.child(button("chat-refresh", "refresh", "Refresh conversation", cx => this.refresh(cx, true))))
+          .when(Boolean(active && !props()?.stack), el => el.child(button("chat-open-terminal", "terminal", "Open terminal", () => this.openUnderlyingTerminal(active))))
+          .when(Boolean(props()?.overlay), el => el.child(button("chat-close", "close", "Close", () => closeOverlay(props().overlay))))))
       .when(tabPanes.length > 1, el => el.child(h_flex().id("chat-splits").px(12).h(30).gap(4).items_center().overflow_x_scroll()
         .children(tabPanes.map((pane, i) => button("chat-split-" + i, "terminal", pane.label,
           () => this.selectSplitPane(activeTabId, pane.address), pane.address === active?.address, true)))))
-      .when(!landing && !review, el => el.child(h_flex().h(37).w_full().px(compact ? 8 : 16).gap(3).items_center()
-        .child(div().flex_1())
-        .child(this.renderModelLabel(t, entry, compact))
-        .child(button("chat-refresh", "refresh", "Refresh conversation", cx => this.refresh(cx, true)))))
       .child(div().h(1).w_full().bg(t.border));
   }
 
@@ -2588,12 +2650,12 @@ export default class AgentChat extends View {
           this.copied = null;
           cx.notify();
         });
-      }).child(iconSvg(copied ? "check" : "copy", 13, copied ? t.accent : t.muted));
+      }).child(icon(copied ? "check" : "copy", 13, copied ? t.accent : t.muted));
   }
 
   renderUserBubble(t, addr, msg) {
     const key = messageViewKey(addr, this.cache.get(addr)?.sessionId, msg.id);
-    const content = userMarkdown(msg.text ?? "", this.findHit?.key === key ? this.findHit.range : null);
+    const content = cachedUserMarkdown(msg, this.findHit?.key === key ? this.findHit.range : null);
     const files = Array.isArray(msg.attachments) ? msg.attachments : [];
     const count = Array.isArray(msg.attachments) ? files.length : msg.attachments || 0;
     return h_flex()
@@ -2652,12 +2714,12 @@ export default class AgentChat extends View {
         .when(steps.length > 0, (row) => row
           .cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.toggleActivityDetail(key, cx)))
-        .child(iconSvg("turns", 14, t.accent))
+        .child(icon("turns", 14, t.accent))
         .child(div().flex_1().text_size(12).font_semibold().text_color(t.foreground)
           .child(steps.length ? "Plan" : "Plan cleared"))
         .when(steps.length > 0, (row) => row
           .child(div().text_size(11).text_color(t.muted).child(`${completed} of ${steps.length} complete`))
-          .child(iconSvg(expanded ? "chevron-down" : "chevron-right", 11, t.muted))))
+          .child(icon(expanded ? "chevron-down" : "chevron-right", 11, t.muted))))
       .when(steps.length > 0, box => box.child(div().h(3).mx(12).mb(7).rounded_full().bg(t.input)
         .when(completed > 0, track => track.child(div().h_full().rounded_full().bg(t.done)
           .w(`${Math.round(100 * completed / steps.length)}%`)))))
@@ -2760,9 +2822,9 @@ export default class AgentChat extends View {
       .child(h_flex().items_center().gap(8)
         .child((long ? actionButton(t, `proposal-${key}`, `${open ? "Collapse" : "Expand"} proposed plan`) : h_flex()).items_center().gap(7).min_w(0).flex_1()
           .when(long, (row) => row.cursor_pointer().on_click((_e, cx) => this.toggleActivityDetail(key, cx)))
-          .child(iconSvg("turns", 14, t.accent))
+          .child(icon("turns", 14, t.accent))
           .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Proposed plan"))
-          .when(long, (row) => row.child(iconSvg(open ? "chevron-down" : "chevron-right", 12, t.muted))))
+          .when(long, (row) => row.child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))))
         .child(this.renderCopy(t, addr, { id: key }, plan)))
       .child(open ? this.renderSelectableMarkdown(t, addr, key, plan)
         : div().text_size(13).text_color(t.muted).child(title || plan.split("\n")[0].slice(0, 160)));
@@ -2894,7 +2956,7 @@ export default class AgentChat extends View {
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.toggleActivities(key, cx))
-          .child(iconSvg(open ? "chevron-down" : "chevron-right", 13, t.dim))
+          .child(icon(open ? "chevron-down" : "chevron-right", 13, t.dim))
           .child(
             div()
               .text_size(12)
@@ -2964,7 +3026,7 @@ export default class AgentChat extends View {
                       ))
                       .when(hasDetail, (row) =>
                         row.child(
-                          iconSvg(
+                          icon(
                             detailOpen ? "chevron-down" : "chevron-right",
                             11,
                             t.dim
@@ -3016,7 +3078,7 @@ export default class AgentChat extends View {
     const rowKey = messageViewKey(addr, this.cache.get(addr)?.sessionId, msg.id);
     const label = active.program?.name || "Assistant";
     const blocks = msg.blocks ?? [];
-    const copyText = blocks.filter((b) => b.kind === "markdown").map((b) => b.text).join("\n\n");
+    const copyText = assistantCopyText(msg);
 
     return h_flex()
       .id(`row-${addr}-${msg.id}`)
@@ -3198,7 +3260,7 @@ export default class AgentChat extends View {
                         : this.runUserAction(cx, request, { kind: "request-option", index: choice.index }))
                       .child(h_flex().w_full().gap(8).items_center()
                         .child(div().flex_1().text_size(13).child(choice.label))
-                        .when(selected, row => row.child(iconSvg("check", 14, t.accent))))];
+                        .when(selected, row => row.child(icon("check", 14, t.accent))))];
                   }
                   if (!line.trim() || i >= footer || continuations.has(i)) return [];
                   if (approvalKind === "codex-answer" && /^\s*› (?:Type your answer(?: \(optional\))?|Add notes)\s*$/u.test(line)) return [];
@@ -3251,7 +3313,7 @@ export default class AgentChat extends View {
               this.activateCommand(item, current, cx);
             }
           })
-          .child(iconSvg(item.category === "file" ? "file" : item.category === "skill" ? "spark" : "slash", 13, t.muted))
+          .child(icon(item.category === "file" ? "file" : item.category === "skill" ? "spark" : "slash", 13, t.muted))
           .child(div().min_w(0).truncate().text_size(13).font_semibold().child(item.name || item.dispatch))
           .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted)
             .child(item.description || ""))
@@ -3282,7 +3344,7 @@ export default class AgentChat extends View {
             h_flex()
               .gap(6)
               .items_center()
-              .child(iconSvg("slash", 13, t.accent))
+              .child(icon("slash", 13, t.accent))
               .child(
                 div()
                   .text_size(12)
@@ -3306,7 +3368,7 @@ export default class AgentChat extends View {
                 if (this.pendingSlashTrack.get(active.address)?.owner === fb.owner) this.pendingSlashTrack.delete(active.address);
                 cx.notify();
               })
-              .child(iconSvg("close", 12, t.dim))
+              .child(icon("close", 12, t.dim))
           )
       )
       .child(
@@ -3404,6 +3466,16 @@ export default class AgentChat extends View {
     });
   }
 
+  dismissPicker(active, cx) {
+    if (!active) return false;
+    const entry = this.cache.get(active.address) ?? null;
+    const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
+    const key = promptDismissKey(prompt, active.status);
+    if (!key) return false;
+    this.sendQuickApproval(cx, this.actionSnapshot(active, prompt), key);
+    return true;
+  }
+
   renderPickerCard(t, active, picker) {
     const request = this.actionSnapshot(active, { picker });
     const search = typeof picker.searchQuery === "string" ? this.modelSearch : null;
@@ -3416,28 +3488,30 @@ export default class AgentChat extends View {
     const optByLineIdx = new Map();
     picker.options.forEach((opt, idx) => optByLineIdx.set(opt.lineIndex, { opt, idx }));
     if (picker.kind === "sign-in" || picker.kind === "terminal-only" || (picker.selectedOptionIdx < 0 && typeof picker.searchQuery !== "string")) {
-      return h_flex().w_full().justify_center().px(this.bodyWidth < 550 ? 12 : 24).child(v_flex().w_full().max_w(760).p(14).gap(8)
-        .rounded(12).bg(t.surface).border_1().border_color(t.border)
-        .child(div().text_size(14).font_semibold().text_color(t.foreground).child(picker.title))
-        .child(div().text_size(12).text_color(t.muted).child(picker.kind === "sign-in" ? "Complete sign-in in the terminal to continue." : picker.notice || "Open the terminal to use this menu."))
-        .child(h_flex().gap(6)
-          .when(isInfoPanel(picker), row => row.child(btn("pk-esc", "Close", true,
-            (_event, cx) => this.sendQuickApproval(cx, request, "escape"))))
-          .child(btn("model-sign-in-terminal", "Open terminal", !isInfoPanel(picker), () => this.openUnderlyingTerminal(active)))));
+      return h_flex().id(`picker-${active.address}`).key_context("AgentChatPicker")
+        .on_action("agent-chat-dismiss-picker", (_e, cx) => {
+          if (this.dismissPicker(active, cx)) cx.stop_propagation();
+        })
+        .w_full().child(v_flex().w_full().p(14).gap(8)
+          .rounded(12).bg(t.surface).border_1().border_color(t.border)
+          .child(div().text_size(14).font_semibold().text_color(t.foreground).child(picker.title))
+          .child(div().text_size(12).text_color(t.muted).child(picker.kind === "sign-in" ? "Complete sign-in in the terminal to continue." : picker.notice || "Open the terminal to use this menu."))
+          .child(h_flex().gap(6)
+            .when(isInfoPanel(picker), row => row.child(btn("pk-esc", "Close", true,
+              (_event, cx) => this.sendQuickApproval(cx, request, "escape"))))
+            .child(btn("model-sign-in-terminal", "Open terminal", !isInfoPanel(picker), () => this.openUnderlyingTerminal(active)))));
     }
 
     return h_flex()
       .id(`picker-${active.address}`)
+      .key_context("AgentChatPicker")
+      .on_action("agent-chat-dismiss-picker", (_e, cx) => {
+        if (this.dismissPicker(active, cx)) cx.stop_propagation();
+      })
       .w_full()
-      .justify_center()
-      .px(this.bodyWidth < 550 ? 12 : 24)
-      .on_size_change((sz, cx) =>
-        this.handleRowSizeChange(`${active.address}:picker`, sz, cx)
-      )
       .child(
         v_flex()
           .w_full()
-          .max_w(760)
           .p(14)
           .gap(10)
           .rounded(12)
@@ -3453,7 +3527,7 @@ export default class AgentChat extends View {
                 h_flex()
                   .gap(8)
                   .items_center()
-                  .child(iconSvg(picker.kind === "pi-choice" ? "turns" : "slash", 14, t.accent))
+                  .child(icon(picker.kind === "pi-choice" ? "turns" : "slash", 14, t.accent))
                   .child(
                     div()
                       .text_size(13)
@@ -3538,7 +3612,7 @@ export default class AgentChat extends View {
                           .when(opt.selected, (d) => d.font_medium())
                           .child((permissionMode || levels) && opt.description ? opt.text + " · " + opt.description : opt.text)
                       )
-                      .when(Boolean(opt.current), row => row.child(iconSvg("check", 13, t.accent)));
+                      .when(Boolean(opt.current), row => row.child(icon("check", 13, t.accent)));
                   }
                   return div()
                     .id(`pk-l-${i}`)
@@ -3578,7 +3652,7 @@ export default class AgentChat extends View {
       );
   }
 
-  renderMessages(t, active, entry, dockedPicker = null) {
+  renderMessages(t, active, entry) {
     const messages = entry?.messages ?? [];
     const checkingRequest = pendingBlockedRequest(active, entry);
     const termMeta = checkingRequest ? null : entry?.termParsed?.meta;
@@ -3617,7 +3691,7 @@ export default class AgentChat extends View {
               .cursor_pointer().on_click((_e, cx) => {
                 this.openTerminalOutput = open ? null : active.address;
                 cx.notify();
-              }).child(iconSvg(open ? "chevron-down" : "chevron-right", 11, t.muted))
+              }).child(icon(open ? "chevron-down" : "chevron-right", 11, t.muted))
               .child("Recent terminal output"))
             .child(actionButton(t, "output-open-terminal", "Open terminal").text_size(11).text_color(t.accent)
               .cursor_pointer().on_click(() => this.openUnderlyingTerminal(active)).child("Open terminal")))
@@ -3663,9 +3737,7 @@ export default class AgentChat extends View {
       );
     }
 
-    if (picker && !approvalLines.length) {
-      if (picker !== dockedPicker) rows.push(this.renderPickerCard(t, active, picker));
-    } else if (active.status === "blocked" || approvalLines.length > 0) {
+    if (approvalLines.length > 0 || (active.status === "blocked" && !picker)) {
       rows.push(this.renderBlockedCard(t, active, approvalLines, approvalKind, checkingRequest));
     }
 
@@ -3735,6 +3807,9 @@ export default class AgentChat extends View {
     const target = this.messageTarget = this.actionSnapshot(active);
     const stopRequest = isWorking ? this.messageTarget : null;
     const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
+    // A native picker replaces the agent's editor, so the draft box stays usable beside it.
+    const inputShown = !waitingForChoice || Boolean(prompt?.picker) || Boolean(this.outbox.edit);
+    const pickerCard = prompt && !prompt.approvalLines?.length ? prompt.picker : null;
     this.blockedReply = prompt && (active?.status === "blocked" || hasAnswerField(prompt))
       ? { ...this.messageTarget, prompt } : null;
     const queuePanel = active && !entry?.termParsed?.meta.sideChat ? this.outbox.render(t, active) : null;
@@ -3811,7 +3886,8 @@ export default class AgentChat extends View {
           .when(Boolean(fbCard), (el) => el.child(fbCard))
           .when(Boolean(queuePanel), (el) => el.child(queuePanel))
           .when(Boolean(progress), el => el.child(progress))
-          .when(!waitingForChoice || Boolean(this.outbox.edit), col => col.child(
+          .when(Boolean(pickerCard), col => col.child(this.renderPickerCard(t, active, pickerCard)))
+          .when(inputShown, col => col.child(
             v_flex().relative()
               .when(Boolean(active) && !this.blockedReply && !waitingForChoice && !this.outbox.edit,
                 el => el.on_drop((event, cx) => this.attachFiles(active, cx, event.paths)))
@@ -3855,7 +3931,7 @@ export default class AgentChat extends View {
                     .bg(t.background)
                     .border_1()
                     .border_color(t.border)
-                    .child(iconSvg("slash", 12, t.accent))
+                    .child(icon("slash", 12, t.accent))
                     .child(
                       div()
                         .flex_none()
@@ -3902,7 +3978,7 @@ export default class AgentChat extends View {
                           this.composer.focus();
                           cx.notify();
                         })
-                        .child(iconSvg("close", 11, t.dim))
+                        .child(icon("close", 11, t.dim))
                     )
                 )
               )
@@ -3926,14 +4002,14 @@ export default class AgentChat extends View {
                       .items_center()
                       .when(Boolean(active), (el) =>
                         el
-                          .when(!this.blockedReply && !waitingForChoice && !this.outbox.edit, row => row.child(
+                          .when(!this.blockedReply && inputShown, row => row.child(
                             Button.new("attach-files").tab_stop(true).disabled(attaching).accessibility_label("Add file references")
                               .focus(s => s.bg(t.selected))
                               .tooltip(machineOf(active.address) ? "Copy files to " + machineOf(active.address) + " and add their paths to the draft" : "Add file paths to the draft")
                               .size(24).flex_none().items_center().justify_center().rounded(7)
                               .when(!attaching, b => b.cursor_pointer().hover(s => s.bg(t.hover))
                                 .on_click((_e, cx) => this.attachFiles(active, cx)))
-                              .child(iconSvg("file", 14, attaching ? t.dim : t.muted))))
+                              .child(icon("file", 14, attaching ? t.dim : t.muted))))
                           .when(!this.answer && !catalog.disabled, row => row.child(
                             Button.new("chat-slash-btn").tab_stop(true).accessibility_label("Slash commands")
                               .focus(s => s.border_color(t.accent))
@@ -3950,7 +4026,7 @@ export default class AgentChat extends View {
                               .hover((s) => s.bg(t.hover))
                               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                               .on_click((_e, cx) => this.toggleSlashPalette(active, cx))
-                              .child(iconSvg("slash", 13, paletteVisible ? t.accent : t.muted))
+                              .child(icon("slash", 13, paletteVisible ? t.accent : t.muted))
                           ))
                           .child(
                             div()
@@ -4000,7 +4076,7 @@ export default class AgentChat extends View {
                             .tooltip("Interrupt agent")
                             .hover((s) => s.bg(t.hover))
                             .on_click((_e, cx) => this.interruptAgent(cx, stopRequest))
-                            .child(iconSvg("stop", 13, t.foreground))
+                            .child(icon("stop", 13, t.foreground))
                         )
                       )
                       .child(
@@ -4024,7 +4100,7 @@ export default class AgentChat extends View {
                             }
                           })
                           .child(
-                            iconSvg(
+                            icon(
                               willQueue ? "turns" : "send",
                               15,
                               canSend ? t.solid_foreground : t.dim
@@ -4064,7 +4140,7 @@ export default class AgentChat extends View {
         .hover((s) => s.bg(t.hover))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => this.switchStack("toggle", cx))
-        .child(iconSvg(isChat ? "terminal" : "spark", 13, agent && isChat ? t.muted : t.accent))
+        .child(icon(isChat ? "terminal" : "spark", 13, agent && isChat ? t.muted : t.accent))
         .child(
           div()
             .text_size(12)
@@ -4074,143 +4150,146 @@ export default class AgentChat extends View {
         );
     }
 
-    const { active, tabPanes, activeTabId } = this.resolveActiveTarget();
-    const nextAddr = active?.address ?? null;
-    const harnessChanged = this.syncHarness(active);
+    this.frameSnapshot = this.liveData();
+    try {
+      const { active, tabPanes, activeTabId } = this.resolveActiveTarget();
+      const nextAddr = active?.address ?? null;
+      const harnessChanged = this.syncHarness(active);
 
-    if (nextAddr !== this.currentAddress || harnessChanged) {
-      this.switchTarget(nextAddr, cx);
-      if (nextAddr && !checking()) {
-        if (this.cache.has(nextAddr)) {
-          this.scheduleScrollSettle(cx, nextAddr);
+      if (nextAddr !== this.currentAddress || harnessChanged) {
+        this.switchTarget(nextAddr, cx);
+        if (nextAddr && !checking()) {
+          if (this.cache.has(nextAddr)) {
+            this.scheduleScrollSettle(cx, nextAddr);
+          }
+          this.refresh(cx, !harnessChanged && this.cache.get(nextAddr)?.source === "session" ? false : true);
         }
-        this.refresh(cx, true);
       }
-    }
 
-    if (!this.isConversationTarget(active) && !this.launching) {
-      const p = props();
-      if (p?.overlay && !checking() && !this.closingForShell) {
-        this.closingForShell = true;
-        cx.timer.after(0, () => {
-          this.closingForShell = false;
-          if (!this.launching && !this.isConversationTarget(this.resolveActiveTarget().active)) closeOverlay(p.overlay);
-        });
+      if (!this.isConversationTarget(active) && !this.launching) {
+        this.stopSessionWatch();
+        const p = props();
+        if (p?.overlay && !checking() && !this.closingForShell) {
+          this.closingForShell = true;
+          cx.timer.after(0, () => {
+            this.closingForShell = false;
+            if (!this.launching && !this.isConversationTarget(this.resolveActiveTarget().active)) closeOverlay(p.overlay);
+          });
+        }
+        return div();
       }
-      return div();
-    }
-    if (active && !this.showLauncher(active)) {
-      this.maybeMarkSeen(active, cx);
-    }
+      if (active && !this.showLauncher(active)) {
+        this.maybeMarkSeen(active, cx);
+      }
 
-    if (this.isChatShown()) {
-      this.schedulePoll(cx);
-      if (this.paused) {
-        this.paused = false;
+      if (this.isChatShown()) {
+        this.schedulePoll(cx);
+        if (this.paused) {
+          this.paused = false;
+          this.refresh(cx, false);
+        }
+      } else {
+        this.stopSessionWatch();
+      }
+
+      if (active && active.seq && active.seq !== this.lastSeenSeq && !checking()) {
+        this.lastSeenSeq = active.seq;
         this.refresh(cx, false);
       }
-    }
 
-    if (active && active.seq && active.seq !== this.lastSeenSeq && !checking()) {
-      this.lastSeenSeq = active.seq;
-      this.refresh(cx, false);
-    }
+      const entry = active ? this.cache.get(active.address) ?? null : null;
+      this.syncAnswer(active, entry);
+      if (this.isChatShown() && entry?.sessionDir) this.syncSessionWatch(active, entry, cx);
+      const overlay = props()?.overlay;
+      const landing = this.showLauncher(active);
+      if (this.review.context && !this.review.context.available()) this.review.close();
+      const reviewing = !landing && this.review.isOpenFor(active, this.reviewFolder(active));
+      const archive = this.historyOpen && active && this.archiveFor(active.address, entry);
+      this.syncTimelineVisibility(!landing && !reviewing && !archive?.preview);
+      const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
+      const picker = prompt?.picker;
+      const livePicker = picker && !prompt.approvalLines?.length ? picker : null;
+      this.syncModelSearch(active, !landing && !reviewing && !archive?.preview ? livePicker : null, cx);
+      this.syncControlFocus(active, this.isChatShown() && !landing && !reviewing && !this.historyOpen && !this.outbox.edit, cx);
+      const dismissKey = promptDismissKey(prompt, active?.status);
+      const dismissRequest = dismissKey ? this.actionSnapshot(active, prompt) : null;
+      const closeLauncher = cx => {
+        this.launcher.leaveHandoff();
+        this.launching = false;
+        if (overlay && (this.launcherOverlay || !this.isConversationTarget(active))) closeOverlay(overlay);
+        else this.focusEditor();
+        cx.notify();
+      };
 
-    const entry = active ? this.cache.get(active.address) ?? null : null;
-    this.syncAnswer(active, entry);
-    const overlay = props()?.overlay;
-    const landing = this.showLauncher(active);
-    if (this.review.context && !this.review.context.available()) this.review.close();
-    const reviewing = !landing && this.review.isOpenFor(active, this.reviewFolder(active));
-    const archive = this.historyOpen && active && this.archiveFor(active.address, entry);
-    this.syncTimelineVisibility(!landing && !reviewing && !archive?.preview);
-    const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
-    const picker = prompt?.picker;
-    const modelCommand = this.activeInteractiveSlash.get(active?.address)?.command;
-    const dockedPicker = picker && !prompt.approvalLines?.length &&
-      (["pi", "claude", "codex", "antigravity", "opencode", "copilot-model", "grok-model", "pi-thinking", "claude-effort", "opencode-variant", "antigravity-effort", "grok-effort"].includes(picker.kind) ||
-        (!picker.kind && pickerCommands.has(modelCommand))) ? picker : null;
-    this.syncModelSearch(active, !landing && !reviewing && !archive?.preview ? dockedPicker : null, cx);
-    this.syncControlFocus(active, this.isChatShown() && !landing && !reviewing && !this.historyOpen && !this.outbox.edit, cx);
-    const dismissKey = promptDismissKey(prompt, active?.status);
-    const dismissRequest = dismissKey ? this.actionSnapshot(active, prompt) : null;
-    const closeLauncher = cx => {
-      this.launcher.leaveHandoff();
-      this.launching = false;
-      if (overlay && (this.launcherOverlay || !this.isConversationTarget(active))) closeOverlay(overlay);
-      else this.focusEditor();
-      cx.notify();
-    };
-
-    return v_flex()
-      .id("agent-chat-root")
-      .size_full()
-      .min_h(0)
-      .min_w(0)
-      .bg(t.background)
-      .text_color(t.foreground)
-      .track_focus(this.handle)
-      .on_size_change((size, cx) => {
-        const before = this.bodyWidth ?? 800;
-        this.bodyWidth = size.width;
-        if ((before < 550) !== (size.width < 550)) cx.notify();
-      })
-      .on_key_down((e, cx) => {
-        if (landing) {
-          if (e.key === "escape" && this.launching) { closeLauncher(cx); cx.stop_propagation(); }
-          return;
-        }
-        if (this.historyOpen) return;
-        if (reviewing) {
-          if (e.key === "escape") { this.review.close(cx); cx.stop_propagation(); }
-          return;
-        }
-        if (this.outbox.edit) {
-          if (e.key === "escape") {
-            this.outbox.edit = null;
-            this.composer.focus();
+      return v_flex()
+        .id("agent-chat-root")
+        .size_full()
+        .min_h(0)
+        .min_w(0)
+        .bg(t.background)
+        .text_color(t.foreground)
+        .track_focus(this.handle)
+        .on_size_change((size, cx) => {
+          const before = this.bodyWidth ?? 800;
+          this.bodyWidth = size.width;
+          if ((before < 550) !== (size.width < 550)) cx.notify();
+        })
+        .on_key_down((e, cx) => {
+          if (landing) {
+            if (e.key === "escape" && this.launching) { closeLauncher(cx); cx.stop_propagation(); }
+            return;
+          }
+          if (this.historyOpen) return;
+          if (reviewing) {
+            if (e.key === "escape") { this.review.close(cx); cx.stop_propagation(); }
+            return;
+          }
+          if (this.outbox.edit) {
+            if (e.key === "escape") {
+              this.outbox.edit = null;
+              this.composer.focus();
+              cx.stop_propagation();
+              cx.notify();
+            }
+            return;
+          }
+          if (MENU_KEYS[e.keystroke] && this.handleMenuAction(MENU_KEYS[e.keystroke], active, cx)) {
             cx.stop_propagation();
-            cx.notify();
+            return;
           }
-          return;
-        }
-        if (MENU_KEYS[e.keystroke] && this.handleMenuAction(MENU_KEYS[e.keystroke], active, cx)) {
-          cx.stop_propagation();
-          return;
-        }
-        if (e.keystroke === "escape" && (dismissRequest || overlay)) {
-          if (!e.is_held) {
-            if (dismissRequest) this.sendQuickApproval(cx, dismissRequest, dismissKey);
-            else closeOverlay(overlay);
+          if (e.keystroke === "escape" && (dismissRequest || overlay)) {
+            if (!e.is_held) {
+              if (dismissRequest) this.sendQuickApproval(cx, dismissRequest, dismissKey);
+              else closeOverlay(overlay);
+            }
+            cx.stop_propagation();
+            return;
           }
-          cx.stop_propagation();
-          return;
-        }
-      })
-      .child(this.renderHeader(t, active, entry, tabPanes, activeTabId))
-      .when(landing, el => el.child(this.launcher.render(t, active, cx, {
-        onStart: closeLauncher,
-        onCancel: this.launching ? closeLauncher : null,
-      })))
-      .when(reviewing, el => el.child(this.review.render(t, (text, cx) => this.appendContext(text, cx))))
-      .when(!landing && !reviewing, (el) =>
-        el
-          .when(this.historyOpen, (row) => row.child(this.renderTurnIndex(t, active, entry, cx)))
-          .child(archive?.preview ? this.renderArchivedMatch(t, active, archive) : this.renderMessages(t, active, entry, dockedPicker))
-          .when(!archive?.preview && !this.stickToBottom, (row) => row.child(
-            h_flex().w_full().flex_none().justify_center().child(
-              Button.new("chat-latest").tab_stop(true).focus(s => s.border_color(t.accent)).accessibility_label("Go to latest message").items_center().gap(5).px(10).py(4)
-                .rounded_full().bg(t.raised).border_1().border_color(t.border)
-                .cursor_pointer().hover((style) => style.bg(t.hover))
-                .on_click((_e, cx) => this.followLatest(cx))
-                .child(iconSvg("chevron-down", 12, t.muted))
-                .child(div().text_size(12).text_color(t.foreground).child("Latest"))
-            )
-          ))
-          .when(!archive?.preview && Boolean(dockedPicker), col => col.child(
-            v_flex().id("chat-model-choices").w_full().max_h("65%").overflow_y_scrollbar()
-              .child(this.renderPickerCard(t, active, dockedPicker))))
-          .when(!archive?.preview, col => col.child(this.renderComposer(t, active, entry, cx)))
-      );
+        })
+        .child(this.renderHeader(t, active, entry, tabPanes, activeTabId))
+        .when(landing, el => el.child(this.launcher.render(t, active, cx, {
+          onStart: closeLauncher,
+          onCancel: this.launching ? closeLauncher : null,
+        })))
+        .when(reviewing, el => el.child(this.review.render(t, (text, cx) => this.appendContext(text, cx))))
+        .when(!landing && !reviewing, (el) =>
+          el
+            .when(this.historyOpen, (row) => row.child(this.renderTurnIndex(t, active, entry, cx)))
+            .child(archive?.preview ? this.renderArchivedMatch(t, active, archive) : this.renderMessages(t, active, entry))
+            .when(!archive?.preview && !this.stickToBottom, (row) => row.child(
+              h_flex().w_full().flex_none().justify_center().child(
+                Button.new("chat-latest").tab_stop(true).focus(s => s.border_color(t.accent)).accessibility_label("Go to latest message").items_center().gap(5).px(10).py(4)
+                  .rounded_full().bg(t.raised).border_1().border_color(t.border)
+                  .cursor_pointer().hover((style) => style.bg(t.hover))
+                  .on_click((_e, cx) => this.followLatest(cx))
+                  .child(icon("chevron-down", 12, t.muted))
+                  .child(div().text_size(12).text_color(t.foreground).child("Latest"))
+              )
+            ))
+            .when(!archive?.preview, col => col.child(this.renderComposer(t, active, entry, cx)))
+        );
+    } finally {
+      this.frameSnapshot = null;
+    }
   }
 }

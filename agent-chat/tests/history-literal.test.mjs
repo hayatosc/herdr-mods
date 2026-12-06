@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { findHistoryPage } from "../mods/agent-chat/history-search.js";
+import { findHistoryPage } from "../mods/agent-chat/history/history-index.js";
 import { loadNativeView } from "./native-view.mjs";
 
 const Chat = await loadNativeView(`

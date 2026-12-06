@@ -1,11 +1,9 @@
 import { div, image, svg } from "gpui-kit";
 import { Button, h_flex, v_flex, Textarea, TextareaState } from "gpui-base";
 import { checking, knownAgents, panes, run, shared, setShared, spaces, window } from "herdr";
-import { ComposerState } from "./composer-state.js";
-import { launchProject, resumeLaunch } from "./launch-project.js";
-
-const icon = (name, size, color) =>
-  svg(`mods/agent-chat/icons/${name}.svg`).size(size).flex_none().text_color(color);
+import { ComposerState } from "../chat/composer-state.js";
+import { launchProject, resumeLaunch } from "./launch-target.js";
+import { icon } from "../ui.js";
 
 function button(t, id, label) {
   return Button.new(id).tab_stop(true).accessibility_label(label).cursor_pointer()

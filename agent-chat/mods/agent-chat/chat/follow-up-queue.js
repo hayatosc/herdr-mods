@@ -1,6 +1,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Button, Textarea, TextareaState } from "gpui-base";
-import { QueueDelivery } from "./composer-state.js";
+import { QueueDelivery } from "./queue-delivery.js";
+
 
 function button(t, id, label, action, disabled = false, accessible = label) {
   return Button.new(id).tab_stop(true).accessibility_label(accessible).disabled(disabled)

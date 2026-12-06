@@ -1,7 +1,7 @@
 // Pure terminal-to-chat parser for hc read output across Antigravity, Pi, Claude Code, Codex, and generic shells.
 import { activeTerminalContext, activeTerminalModel, nativeModelPicker, piFooterProvider, piFooterRule } from "./model-picker.js";
 import { menuEscapeLabel, nativeTerminalRequest } from "./terminal-request.js";
-import { detectFirstClassAgent } from "./agent-kind.js";
+import { detectFirstClassAgent } from "../agents/agent-detect.js";
 
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;

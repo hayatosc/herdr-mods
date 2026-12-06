@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkedAttachmentPath, localAttachmentPath, matchingFiles, parseFileMention, projectFiles } from "../mods/agent-chat/files.js";
+import { checkedAttachmentPath, localAttachmentPath, matchingFiles, parseFileMention, projectFiles } from "../mods/agent-chat/chat/files.js";
 
 test("native and guest paths stay literal, and malformed source and destination paths are rejected", async () => {
   const noProcess = () => assert.fail("an already usable path started a converter");
