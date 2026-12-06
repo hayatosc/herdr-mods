@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Install mods now and again on every save (needed for copies under WSL)"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+echo "watching $REPO_ROOT -> $MODS_DIR ($DEPLOY_MODE)"
+# Not --restart: a half-finished rsync could leave a mod partly copied.
+exec watchexec --watch "$REPO_ROOT" --ignore '.git/**' --debounce 200ms \
+  --on-busy-update queue -- "$REPO_ROOT/mise-tasks/deploy"

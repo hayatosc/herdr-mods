@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#MISE description="Install a mod and its companion layout into Herdr"
+#USAGE arg "<name>" help="Mod and layout name, for example agent-chat"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+name="${1:?usage: mise run install-layout <name>}"
+if [[ ! $name =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+  echo "error: expected a mod name with lowercase letters, digits and '-'" >&2
+  exit 1
+fi
+case "$name" in
+  main | terminals | win98) echo "error: '$name' is a layout shipped with Herdr" >&2; exit 1 ;;
+esac
+
+src="$REPO_ROOT/$name/layouts/$name.json"
+dest="$APP_HOME/layouts/$name.json"
+if [[ ! -f $src ]]; then
+  echo "error: no companion layout at $src" >&2
+  exit 1
+fi
+conflict() {
+  echo "conflict: keeping $dest; compare with $src before applying changes" >&2
+  exit 1
+}
+if [[ -e $dest || -L $dest ]]; then
+  if [[ ! -f $dest ]] || ! cmp -s "$src" "$dest"; then conflict; fi
+fi
+
+"$REPO_ROOT/mise-tasks/deploy" "$name"
+if [[ -f $dest ]] && cmp -s "$src" "$dest"; then
+  echo "current    $dest"
+  exit 0
+fi
+
+# Stage completed bytes alongside the destination for the app's file watcher.
+# mv -n also protects a layout created by another installer since preflight.
+mkdir -p "$APP_HOME/layouts"
+staged="$(mktemp "$APP_HOME/layouts/.herdr-mod-layout.XXXXXXXX")"
+trap 'rm -f -- "$staged"' EXIT
+cat "$src" > "$staged"
+if ! mv -n "$staged" "$dest" && [[ ! -f $dest ]]; then conflict; fi
+if [[ ! -f $dest ]] || ! cmp -s "$src" "$dest"; then conflict; fi
+echo "installed  $dest"

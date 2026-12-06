@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#MISE description="Install repository mods into the Herdr app (symlinks; copies under WSL)"
+#USAGE arg "[name]" help="Install only this mod (default: all)"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+collect_mods
+wanted="${1:-}"
+if [[ -n $wanted ]] && [[ ! $wanted =~ ^[a-z0-9][a-z0-9-]*$ || " ${MOD_NAMES[*]} " != *" $wanted "* ]]; then
+  echo "error: no mod named '$wanted' (mise run status lists them)" >&2
+  exit 1
+fi
+mkdir -p "$MODS_DIR"
+
+failed=0
+for i in "${!MOD_NAMES[@]}"; do
+  name="${MOD_NAMES[$i]}" src="${MOD_SRCS[$i]}"
+  [[ -z $wanted || $name == "$wanted" ]] || continue
+  state="$(install_state "$src")"
+  case "$state" in
+    installed) ;;
+    missing | stale)
+      install_mod "$src"
+      echo "$( [[ $state == missing ]] && echo installed || echo updated )  $name"
+      ;;
+    foreign:"$REPO_ROOT"/*)
+      # Moved inside this repo: safe to replace.
+      install_mod "$src"
+      echo "moved      $name"
+      ;;
+    foreign:*)
+      echo "conflict $name: $MODS_DIR/$name came from ${state#foreign:}" >&2
+      failed=1
+      ;;
+    occupied)
+      echo "conflict $name: $MODS_DIR/$name is not ours (a shipped or hand-made mod); rename this mod" >&2
+      failed=1
+      ;;
+  esac
+done
+
+[[ -z $wanted ]] || exit "$failed"
+shopt -s nullglob
+for dest in "$MODS_DIR"/*; do
+  from="$(installed_from "$dest")"
+  if [[ $from == "$REPO_ROOT"/* && ! -d $from ]]; then
+    remove_installed "$dest"
+    echo "removed    $(basename "$dest")"
+  fi
+done
+
+exit "$failed"

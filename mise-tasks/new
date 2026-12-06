@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+#MISE description="Create a mod from templates/ and deploy it"
+#USAGE arg "<name>" help="Mod name (lowercase letters, digits, and '-')"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+name="${1:?usage: mise run new <name>}"
+if [[ ! $name =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+  echo "error: use lowercase letters, digits and '-' only" >&2
+  exit 1
+fi
+item="$REPO_ROOT/$name"
+if [[ -e $item ]]; then
+  echo "error: $item already exists" >&2
+  exit 1
+fi
+if [[ -e $MODS_DIR/$name && -z $(installed_from "$MODS_DIR/$name") ]]; then
+  echo "error: '$name' conflicts with an existing mod in $MODS_DIR (likely a shipped mod)" >&2
+  exit 1
+fi
+
+mkdir -p "$item/mods/$name"
+render() { sed "s/__NAME__/$name/g" "$REPO_ROOT/templates/$1" >"$2"; }
+render main.js "$item/mods/$name/main.js"
+render mod.json "$item/mods/$name/mod.json"
+render RECIPE.md "$item/RECIPE.md"
+echo "created  $item"
+
+"$REPO_ROOT/mise-tasks/deploy"

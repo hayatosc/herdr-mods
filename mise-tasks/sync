@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+#MISE description="Pull the latest mods and deploy them"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+git -C "$REPO_ROOT" pull --ff-only
+"$REPO_ROOT/mise-tasks/deploy"

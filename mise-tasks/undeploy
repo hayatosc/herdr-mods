@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+#MISE description="Remove every mod this repo installed into the Herdr app"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+shopt -s nullglob
+for dest in "$MODS_DIR"/*; do
+  if [[ $(installed_from "$dest") == "$REPO_ROOT"/* ]]; then
+    remove_installed "$dest"
+    echo "removed $(basename "$dest")"
+  fi
+done

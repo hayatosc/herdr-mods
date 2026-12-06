@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+#MISE description="Show where mods go and whether each one is installed and current"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+collect_mods
+echo "app home: $APP_HOME ($DEPLOY_MODE)"
+if [[ ${#MOD_NAMES[@]} -eq 0 ]]; then
+  echo "no mods yet: mise run new <name>"
+  exit 0
+fi
+for i in "${!MOD_NAMES[@]}"; do
+  printf '%-24s %s\n' "${MOD_NAMES[$i]}" "$(install_state "${MOD_SRCS[$i]}")"
+done
