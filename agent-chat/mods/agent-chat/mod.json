@@ -1,0 +1,30 @@
+{
+  "place": "none",
+  "title": "Agent Chat",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "width": 0.92,
+    "height": 0.9
+  },
+  "palette": [
+    {
+      "title": "Agent Chat: Switch to Chat layout",
+      "command": "layout.switch",
+      "args": {
+        "name": "agent-chat"
+      },
+      "words": "chat t3 layout replace terminal"
+    },
+    {
+      "title": "Agent Chat: Toggle Chat / Terminal",
+      "command": "agent-chat.toggle",
+      "words": "chat terminal toggle switch"
+    },
+    {
+      "title": "Agent Chat: Slash Commands",
+      "command": "agent-chat.slash",
+      "words": "slash command skill model compact"
+    }
+  ]
+}

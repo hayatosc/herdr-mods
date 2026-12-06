@@ -1,0 +1,5 @@
+{
+  "global": {
+    "alt-c": "agent-chat.toggle"
+  }
+}
