@@ -1,0 +1,86 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { checkedAttachmentPath, localAttachmentPath, matchingFiles, parseFileMention, projectFiles } from "../mods/agent-chat/files.js";
+
+test("native and guest paths stay literal, and malformed source and destination paths are rejected", async () => {
+  const noProcess = () => assert.fail("an already usable path started a converter");
+  for (const [path, wsl] of [["C:\\Users\\My File.png", false], ["/project/a b.png", "Ubuntu"]]) {
+    assert.equal(await localAttachmentPath(path, wsl, noProcess), path);
+  }
+  for (const path of ["", null, "/evil\nreply", "/out\x1b", "/DEL\x7f", "/C1\u009b"]) {
+    assert.throws(() => checkedAttachmentPath(path), /Invalid attachment path/);
+    await assert.rejects(localAttachmentPath(path, true, noProcess), /Invalid attachment path/);
+  }
+  await assert.rejects(localAttachmentPath("C:\\unmounted", true, async () => ({ code: 1 })), /WSL/);
+  await assert.rejects(localAttachmentPath("C:\\bad", true, async () => ({ code: 0, stdout: "relative" })), /WSL/);
+});
+
+test("a real file picked through the WSL share resolves to the original guest filename and bytes", async (t) => {
+  if (!process.env.WSL_DISTRO_NAME || spawnSync("wslpath", ["-w", "/tmp"]).status !== 0) return t.skip("requires WSL");
+  const folder = mkdtempSync(join(tmpdir(), "herdr-attach-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const file = join(folder, "画像 'v2' 1.png");
+  const fixture = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  writeFileSync(file, fixture);
+  const windowsPath = spawnSync("wslpath", ["-w", file], { encoding: "utf8" }).stdout.trimEnd();
+  assert.match(windowsPath, /^\\\\/u);
+  const exec = async (program, args) => {
+    const { status, stdout } = spawnSync(program, args, { encoding: "utf8" });
+    return { code: status, stdout };
+  };
+  const dest = await localAttachmentPath(windowsPath, true, exec);
+  assert.equal(dest, file);
+  assert.deepEqual(readFileSync(dest), fixture);
+});
+
+test("a quoted or scoped file reference completes the whole token at the caret", () => {
+  const source = '追記 @"release not.txt" を確認';
+  const cursor = source.indexOf("ot");
+  const token = parseFileMention(source, { start: cursor, end: cursor });
+  assert.equal(token.query, "release n");
+  assert.equal(source.slice(token.start, token.end), '@"release not.txt"');
+  const scoped = "@packages/@team/app";
+  assert.equal(parseFileMention(scoped, { start: scoped.length, end: scoped.length }).query, "packages/@team/app");
+  assert.equal(parseFileMention("a@b.test", { start: 8, end: 8 }), null);
+  assert.equal(parseFileMention(source, { start: 0, end: 4 }), null);
+});
+
+test("filename and path prefixes precede fuzzy file references", () => {
+  const paths = ["packages/relay-node.ts", "rln/index.ts", "release-notes.md", "src/rln.ts"];
+  assert.deepEqual(matchingFiles(paths, "rln").map(x => x.name), ["src/rln.ts", "rln/index.ts", "release-notes.md", "packages/relay-node.ts"]);
+  assert.equal(matchingFiles(["dir/release notes.md"], "./dir/release")[0].dispatch, '@"dir/release notes.md"');
+  const broad = Array.from({ length: 1000 }, (_, i) => `src/file-${i}-component`);
+  const limited = matchingFiles([...broad, "file-"], "file-");
+  assert.equal(limited.length, 24);
+  assert.equal(limited[0].name, "file-");
+});
+
+test("a plain project and a Git worktree both exclude ignored files", async (t) => {
+  if (spawnSync("rg", ["--version"]).status !== 0) return t.skip("ripgrep is not installed");
+  const cwd = mkdtempSync(join(tmpdir(), "herdr-files-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "release notes.md"), "test\n");
+  writeFileSync(join(cwd, ".gitignore"), "cache.log\nnode_modules/\n");
+  writeFileSync(join(cwd, "cache.log"), "test\n");
+  mkdirSync(join(cwd, "node_modules"));
+  writeFileSync(join(cwd, "node_modules", "a.js"), "test\n");
+  const exec = async (name, args, options) => {
+    assert.equal(options.on, "fixture");
+    const ret = spawnSync(name, args, { cwd: options.cwd, encoding: "utf8" });
+    return { stdout: ret.stdout, stderr: ret.stderr, code: ret.status };
+  };
+  assert.deepEqual(await projectFiles(exec, cwd, "fixture"), ["release notes.md"]);
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd }).status, 0);
+  assert.deepEqual((await projectFiles(exec, cwd, "fixture")).sort(), [".gitignore", "release notes.md"]);
+});
+
+test("composed and decomposed filenames match while insertion keeps the actual filesystem spelling", () => {
+  const path = "資料/がぞう.png".normalize("NFD");
+  const [match] = matchingFiles([path], "がぞう");
+  assert.equal(match.name, path);
+  assert.equal(match.dispatch, "@" + path);
+});
