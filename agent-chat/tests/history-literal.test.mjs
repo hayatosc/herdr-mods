@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { findHistoryPage } from "../mods/agent-chat/history/history-index.js";
-import { loadNativeView } from "./native-view.mjs";
+import { loadNativeView, seed, setEntry } from "./native-view.mjs";
 
 const Chat = await loadNativeView(`
   export class View {}
@@ -47,9 +47,10 @@ function render(message, query, pick) {
   assert.ok(hit);
   const entry = { messages: [message], sessionId: "session" }, address = "box/t1";
   const view = Object.assign(new Chat(), {
-    currentAddress: address, cache: new Map([[address, entry]]), expandedActivities: new Set(),
+    currentAddress: address, expandedActivities: new Set(),
     expandedDetails: new Set(), historyOpen: true, scrollSettleGen: 0, composer: { focus() {} },
   });
+  setEntry(view, address, entry);
   view.jumpToMessage(address, message.id, hit, { notify() {}, timer: { after() {} } }, () => entry);
   const theme = { selected: "#MATCH" };
   const tree = message.role === "user" ? view.renderUserBubble(theme, address, message) :
@@ -91,9 +92,10 @@ test("a prior user prompt quotes source Markdown with its original line breaks a
   const active = { address: "t1", app: "pi", processId: 3 };
   const msg = { id: "u", role: "user", text: "前置き\n日本語📝\n**意図**\n続き" };
   const entry = { sessionId: "thread" }, inserted = [];
-  const view = Object.assign(new Chat(), { cache: new Map([["t1", entry]]), sessionResets: new Map(), outbox: {},
+  const view = Object.assign(new Chat(), { outbox: {},
     currentAddress: "t1", resolveActiveTarget: () => ({ active }), isChatShown: () => true, waitingForChoice: () => false,
     appendContext: text => inserted.push(text) });
+  seed(view, active, entry);
   const draw = () => [...nodes(view.renderUserBubble({}, "t1", msg))];
   const markdown = draw().find(n => n.type === "markdown");
   const displayed = markdown.nodes[0];
@@ -113,7 +115,7 @@ test("a prior user prompt quotes source Markdown with its original line breaks a
 
 test("transcript actions expose focusable names and retain their click behavior", () => {
   const address = "box/t1";
-  const view = Object.assign(new Chat(), { cache: new Map(), expandedActivities: new Set(), expandedDetails: new Set() });
+  const view = Object.assign(new Chat(), { expandedActivities: new Set(), expandedDetails: new Set() });
   const group = () => [...nodes(view.renderActivityGroup({}, address, "msg", 0, [activity], "group"))];
   const toggle = group().find(n => n.attrs.id?.[0] === "act-toggle-box/t1-msg-b0");
   assert.deepEqual(toggle.attrs.tab_stop, [true]);
@@ -137,11 +139,12 @@ test("restoring a long message positions the viewport inside it after switching 
   const entry = { sessionId: "A", messages: [{ role: "assistant", id: "long", blocks: [] }] };
   const requested = [];
   const view = Object.assign(new Chat(), {
-    cache: new Map([[active.address, entry]]), currentAddress: active.address, timelineAddress: active.address,
-    readingPositions: new Map(), rowHeights: new Map([["long", 1500]]), scrollSettleGen: 0,
+    currentAddress: active.address, timelineAddress: active.address,
+    rowHeights: new Map([["long", 1500]]), scrollSettleGen: 0,
     scroll: { offset: () => ({ y: 702 }), viewport_size: () => ({ height: 400 }), scroll_to_item(i) { requested.push(i); } },
-    renderAssistantTurn: () => null, slashFeedback: new Map(), viewportHeight: 400,
+    renderAssistantTurn: () => null, viewportHeight: 400,
   });
+  seed(view, active, entry);
   view.syncTimelineVisibility(false);
   view.syncTimelineVisibility(true);
   const rows = view.renderMessages({}, active, entry).nodes;

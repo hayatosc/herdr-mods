@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { findHistoryPage, HISTORY_PAGE_SIZE } from "../mods/agent-chat/history/history-index.js";
-import { loadNativeView } from "./native-view.mjs";
+import { loadNativeView, setEntry } from "./native-view.mjs";
 
 const transcript = [
   { role: "user", id: "u0", text: "Check the CLI", attachments: [{ name: "draft.patch" }] },
@@ -97,10 +97,11 @@ function historyView(messages, sessionId = "A") {
   const addr = "box/t1", entry = { sessionId, messages };
   const timers = [], scrolled = [];
   const view = Object.assign(new Chat(), {
-    currentAddress: addr, cache: new Map([[addr, entry]]), harnessByAddress: new Map(), sessionResets: new Map(),
+    currentAddress: addr,
     expandedActivities: new Set(), expandedDetails: new Set(), historyOpen: true, scrollSettleGen: 0,
     history: { render: (_t, options) => options }, composer: { focus() {} }, scroll: { scroll_to_item: n => scrolled.push(n) },
   });
+  setEntry(view, addr, entry);
   const cx = { notify() {}, timer: { after: (_ms, fn) => timers.push(fn) } };
   const options = view.renderTurnIndex({}, { address: addr }, entry);
   return { view, addr, cx, timers, scrolled, jump: hit => options.onJump(hit.messageId, cx, hit) };
@@ -111,7 +112,7 @@ test("the original result and its deferred scroll cannot select reused IDs after
   for (const session of ["A", null]) {
     for (const beforeClick of [true, false]) {
       const h = historyView(transcript, session);
-      const replace = () => h.view.cache.set(h.addr, { sessionId: session ? "B" : null, messages: transcript.slice() });
+      const replace = () => setEntry(h.view, h.addr, { sessionId: session ? "B" : null, messages: transcript.slice() });
       if (beforeClick) replace();
       h.jump(hit);
       if (beforeClick) {
@@ -140,7 +141,7 @@ test("a plan match opens short or long checklists at top level and inside expand
         assert.ok(h.view.expandedActivities.has(blockKey));
         assert.ok(h.view.expandedDetails.has(blockKey + ":i0"));
       }
-      h.view.cache.set(h.addr, { sessionId: "A", messages: [{ id: "u1", role: "user", text: "earlier" }, ...messages], hasEarlier: true });
+      setEntry(h.view, h.addr, { sessionId: "A", messages: [{ id: "u1", role: "user", text: "earlier" }, ...messages], hasEarlier: true });
       h.timers[0](h.cx);
       assert.deepEqual(h.scrolled, [2]);
     }
@@ -210,7 +211,7 @@ test("empty search opens the chosen prompt and archived matches preserve the liv
   assert.equal(jumps.at(-1).id, "old");
   assert.ok(jumps.at(-1).keepOpen);
   const h = historyView(messages);
-  const entry = h.view.cache.get(h.addr);
+  const entry = h.view.entryOf(h.addr);
   h.view.history.input = { focus() {}, value: () => "find" };
   h.view.historyArchive = { addr: h.addr, session: entry.sessionId, query: "find", messages: nav.options.archive.messages };
   h.view.jumpToMessage(h.addr, "old", jumps.at(-1).row, h.cx, () => entry, true);

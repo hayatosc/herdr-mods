@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from uuid import uuid4
 
@@ -1618,6 +1619,50 @@ class SessionTests(unittest.TestCase):
             keepPrevOnStreaming=False,
         )
         self.assertTrue(idle_miss.get("noSession"))
+
+
+class WatchTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.helper = self.home / "extract.py"
+        self.helper.write_text(EXTRACTOR, encoding="utf-8")
+        self.log = self.home / "session.jsonl"
+        self.log.write_text("{}\n", encoding="utf-8")
+
+    def signature(self):
+        st = os.stat(self.log)
+        return f"{st.st_size}:{st.st_mtime_ns}:{st.st_ino}|-"
+
+    def start(self, sig, timeout_ms):
+        req = {"agent": "claude", "cwd": "/repo", "pid": None,
+               "watch": {"paths": [str(self.log), str(self.home / "missing")], "sig": sig, "timeoutMs": timeout_ms}}
+        return subprocess.Popen([sys.executable, str(self.helper), json.dumps(req)],
+                                env={**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home), "PYTHONUTF8": "1"},
+                                stdout=subprocess.PIPE, encoding="utf-8")
+
+    def test_an_unchanged_transcript_returns_idle_with_its_signature(self):
+        sig = self.signature()
+        started = time.monotonic()
+        out, _ = self.start(sig, 300).communicate(timeout=10)
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertEqual(json.loads(out), {"ok": True, "idle": True, "watchSig": sig,
+                                           "watchPaths": [str(self.log), str(self.home / "missing")]})
+
+    def test_a_write_wakes_the_watch_before_its_timeout(self):
+        process = self.start(self.signature(), 20000)
+        time.sleep(0.3)
+        started = time.monotonic()
+        with open(self.log, "a", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        out, _ = process.communicate(timeout=10)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertNotIn("idle", json.loads(out))
+
+    def test_a_stale_signature_reads_immediately(self):
+        out, _ = self.start("0:0:0|-", 20000).communicate(timeout=10)
+        self.assertNotIn("idle", json.loads(out))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadNativeView } from "./native-view.mjs";
+import { loadNativeView, seed, setEntry } from "./native-view.mjs";
 import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 
@@ -192,7 +192,7 @@ test("palette commands go to the open chat dialog and preserve the native termin
   const cx = { notify() {}, spawn() {}, timer: { after: (_delay, callback) => timers.push(callback) } };
   const makeChat = () => Object.assign(new Chat(), {
     currentAddress: active.address, resolveActiveTarget: () => ({ active }),
-    harnessByAddress: new Map(), cache: new Map(), review: { close() {} },
+    review: { close() {} },
     history: { open() {} }, focusEditor() {}, launcher: { focus() {}, leaveHandoff() {} }, outbox: { pause() {}, close() {} },
   });
   const controller = Object.assign(makeChat(), { isTogglePart: true, rawChoices: new ComposerState(null) });
@@ -236,44 +236,37 @@ test("palette commands go to the open chat dialog and preserve the native termin
 test("a delayed history reader cannot hide a live request, acknowledge delivery, or overwrite another process", async () => {
   const addr = "slow/t1";
   let active = { address: addr, app: "codex", status: "blocked", processId: 41, turn: 2, reportedAt: 15 };
-  const oldRows = [{ id: "previous", role: "user", content: "Keep the saved transcript" }];
-  const saved = { source: "session", sessionId: "thread-a", sessionRev: "revision-a", messages: oldRows,
-    sessionMessages: oldRows, processId: 41, status: "idle", rawText: "Ready", termParsed: parseTerminalOutput("Ready", {}) };
+  const oldRows = [{ id: "previous", role: "user", text: "Keep the saved transcript" }];
   const view = Object.assign(new Chat(), {
-    readRequests: new Map(), sessionResets: new Map(), lastResolvedSessions: new Map(), turnLimits: new Map(),
-    activeInteractiveSlash: new Map(), pendingSlashTrack: new Map(), sentByAddress: new Map(), cache: new Map(),
-    resolveActiveTarget: () => ({ active }), isChatShown: () => true, ensureTermMeta: () => ({ pid: 41 }),
+    resolveActiveTarget: () => ({ active }), isChatShown: () => true, currentAddress: addr,
+    liveTargetOf: conv => conv.alive && active.processId === 41 ? active : null,
     ensureCommandsLoaded() {}, outbox: { advance: () => assert.fail("unconfirmed history advanced the queue") },
   });
+  const conv = seed(view, active);
+  conv.session = { id: "thread-a", rev: "revision-a", messages: oldRows, raw: {}, processId: 41 };
   assert.equal(view.waitingForChoice(active), true);
-  view.cache.set(addr, saved);
-  let screen = "";
   const historyStarted = Promise.withResolvers(), historyRelease = Promise.withResolvers();
   globalThis.fixture = {
-    hc: async args => ({ code: 0, stdout: JSON.stringify({ text: args[3] === "0" ? screen : "Ready" }) }),
     exec: async () => { historyStarted.resolve(); await historyRelease.promise; return { code: 1, stderr: "offline" }; },
   };
   const tasks = [];
-  const cx = { spawn: fn => tasks.push(fn(cx)), notify() {} };
-  view.refresh(cx);
+  const cx = { spawn: fn => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
+  view.sync.requestRead(conv, cx, true);
   await historyStarted.promise;
-  assert.equal(view.waitingForChoice(active), true);
-  screen = "Select an option\n❯ Continue\n  Cancel\nEnter to confirm";
-  view.refresh(cx);
-  await tasks[1];
-  const current = view.cache.get(addr);
+  const screen = "Select an option\n❯ Continue\n  Cancel\nEnter to confirm";
+  view.sync.applyScreen(conv, active, { text: screen }, null, cx);
+  const current = view.entryOf(addr);
   assert.deepEqual(current.termParsed.meta.approvalLines, screen.split("\n"));
-  assert.equal(current.messages, oldRows);
-  assert.equal(current.sessionRev, saved.sessionRev);
-  assert.equal(current.sessionId, saved.sessionId);
-  assert.equal(current.pendingHistory, undefined);
-  assert.equal(current.fetchedAt, undefined);
-  assert.equal(view.lastResolvedSessions.has(addr), false);
+  assert.deepEqual(current.messages, oldRows);
+  assert.equal(current.sessionRev, "revision-a");
+  assert.equal(current.sessionId, "thread-a");
   active = { ...active, processId: 42 };
+  view.store.sync(active);
   historyRelease.resolve();
   await tasks[0];
-  assert.equal(view.cache.get(addr), current);
-  assert.equal(view.readRequests.size, 0);
+  assert.equal(conv.entry, current);
+  assert.equal(conv.alive, false);
+  assert.equal(view.entryOf(addr), null);
 });
 
 test("the project opening draft moves between a dialog and stack with its selection", t => {
@@ -331,9 +324,10 @@ test("workspace review delegates once to the stock Changes panel or its overlay"
 test("a diff citation remains tied to the draft that opened the selector", () => {
   let active = { address: "box/t1", app: "codex", processId: 10, cwd: "/repo" };
   const entry = { sessionId: "one" };
-  const view = Object.assign(new Chat(), { currentAddress: active.address, cache: new Map([[active.address, entry]]),
-    sessionResets: new Map(), outbox: {}, isChatShown: () => true, waitingForChoice: () => false,
+  const view = Object.assign(new Chat(), { currentAddress: active.address,
+    outbox: {}, isChatShown: () => true, waitingForChoice: () => false,
     resolveActiveTarget: () => ({ active }) });
+  const conv = seed(view, active, entry);
   const available = view.draftContextOwner(active);
   assert.ok(available());
   entry.sessionId = "two";
@@ -345,7 +339,9 @@ test("a diff citation remains tied to the draft that opened the selector", () =>
   entry.termParsed = { meta: { sideChat: true } };
   assert.equal(available(), false);
   delete entry.termParsed;
-  view.sessionResets.set(active.address, {});
+  assert.ok(available());
+  conv.clear({ clearedSessions: new Set() });
+  conv.entry = entry;
   assert.equal(available(), false);
 });
 
@@ -381,11 +377,12 @@ test("attachments use the returned destination on the target, retain partial suc
   const request = active;
   const added = [], calls = [], tasks = [];
   const view = Object.assign(new Chat(), {
-    currentAddress: active.address, cache: new Map(), sessionResets: new Map(), outbox: {},
+    currentAddress: active.address, outbox: {},
     attachingTo: new Map(), sendErrors: new Map(), isChatShown: () => true,
     showLauncher: () => false, resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
     appendContext: path => added.push(path),
   });
+  seed(view, active);
   const cx = { notify() {}, spawn(task) { tasks.push(task); } };
   globalThis.fixture = { pick: () => ["C:/文 件", "C:/文 件", "C:/next"], hc: args => {
     calls.push(args);
@@ -407,6 +404,7 @@ test("attachments use the returned destination on the target, retain partial suc
   assert.equal(view.attachingTo.size, 0);
   active = { address: "t7", app: "pi", processId: 77 };
   view.currentAddress = active.address;
+  seed(view, active);
   fixture.pick = () => ["C:/local/path.png"];
   view.attachFiles(active, cx);
   await tasks.shift()(cx);
@@ -418,11 +416,12 @@ test("a desktop drop stages each reachable WSL file and reports only the files t
   const active = { address: "remote/t5", app: "pi", processId: 1 }, address = active.address;
   const added = [], sources = [], copies = [], tasks = [];
   const view = Object.assign(new Chat(), {
-    currentAddress: address, cache: new Map(), sessionResets: new Map(), outbox: {},
+    currentAddress: address, outbox: {},
     attachingTo: new Map(), sendErrors: new Map(), isChatShown: () => true,
     showLauncher: () => false, resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
     appendContext: ref => added.push(ref),
   });
+  const conv = seed(view, active);
   const cx = { notify() {}, spawn(task) { tasks.push(task); } };
   globalThis.fixture = { settings: { wsl: "Ubuntu" }, pick: () => assert.fail("a drop must not open the picker"),
     exec: (program, args) => {
@@ -449,11 +448,11 @@ test("a desktop drop stages each reachable WSL file and reports only the files t
     "Attached file: /staged/second-drop"]);
   assert.equal(view.sendErrors.get(address), "bad: out of space\nunsafe: Invalid attachment path.");
   for (const changeDestination of [
-    () => view.sessionResets.set(address, {}), () => { view.outbox.edit = {}; },
-    () => view.cache.set(address, { termParsed: { meta: { sideChat: true } } }),
+    () => conv.clear({ clearedSessions: new Set() }), () => { view.outbox.edit = {}; },
+    () => setEntry(view, address, { termParsed: { meta: { sideChat: true } } }),
   ]) {
     view.outbox.edit = null;
-    view.cache.clear();
+    setEntry(view, address, null);
     fixture.hc = () => {
       changeDestination();
       return { code: 0, stdout: '{"path":"/old-conversation"}' };
@@ -492,11 +491,11 @@ test("only the completed turn still visible at the end of the live timeline is m
   let selected = active, reviewing = false, response;
   const calls = [], tasks = [];
   const view = Object.assign(new Chat(), {
-    currentAddress: active.address, lastRowCount: 2, stickToBottom: true, cache: new Map([[active.address, { messages: [{}] }]]),
-    markingSeen: new Set(), seenMarkedSeq: new Map(), isChatShown: () => true, isNearBottom: () => true,
+    currentAddress: active.address, lastRowCount: 2, stickToBottom: true, isChatShown: () => true, isNearBottom: () => true,
     scroll: { viewport_size: () => ({ height: 400 }) }, review: { isOpenFor: () => reviewing }, reviewFolder() {},
     resolveActiveTarget: () => ({ active: selected }),
   });
+  seed(view, active, { messages: [{}] });
   globalThis.fixture = { hc: async args => {
     if (args[0] === "get") return response.promise;
     calls.push(args);
@@ -542,7 +541,7 @@ test("a slow file refresh keeps the last project matches available while replaci
   assert.deepEqual(view.suggestions(target, draft, cx).items.map(i => i.name), ["a-new"]);
 });
 
-test("a terminal action independently checks desktop and core status timestamps", async () => {
+test("a terminal action rejects a write once the desktop status, turn or process moved on", async () => {
   const foreground = { name: "agy", argv: ["agy"], pid: 123 };
   const active = { address: "t6", app: "antigravity", processId: 123, status: "idle", reportedAt: 100, turn: 20 };
   const terminal = { address: active.address, foreground, turn: 20, status_ms: 100 };
@@ -554,21 +553,20 @@ test("a terminal action independently checks desktop and core status timestamps"
     sent.push(args);
     return { code: 0, stdout: "" };
   } };
-  const view = Object.assign(new Chat(), { currentAddress: active.address, termMeta: new Map(), sessionResets: new Map(),
-    cache: new Map(), resolveActiveTarget: () => ({ active }), showLauncher: () => false, isChatShown: () => true });
-  await view.ensureTermMeta(active, () => true);
+  const view = Object.assign(new Chat(), { currentAddress: active.address,
+    resolveActiveTarget: () => ({ active }), showLauncher: () => false, isChatShown: () => true });
+  seed(view, active);
   const snapshot = view.actionSnapshot(active);
   const send = () => view.verifiedAction(snapshot, { kind: "message", text: "/model" }, null);
   await send();
   assert.deepEqual(sent, [["send", "--if", "idle", "--", "t6", "/model"]]);
-  core.status_ms++;
-  await assert.rejects(send, /changed/i);
-  core.status_ms--;
   terminal.status_ms++;
   await assert.rejects(send, /changed/i);
+  terminal.status_ms--;
+  core.turn++;
+  await assert.rejects(send, /changed/i);
+  core.turn--;
+  core.foreground = { ...foreground, pid: 124 };
+  await assert.rejects(send, /changed/i);
   assert.equal(sent.length, 1);
-  active.reportedAt++;
-  core.status_ms++;
-  await view.ensureTermMeta(active, () => true);
-  assert.equal(view.actionSnapshot(active).statusMs, core.status_ms);
 });

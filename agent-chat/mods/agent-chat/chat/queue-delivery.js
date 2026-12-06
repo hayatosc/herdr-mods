@@ -77,7 +77,7 @@ export class QueueDelivery {
   arm(active) {
     this.watch = {
       ...this.view.actionSnapshot(active),
-      session: this.view.cache.get(active.address)?.sessionId,
+      session: this.view.entryOf(active.address)?.sessionId,
       sawWorking: active.status === "working",
     };
   }
@@ -205,7 +205,7 @@ export class QueueDelivery {
         const stillQueued = () => {
           const item = this.store.queue(addr)[0];
           return this.watch === watch && item?.id === head.id && item.text === head.text && !this.commandFor(active, head.text) &&
-            (!watch.session || view.cache.get(addr)?.sessionId === watch.session);
+            (!watch.session || view.entryOf(addr)?.sessionId === watch.session);
         };
         const receipt = view.promptReceipt(addr, head.text);
         const sent = await view.verifiedAction(target, { kind: "message", text: head.text, queued: true,

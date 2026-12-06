@@ -1,9 +1,43 @@
 // Self-contained Python 3 extractor executed on the target machine (local or remote).
 // Reads only standard-library modules.
 export const SESSION_EXTRACTOR_PY = String.raw`
-import json, os, re, sys
+import json, os, re, sys, time
 
 REQ = json.loads(sys.argv[1])
+
+# Long-poll: block until a watched path's stat changes, then extract once the
+# writes settle. The caller passes back the signature from its last result, so
+# a write that lands while the previous extraction ran still wakes this call.
+def _watch_sig(paths):
+    parts = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            parts.append(f"{st.st_size}:{st.st_mtime_ns}:{st.st_ino}")
+        except OSError:
+            parts.append("-")
+    return "|".join(parts)
+
+_WATCH = REQ.get("watch") if isinstance(REQ.get("watch"), dict) else None
+_WATCH_PATHS = [p for p in (_WATCH or {}).get("paths") or [] if isinstance(p, str) and os.path.isabs(p)][:4]
+WATCH_SIG = _watch_sig(_WATCH_PATHS) if _WATCH_PATHS else None
+if _WATCH_PATHS and _WATCH.get("sig") == WATCH_SIG:
+    _deadline = time.monotonic() + min(max(float(_WATCH.get("timeoutMs") or 0), 0), 60000) / 1000
+    while WATCH_SIG == _WATCH["sig"] and time.monotonic() < _deadline:
+        time.sleep(0.1)
+        WATCH_SIG = _watch_sig(_WATCH_PATHS)
+    if WATCH_SIG == _WATCH["sig"]:
+        print(json.dumps({"ok": True, "idle": True, "watchSig": WATCH_SIG, "watchPaths": _WATCH_PATHS}))
+        sys.exit(0)
+    # Appends arrive in bursts. Wait until the files are quiet, at most 250 ms.
+    _settle = time.monotonic() + 0.25
+    while time.monotonic() < _settle:
+        time.sleep(0.04)
+        _next = _watch_sig(_WATCH_PATHS)
+        if _next == WATCH_SIG:
+            break
+        WATCH_SIG = _next
+
 AGENT = REQ.get("agent")
 CWD = os.path.normpath(REQ["cwd"]) if REQ.get("cwd") else ""
 PID = REQ.get("pid")
@@ -3188,6 +3222,9 @@ try:
                     result["worktreeRoot"] = os.path.normcase(root)
             except OSError:
                 pass
+        if WATCH_SIG is not None and result.get("ok") and not OUTPUT_PAGE and not REQ.get("searchHistory"):
+            result["watchSig"] = WATCH_SIG
+            result["watchPaths"] = _WATCH_PATHS
         emit(result)
 except Exception as e:
     emit({"ok": False, "error": str(e)})

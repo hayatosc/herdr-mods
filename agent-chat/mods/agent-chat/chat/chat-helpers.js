@@ -37,77 +37,6 @@ export function hasAnswerField(prompt) {
   return prompt?.approvalKind === "codex-answer" || prompt?.approvalKind === "pi-answer";
 }
 
-export function cleanTitle(raw) {
-  return (raw ?? "")
-    .replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "")
-    .replace(/^\[ [!.] \] /, "")
-    .trim();
-}
-
-export function targetDisplayName(target) {
-  if (!target) return "Terminal";
-  if (target.pane_name) return target.pane_name;
-  if (target.name) return target.name;
-  const prog = target.program?.name ?? "";
-  const live = cleanTitle(target.title);
-  const looksLikePath = /^[~/]|^[A-Za-z]:\\/.test(
-    (target.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "")
-  );
-  if (
-    live &&
-    live !== target.address &&
-    live !== prog &&
-    !looksLikePath &&
-    !live.includes("@") &&
-    live.toLowerCase() !== (target.program?.key ?? "").toLowerCase()
-  ) {
-    return live;
-  }
-  return target.space_name || prog || target.address;
-}
-
-export function machineOf(address) {
-  if (!address || !address.includes("/")) return null;
-  return address.split("/")[0];
-}
-
-export function findNode(node, id) {
-  if (!node || typeof node !== "object") return null;
-  if (node.id === id) return node;
-  for (const ch of node.children ?? []) {
-    const found = findNode(ch, id);
-    if (found) return found;
-  }
-  return null;
-}
-
-export function terminalReadText(stdout) {
-  try {
-    const text = JSON.parse(stdout)?.text;
-    if (typeof text === "string") return text;
-  } catch {
-    // Older cores can return plain text.
-  }
-  return stdout ?? "";
-}
-
-export function terminalSignature(target) {
-  return JSON.stringify([target.app, target.program?.key, target.cwd, target.processId]);
-}
-
-export function controlEpoch(target) {
-  return JSON.stringify([target.app || target.program?.key, target.processId, target.status,
-    target.reportedAt ?? target.seq, target.turn]);
-}
-
-export function pendingBlockedRequest(active, entry) {
-  if (active?.status !== "blocked") return false;
-  const parsed = entry?.termParsed;
-  return !parsed || Boolean(entry.error || parsed.retryControls) ||
-    (parsed.controlEpoch != null && parsed.controlEpoch !== controlEpoch(active)) ||
-    !(parsed.meta.picker || parsed.meta.approvalLines?.length);
-}
-
 export function summarizeActivities(items) {
   const cached = Array.isArray(items) ? activitySummaryCache.get(items) : null;
   if (cached !== undefined) return cached;
@@ -136,23 +65,3 @@ export function summarizeActivities(items) {
 export const messageViewKey = (addr, session, id) => `tv-${addr}-${session ?? "live"}-${id}`;
 export const planStartsOpen = steps => steps.length > 0 && steps.length <= 5;
 
-export function terminalMessagesToBlocks(parsedMessages) {
-  return (parsedMessages ?? []).map((m) => {
-    if (m.role === "user") {
-      return { id: m.id, role: "user", text: m.text, attachments: 0 };
-    }
-    const blocks = [];
-    if (m.activities?.length) {
-      blocks.push({ kind: "activities", items: m.activities });
-    }
-    if (m.markdown?.trim()) {
-      blocks.push({ kind: "markdown", text: m.markdown.trim() });
-    }
-    return {
-      id: m.id,
-      role: "assistant",
-      duration: m.duration ?? null,
-      blocks,
-    };
-  });
-}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { detectFirstClassAgent, foregroundProgram } from "../mods/agent-chat/agents/agent-detect.js";
-import { launchSessionOptions } from "../mods/agent-chat/launch/launch-options.js";
+import { launchSessionOptions } from "../mods/agent-chat/agents/launch-options.js";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
 import { requestControls } from "../mods/agent-chat/screen/terminal-request.js";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { loadNativeView } from "./native-view.mjs";
+import { loadNativeView, seed, setEntry } from "./native-view.mjs";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 import test from "node:test";
 
@@ -59,7 +59,7 @@ test("saved output paging keeps its focused controls and copies only the verifie
   const result = { text: "first…last", ref: "sample", length: 5000 };
   const entry = { sessionId: "s", processId: 7, sessionLookup: { agent: "pi" },
     messages: [{ id: "m", blocks: [{ kind: "activities", items: [{ result }] }] }] };
-  view.cache = new Map([[active.address, entry]]);
+  setEntry(view, active.address, entry);
   view.currentAddress = active.address;
   view.resolveActiveTarget = () => ({ active });
   let copied;
@@ -171,12 +171,15 @@ test("a Node-hosted Grok tab snapshots both its native executable identity and i
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}) });
   const active = { address: "host/t1", app: "node", processId: 42, status: "idle", program: { key: "node", agent: true } };
-  view.termMeta.set(active.address, { pid: 42, fgName: "MainThread", fgArgv: ["node", "/node_modules/@xai-official/grok/bin/grok"] });
+  const terminal = { address: active.address, pid: 7, foreground: { pid: 42, name: "MainThread", argv: ["node", "/node_modules/@xai-official/grok/bin/grok"] } };
+  view.frameSnapshot = { terminals: [terminal], agents: [], panes: [], spaces: [], focused: null };
   const request = view.actionSnapshot(active);
   assert.equal(request.app, "node");
   assert.equal(request.agentKey, "grok");
+  assert.equal(request.pid, 42);
   assert.ok(request.foregroundProgram.includes("/node_modules/@xai-official/grok/bin/grok"));
-  assert.equal(view.actionSnapshot({ ...active, processId: 43 }).agentKey, null);
+  terminal.foreground = { pid: 43, name: "node", argv: ["node", "server.js"] };
+  assert.equal(view.actionSnapshot(active).agentKey, null);
 });
 
 test("Copilot lists its session model command and its permission buttons announce consequences", async () => {
@@ -282,7 +285,7 @@ test("Escape dispatches the visible safe cancellation before closing an overlay 
   const cx = { notify() {}, stop_propagation() { this.handled = true; } };
   const key = (prompt, placement, held = false) => {
     globalThis.testPlacement = placement;
-    view.cache.set(active.address, { termParsed: { meta: prompt } });
+    setEntry(view, active.address, { termParsed: { meta: prompt } });
     view.render(cx);
     cx.handled = false;
     drawn.get("agent-chat-root").keyDown({ key: "escape", keystroke: "escape", is_held: held }, cx);
@@ -367,7 +370,7 @@ test("the queue exposes keyboard recovery for exactly the reviewed item and conv
   view.waitingForChoice = () => false;
   const queue = view.outbox;
   queue.open = true;
-  view.cache.set(active.address, { sessionId: "thread-a" });
+  setEntry(view, active.address, { sessionId: "thread-a" });
   const items = [{ id:"one", text:"try this" }, { id:"two", text:"next task" }];
   view.draftStore.saveQueue(active.address, items);
   globalThis.drawn = new Map();
@@ -382,9 +385,9 @@ test("the queue exposes keyboard recovery for exactly the reviewed item and conv
     assert.equal(drawn.get(id).tabStop, true, id);
   }
   next.click({}, cx);
-  view.cache.get(active.address).sessionId = "thread-b";
+  view.entryOf(active.address).sessionId = "thread-b";
   next.click({}, cx);
-  view.cache.get(active.address).sessionId = "thread-a";
+  view.entryOf(active.address).sessionId = "thread-a";
   view.draftStore.saveQueue(active.address, [{ ...items[0], deliveryUnconfirmed: true }, items[1]]);
   next.click({}, cx);
   queue.render({}, active);
@@ -406,7 +409,7 @@ test("a reclassified queue item needs the button for the exact visible command a
   view.isActionTarget = () => true;
   view.getCommandCatalog = () => ({ items: [{ dispatch: "/subagents", mode: "interactive", category: "extension" }] });
   view.actionSnapshot = () => ({ address: active.address, pid: 13 });
-  view.cache.set(active.address, { sessionId: "first" });
+  setEntry(view, active.address, { sessionId: "first" });
   const head = { id: "one", text: "/subagents example" };
   view.draftStore.saveQueue(active.address, [head]);
   const calls = [];
@@ -419,9 +422,9 @@ test("a reclassified queue item needs the button for the exact visible command a
   assert.match(run.label, /\/subagents.*pi.*lab\/t9/);
   assert.equal(run.tabStop, true);
   const cx = { notify() {} };
-  view.cache.set(active.address, { sessionId: "next" });
+  setEntry(view, active.address, { sessionId: "next" });
   run.click({}, cx);
-  view.cache.set(active.address, { sessionId: "first" });
+  setEntry(view, active.address, { sessionId: "first" });
   view.draftStore.saveQueue(active.address, [{ ...head, text: "/subagents someone else" }]);
   run.click({}, cx);
   assert.equal(calls.length, 0);
@@ -479,9 +482,9 @@ test("a pending write cannot follow a different session resumed in the same CLI 
   view.resolveActiveTarget = () => ({ active: target });
   view.isChatShown = () => true;
   view.showLauncher = () => false;
-  view.cache.set(target.address, { sessionId: "first" });
+  setEntry(view, target.address, { sessionId: "first" });
   const snapshot = view.actionSnapshot(target);
-  view.cache.set(target.address, { sessionId: "second" });
+  setEntry(view, target.address, { sessionId: "second" });
   await assert.rejects(view.verifiedAction(snapshot, {kind: "message", text:"draft for first session"}, null), /changed/);
 });
 
@@ -503,7 +506,7 @@ test("a stale slash suggestion cannot replace the draft of another chat or a res
   const active = { address: "t1", app: "pi", processId: 37, status: "idle" };
   Object.assign(view, { currentAddress: "t1", resolveActiveTarget: () => ({ active }),
     showLauncher: () => false, isChatShown: () => true });
-  view.cache.set("t1", { sessionId: "first" });
+  setEntry(view, "t1", { sessionId: "first" });
   view.messageTarget = view.actionSnapshot(active);
   const draft = { prefix: "/", start: 0, end: 3, query: "mo" };
   const completed = [];
@@ -515,10 +518,10 @@ test("a stale slash suggestion cannot replace the draft of another chat or a res
   active.address = view.currentAddress = "t2";
   click();
   active.address = view.currentAddress = "t1";
-  view.cache.set("t1", { sessionId: "resumed" });
+  setEntry(view, "t1", { sessionId: "resumed" });
   click();
   assert.deepEqual(completed, []);
-  view.cache.set("t1", { sessionId: "first" });
+  setEntry(view, "t1", { sessionId: "first" });
   click();
   assert.deepEqual(completed, ["/model"]);
 });
@@ -545,6 +548,7 @@ test("an agent without a verified command catalog uses its own terminal for type
   const active = { address: "box/t7", app: "custom-agent", processId: 128, status: "idle", program: { key: "agent", agent: true } };
   const cx = { notify() {} };
   view.currentAddress = active.address;
+  seed(view, active);
   view.resolveActiveTarget = () => ({ active });
   view.isChatShown = () => true;
   view.composer = { value: () => "/native", selected_range: () => ({ start: 7, end: 7 }) };
@@ -611,7 +615,7 @@ test("every picker harness hands its menu to the composer", () => {
   });
   for (const kind of ["pi", "claude", "codex", "antigravity", "opencode", "copilot-model", "grok-model", "pi-choice", "terminal-only"]) {
     const picker = { kind, options: [], selectedOptionIdx: -1 };
-    view.cache.set(active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
+    setEntry(view, active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
     shown = null;
     view.render({ notify() {} });
     assert.equal(shown, picker, kind);
@@ -631,14 +635,14 @@ test("the composer stays visible while a native picker is open", t => {
   t.after(() => { delete globalThis.drawn; });
   const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "" };
   const pickerEntry = { termParsed: { meta: { picker, approvalLines: [] } } };
-  view.cache.set(active.address, pickerEntry);
+  setEntry(view, active.address, pickerEntry);
   let card = null;
   view.renderPickerCard = (_t, _active, shownPicker) => { card = shownPicker; };
   view.renderComposer({}, active, pickerEntry, cx);
   assert.ok(drawn.has("attach-files"));
   assert.equal(card, picker);
   const blockedEntry = { termParsed: { meta: { approvalKind: "permission", approvalLines: ["Allow this command?"] } } };
-  view.cache.set(active.address, blockedEntry);
+  setEntry(view, active.address, blockedEntry);
   drawn.clear();
   view.renderComposer({}, active, blockedEntry, cx);
   assert.equal(drawn.has("attach-files"), false);
@@ -709,12 +713,12 @@ test("dismissing the picker sends escape only when the card offers a cancel", ()
   view.init({}, { focus_handle: () => ({}) });
   const active = { address: "test/t1", app: "pi", processId: 41, status: "blocked" };
   const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "", cancelLabel: "Cancel" };
-  view.cache.set(active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
+  setEntry(view, active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
   const sent = [];
   view.sendQuickApproval = (_cx, request, key) => sent.push([request.address, key]);
   assert.equal(view.dismissPicker(active, {}), true);
   assert.deepEqual(sent, [["test/t1", "escape"]]);
-  view.cache.set(active.address, { termParsed: { meta: { picker: { ...picker, cancelLabel: null }, approvalLines: [] } } });
+  setEntry(view, active.address, { termParsed: { meta: { picker: { ...picker, cancelLabel: null }, approvalLines: [] } } });
   assert.equal(view.dismissPicker(active, {}), false);
   assert.equal(sent.length, 1);
 });

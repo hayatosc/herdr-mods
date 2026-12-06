@@ -1,5 +1,5 @@
 import { detectFirstClassAgent } from "./agent-detect.js";
-import { launchSessionOptions } from "../launch/launch-options.js";
+import { launchSessionOptions } from "./launch-options.js";
 import { pythonHelper } from "./python-helper.js";
 import { SESSION_EXTRACTOR_PY } from "./session-extractor.js";
 
@@ -79,10 +79,12 @@ export async function fetchAgentSession(target, opts = {}) {
     createdMs: opts.createdMs ?? null,
     resetAt: opts.resetAt ?? null,
     clearedSessions: opts.clearedSessions ?? [],
+    watch: opts.watch?.paths?.length ? { paths: opts.watch.paths, sig: opts.watch.sig ?? null, timeoutMs: opts.watch.timeoutMs ?? 0 } : undefined,
   };
 
   try {
-    const res = await runPython(payload, machine);
+    // A watch holds the helper open until the transcript changes.
+    const res = await runPython(payload, machine, payload.watch ? payload.watch.timeoutMs + 15000 : undefined);
     if (res.code !== 0) {
       return { ok: false, error: (res.stderr || res.stdout || `python exited ${res.code}`).trim() };
     }

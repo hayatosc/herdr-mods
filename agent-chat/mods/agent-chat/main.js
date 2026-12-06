@@ -18,16 +18,19 @@ import {
   settings,
   closeOverlay,
   nextCommand,
-  watchFolder,
+  terminalRows,
 } from "herdr";
+import { ConversationFilter, harnessIdentity, liveSnapshot, resolveActive, targetRecord } from "./core/target.js";
+import { ConversationStore, composeEntry, conversationField } from "./core/conversation.js";
+import { ConversationSync } from "./core/sync.js";
 import { conversationProgress } from "./chat/conversation-progress.js";
 import { WorkspaceReview } from "./review/review-view.js";
-import { createPromptReceipt, promptsForSession, withOptimisticPrompts } from "./chat/prompt-receipts.js";
-import { recentOutput, terminalView, userMarkdown, visibleMessageAt, messageTop } from "./chat/transcript-state.js";
+import { createPromptReceipt } from "./chat/prompt-receipts.js";
+import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-state.js";
 import { buildHandoff } from "./chat/handoff.js";
 import { ChatLauncher } from "./launch/launcher-view.js";
 import { isInfoPanel, piLiveControl, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.js";
-import { piModelForCommand, piThinkingForCommand, sessionTelemetry } from "./screen/model-picker.js";
+import { piModelForCommand, piThinkingForCommand } from "./screen/model-picker.js";
 import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.js";
 import { HistoryNavigator } from "./history/history-view.js";
 import { historyHitKey, historyHitStillMatches, literalMatch, visitedProjectChats } from "./history/history-index.js";
@@ -35,7 +38,7 @@ import { checkedAttachmentPath, localAttachmentPath, parseFileMention, matchingF
 import { ComposerState } from "./chat/composer-state.js";
 import { FollowUpQueue } from "./chat/follow-up-queue.js";
 import { slashCommandHead } from "./slash/slash-native.js";
-import { parseTerminalOutput, reconcileLiveControls, extractSlashOutputDelta, terminalResetBaseline } from "./screen/terminal-parser.js";
+import { parseTerminalOutput, extractSlashOutputDelta, terminalResetBaseline } from "./screen/terminal-parser.js";
 import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.js";
 import { foregroundProgram } from "./agents/agent-detect.js";
 import {
@@ -49,12 +52,14 @@ import {
 } from "./slash/slash-catalog.js";
 import { discoverAgentCommands } from "./slash/slash-discovery.js";
 import { icon, programIcon, actionButton, chatButton } from "./ui.js";
+import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.js";
 import {
-  cachedUserMarkdown, assistantCopyText, hasAnswerField, cleanTitle, targetDisplayName,
-  machineOf, findNode, terminalReadText, terminalSignature, controlEpoch, pendingBlockedRequest,
-  summarizeActivities, messageViewKey, planStartsOpen, terminalMessagesToBlocks,
+  cachedUserMarkdown, assistantCopyText, hasAnswerField, summarizeActivities, messageViewKey, planStartsOpen,
   SPIN, READ_LINES, STATUS_LABEL,
 } from "./chat/chat-helpers.js";
+import { findNode, machineOf, targetDisplayName } from "./core/target.js";
+import { controlEpoch, pendingBlockedRequest } from "./core/sync.js";
+import { hcReadText, readScreen, HISTORY_LINES } from "./core/screen.js";
 
 const pickerCommands = new Set(["/model", "/models", "/thinking", "/effort", "/variants"]);
 
@@ -73,10 +78,29 @@ const READING_COMMANDS = "Reading this agent’s commands. Your draft is saved."
 const SLASH_ROW_H = 32;
 const CMD_CACHE_TTL_MS = 5 * 60 * 1000;
 const INTERACTIVE_SLASH_TTL_MS = 25 * 1000;
-const POLL_ACTIVE_MS = 200;
+const POLL_ACTIVE_MS = 250;
 const POLL_IDLE_MS = 1500;
 
 export default class AgentChat extends View {
+  // Conversation state exists before init so every method can rely on it.
+  store = new ConversationStore();
+  conversationFilter = new ConversationFilter();
+  sendErrors = conversationField(this.store, "error");
+  sendingTo = conversationField(this.store, "sending");
+  attachingTo = conversationField(this.store, "attaching");
+  sendingAnswers = conversationField(this.store, "sendingAnswer");
+  readingPositions = conversationField(this.store, "readingPosition");
+  activeInteractiveSlash = conversationField(this.store, "slashMenu");
+  slashFeedback = conversationField(this.store, "slashFeedback");
+  pendingSlashTrack = conversationField(this.store, "slashTrack");
+  sync = new ConversationSync({ terminalRows, hc }, {
+    target: conv => this.liveTargetOf(conv),
+    visible: conv => conv.address === this.currentAddress && this.isChatShown(),
+    changed: (conv, cx, kind) => this.conversationChanged(conv, cx, kind),
+    screenObserved: (conv, target, cx) => this.screenObserved(conv, target, cx),
+    sessionObserved: (conv, target, cx) => this.sessionObserved(conv, target, cx),
+  });
+
   init(_props, cx) {
     this.isTogglePart = props()?.part === "toggle";
 
@@ -115,45 +139,23 @@ export default class AgentChat extends View {
     });
     this.answerEditor = TextareaState.new({ placeholder: "Answer this question…", rows: 1 });
     this.answerEditor.set_auto_grow(1, 6);
-    this.sendingAnswers = new Map();
 
     this.currentAddress = null;
     this.expandedActivities = new Set();
     this.expandedDetails = new Set();
-    this.cache = new Map();
-    this.harnessByAddress = new Map();
-    this.sessionResets = new Map();
-    this.lastResolvedSessions = new Map();
-    this.termMeta = new Map();
     this.sendSerial = 0;
-    this.sentByAddress = new Map();
-    this.seenMarkedSeq = new Map();
-    this.markingSeen = new Set();
     this.commandCatalogs = new Map();
     this.slashList = ScrollHandle.new();
     this.highlightedCommand = null;
     this.dismissedTrigger = null;
-    this.activeInteractiveSlash = new Map();
-    this.slashFeedback = new Map();
-    this.pendingSlashTrack = new Map();
     this.draftStore = new ComposerState(checking() ? null : localStorage);
     this.outbox = new FollowUpQueue(this, this.draftStore);
-    this.sendErrors = new Map();
-    this.sendingTo = new Set();
-    this.attachingTo = new Map();
-    this.readRequests = new Map();
     this.fileIndexes = new Map();
-    this.turnLimits = new Map();
     this.closeHistory();
     this.copied = null;
-    this.lastPollAt = 0;
     this.fastPollUntil = 0;
-    this.pollScheduled = false;
-    this.pollScheduledDue = 0;
+    this.pollDue = 0;
     this.pollGen = 0;
-    this.sessionWatch = null;
-    this.unwatchableDirs = new Set();
-    this.watchDebounceGen = 0;
     this.rowSizeNotifyScheduled = false;
     this.frameSnapshot = null;
     this.paused = false;
@@ -163,7 +165,6 @@ export default class AgentChat extends View {
     this.scrollLockUntil = 0;
     this.lastRowCount = 0;
     this.rowHeights = new Map();
-    this.readingPositions = new Map();
     this.openTerminalOutput = null;
     this.viewportHeight = 0;
     this.scrollSettleGen = 0;
@@ -248,7 +249,8 @@ export default class AgentChat extends View {
       if (!props()?.stack && window()?.active !== false && this.isChatShown()) this.focusEditor();
     });
 
-    this.refresh(cx, true);
+    // The first frame binds the conversation and starts reading it.
+    this.paused = true;
     this.listenForCommands(cx);
   }
 
@@ -260,7 +262,8 @@ export default class AgentChat extends View {
   }
 
   close() {
-    this.stopSessionWatch();
+    this.pollGen++;
+    this.store?.retireAll();
     this.outbox?.close();
     const index = commandDialogs.indexOf(this);
     if (index >= 0) commandDialogs.splice(index, 1);
@@ -300,101 +303,15 @@ export default class AgentChat extends View {
   }
 
   liveData() {
-    if (this.frameSnapshot) return this.frameSnapshot;
-    return { spaces: spaces(), panes: panes(), terminals: terminals(), agents: agents(), focused: focused() };
+    return this.frameSnapshot ?? liveSnapshot({ spaces, panes, terminals, agents, focused });
   }
 
   buildTargetRecord(address) {
-    if (!address) return null;
-    const live = this.liveData();
-    const agent = live.agents.find((a) => a.address === address);
-    const pane = live.panes.find((p) => p.terminal === address);
-    const term = live.terminals.find((t) => t.address === address);
-    if (!agent && !pane && !term) return null;
-
-    const spaceList = live.spaces;
-    const machine = machineOf(address);
-    const qualifyLabel = id => {
-      if (!id || !id.includes("/")) return id && machine ? machine + "/" + id : id;
-      return machineOf(id) === machine ? id : null;
-    };
-    const space =
-      (agent ? spaceList.find((s) => s.id === agent.space) : null) ??
-      spaceList.find((s) => s.tabs.some((tb) => tb.id === pane?.tab)) ??
-      spaceList.find((s) => s.id === qualifyLabel(term?.labels?.["herdr.space"])) ??
-      null;
-    const tab = space?.tabs?.find(
-      (tb) => tb.id === (agent?.tab ?? pane?.tab ?? qualifyLabel(term?.labels?.["herdr.tab"]))
-    );
-
-    return {
-      address,
-      isAgent: Boolean(agent || pane?.status),
-      status: agent?.status ?? pane?.status ?? term?.status ?? null,
-      app: agent?.app || pane?.app || pane?.program?.key || term?.program?.key || "",
-      program: agent?.program ?? pane?.program ?? term?.program ?? null,
-      title: agent?.title ?? pane?.title ?? term?.title ?? "",
-      pane_name: agent?.pane_name ?? pane?.name ?? null,
-      name: term?.name ?? null,
-      space_id: agent?.space ?? space?.id ?? null,
-      space_name: agent?.space_name ?? space?.name ?? "",
-      tab_name: agent?.tab_name ?? tab?.name ?? "",
-      tab_named: Boolean(tab?.named),
-      branch: pane?.branch ?? space?.branch ?? null,
-      cwd: pane?.cwd ?? term?.cwd ?? space?.folder ?? null,
-      focused: Boolean(agent?.focused || pane?.focused),
-      seq: agent?.seq ?? 0,
-      turn: term?.turn ?? null,
-      processId: term?.foreground?.pid ?? term?.pid ?? null,
-      foregroundName: term?.foreground?.name ?? null,
-      foregroundArgv: term?.foreground?.argv ?? [],
-      reportedAt: term?.status_ms ?? agent?.since ?? null,
-    };
+    return targetRecord(this.liveData(), address);
   }
 
   resolveActiveTarget() {
-    const p = props();
-    if (p?.terminal) {
-      const explicit = this.buildTargetRecord(p.terminal);
-      return { active: explicit, tabPanes: [], activeTabId: null };
-    }
-
-    const live = this.liveData();
-    const spaceList = live.spaces;
-    const activeSpace = spaceList.find((s) => s.active) ?? spaceList[0] ?? null;
-    const activeTab =
-      activeSpace?.tabs?.find((tb) => tb.active) ?? activeSpace?.tabs?.[0] ?? null;
-    const activeTabId = activeTab?.id ?? null;
-
-    const allPanes = live.panes;
-    const tabPanes = activeTabId
-      ? allPanes.filter((pn) => pn.tab === activeTabId && pn.terminal)
-      : [];
-
-    const f = live.focused;
-    let chosenAddr = null;
-
-    if (tabPanes.length > 0) {
-      if (f?.terminal && tabPanes.some((pn) => pn.terminal === f.terminal)) {
-        chosenAddr = f.terminal;
-      } else {
-        const focusedPane = allPanes.find(pn => pn.tab === activeTabId && pn.focused);
-        chosenAddr = (focusedPane ?? tabPanes[0]).terminal;
-      }
-    } else if (activeTabId && f?.tab === activeTabId) {
-      chosenAddr = f.terminal ?? f.agent ?? null;
-    }
-
-    return {
-      active: this.buildTargetRecord(chosenAddr),
-      tabPanes: tabPanes.map((pn) => ({
-        address: pn.terminal,
-        label: pn.name || pn.program?.name || pn.terminal,
-        program: pn.program,
-        status: pn.status,
-      })),
-      activeTabId,
-    };
+    return resolveActive(this.liveData(), props()?.terminal ?? null);
   }
 
   selectSplitPane(tabId, address) {
@@ -405,7 +322,6 @@ export default class AgentChat extends View {
 
   switchTarget(nextAddr, cx) {
     if (this.currentAddress === nextAddr) return;
-    this.stopSessionWatch();
     const pendingJump = this.pendingHistoryJump;
     const historyJump = pendingJump?.focusRequested && pendingJump.target.address === nextAddr &&
       this.historyOpen && this.history.generation === pendingJump.generation ? pendingJump : null;
@@ -533,7 +449,7 @@ export default class AgentChat extends View {
     const addr = this.currentAddress;
     if (!addr) return;
     this.readingPositions.delete(addr);
-    const entry = this.cache.get(addr);
+    const entry = this.entryOf(addr);
     if ((!evenAtEnd && this.stickToBottom) || !entry?.messages?.length || !entry.sessionId) return;
     const offset = this.scroll.offset().y;
     const zoom = settings().zoom || 1;
@@ -544,7 +460,6 @@ export default class AgentChat extends View {
       sessionId: entry.sessionId, messageId, within: top == null ? 0 : offset - top,
       viewport: this.scroll.viewport_size().height,
     });
-    if (this.readingPositions.size > 100) this.readingPositions.delete(this.readingPositions.keys().next().value);
   }
 
   isNearBottom() {
@@ -590,7 +505,7 @@ export default class AgentChat extends View {
       this.stickToBottom &&
       this.lastRowCount > 0 &&
       this.currentAddress &&
-      this.cache.has(this.currentAddress);
+      Boolean(this.entryOf(this.currentAddress));
     if (!this.restorePosition && !needFollow) return;
     if (needFollow) this.scrollToBottomNow(this.currentAddress);
     if (!cx?.timer?.after) {
@@ -605,7 +520,7 @@ export default class AgentChat extends View {
         this.stickToBottom &&
         this.lastRowCount > 0 &&
         this.currentAddress &&
-        this.cache.has(this.currentAddress)
+        Boolean(this.entryOf(this.currentAddress))
       ) {
         this.scrollToBottomNow(this.currentAddress);
       }
@@ -620,7 +535,7 @@ export default class AgentChat extends View {
       this.stickToBottom &&
       this.lastRowCount > 0 &&
       this.currentAddress &&
-      this.cache.has(this.currentAddress)
+      Boolean(this.entryOf(this.currentAddress))
     ) {
       this.scrollToBottomNow(this.currentAddress);
       cx.notify();
@@ -656,16 +571,17 @@ export default class AgentChat extends View {
     const addr = active.address;
     const epoch = controlEpoch(active);
     const visible = () => {
-      const entry = this.cache.get(addr);
+      const entry = this.entryOf(addr);
       const dialog = commandDialogs.at(-1);
       return (!dialog || dialog === this) && this.currentAddress === addr && this.stickToBottom &&
         this.lastRowCount > 0 && !this.pendingScrollBottom && entry && !entry.pendingHistory && !entry.error &&
         !this.historyOpen && !this.showLauncher(active) && !this.review.isOpenFor(active, this.reviewFolder(active)) &&
         window()?.active !== false && this.isChatShown() && this.scroll.viewport_size().height > 0 && this.isNearBottom();
     };
-    if (this.markingSeen.has(addr) || this.seenMarkedSeq.get(addr) === epoch || !visible()) return;
+    const conv = this.conversation(addr);
+    if (!conv || conv.markingSeen || conv.seenEpoch === epoch || !visible()) return;
 
-    this.markingSeen.add(addr);
+    conv.markingSeen = true;
     cx.spawn(async () => {
       try {
         const res = await hc(["get", addr, "--json"]);
@@ -679,95 +595,49 @@ export default class AgentChat extends View {
           const marked = await hc(["label", addr, `herdr.seen=${turn}`]);
           if (marked.code !== 0) return;
         }
-        this.seenMarkedSeq.set(addr, epoch);
+        conv.seenEpoch = epoch;
       } catch {
         // Best-effort seen sync; ignore transient hc failures.
       } finally {
-        this.markingSeen.delete(addr);
+        conv.markingSeen = false;
       }
     });
   }
 
-  stopSessionWatch() {
-    if (this.sessionWatch?.watch) {
-      try { this.sessionWatch.watch.cancel?.(); } catch {}
-    }
-    this.sessionWatch = null;
-    this.watchDebounceGen = (this.watchDebounceGen ?? 0) + 1;
+  conversation(addr) {
+    return addr ? this.store.get(addr) : null;
   }
 
-  syncSessionWatch(active, entry, cx) {
-    if (checking() || !cx?.spawn || !cx?.timer?.after || !active || !this.isChatShown() ||
-        machineOf(active.address) || settings()?.wsl || !entry?.sessionDir) {
-      this.stopSessionWatch();
-      return;
-    }
-    const dir = entry.sessionDir;
-    if (this.unwatchableDirs?.has(dir)) {
-      this.stopSessionWatch();
-      return;
-    }
-    if (this.sessionWatch?.dir === dir && this.sessionWatch?.addr === active.address) return;
-    this.stopSessionWatch();
-    this.unwatchableDirs ??= new Set();
-    const state = { dir, addr: active.address, active: true, watch: null };
-    this.sessionWatch = state;
-    cx.spawn(async (cx) => {
-      try {
-        while (this.sessionWatch === state && state.active && this.isChatShown()) {
-          const w = watchFolder(dir);
-          state.watch = w;
-          const changed = await w;
-          if (state.watch === w) state.watch = null;
-          if (!state.active || this.sessionWatch !== state || !changed?.length) break;
-          const dgen = ++this.watchDebounceGen;
-          cx.timer.after(50, (cx) => {
-            if (dgen !== this.watchDebounceGen || !state.active || this.sessionWatch !== state || !this.isChatShown()) return;
-            this.refresh(cx, false);
-          });
-        }
-      } catch {
-        this.unwatchableDirs.add(dir);
-        if (this.sessionWatch === state) this.sessionWatch = null;
-      }
-    });
+  entryOf(addr) {
+    return this.store.get(addr)?.entry ?? null;
   }
 
-  pollInterval(active) {
-    if (!active) return POLL_IDLE_MS;
-    const addr = active.address;
-    const fast =
-      active.status === "working" ||
-      active.status === "blocked" ||
-      Date.now() < (this.fastPollUntil ?? 0) ||
-      this.pendingSlashTrack?.has(addr) ||
-      this.activeInteractiveSlash?.has(addr);
+  /** The live target for a conversation, or null once it no longer runs there. */
+  liveTargetOf(conv) {
+    if (!conv?.alive) return null;
+    const target = targetRecord(this.liveData(), conv.address);
+    return target && harnessIdentity(target) === conv.identity && this.isConversationTarget(target) ? target : null;
+  }
+
+  pollInterval(active, conv) {
+    const fast = active?.status === "working" || active?.status === "blocked" || Date.now() < this.fastPollUntil ||
+      Boolean(conv?.slashTrack || conv?.slashMenu);
     return fast ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   }
 
-  schedulePoll(cx) {
+  /** One timer drives the screen reads of the visible conversation. */
+  schedulePoll(cx, delay = null) {
     const { active } = this.resolveActiveTarget();
-    const interval = this.pollInterval(active);
-    const elapsed = Math.max(0, Date.now() - (this.lastPollAt || 0));
-    const delay = Math.max(40, interval - elapsed);
-    if (this.pollScheduled) {
-      if (this.pollScheduledDue && Date.now() + delay + 40 < this.pollScheduledDue) {
-        this.pollGen = (this.pollGen ?? 0) + 1;
-        this.pollScheduled = false;
-      } else {
-        return;
-      }
-    }
-    this.pollScheduled = true;
-    this.pollScheduledDue = Date.now() + delay;
+    const interval = delay ?? this.pollInterval(active, this.conversation(active?.address));
+    const due = Date.now() + interval;
+    if (this.pollDue && this.pollDue <= due + 20) return;
+    this.pollDue = due;
     const gen = ++this.pollGen;
-    cx.timer.after(delay, (cx) => {
+    cx.timer.after(interval, cx => {
       if (gen !== this.pollGen) return;
-      this.pollScheduled = false;
-      this.pollScheduledDue = 0;
+      this.pollDue = 0;
       if (!this.isChatShown()) {
         this.paused = true;
-        this.stopSessionWatch();
         return;
       }
       this.tick(cx);
@@ -777,569 +647,93 @@ export default class AgentChat extends View {
 
   tick(cx) {
     const { active } = this.resolveActiveTarget();
-    if (!active) return;
-
-    if (!this.isConversationTarget(active)) return;
+    if (!this.isConversationTarget(active) || active.address !== this.currentAddress) return;
+    const conv = this.conversation(active.address);
+    if (!conv) return;
     if (!this.showLauncher(active)) this.maybeMarkSeen(active, cx);
     this.outbox.observe(active);
 
     const wasFollowing = this.stickToBottom;
     const reading = !this.historyOpen && !this.showLauncher(active) && !this.review.isOpenFor(active, this.reviewFolder(active));
-    if (reading &&
-      this.stickToBottom &&
-      Date.now() > this.scrollLockUntil &&
-      this.cache.has(active.address) &&
-      !this.isNearBottom()
-    ) {
-      // Thumb drag upward also releases bottom-follow cleanly.
-      this.stickToBottom = false;
-    } else if (reading &&
-      !this.stickToBottom && Date.now() > this.scrollLockUntil &&
-      this.cache.has(active.address) &&
-      this.isNearBottom()
-    ) {
-      this.stickToBottom = true;
+    if (reading && conv.entry && Date.now() > this.scrollLockUntil) {
+      // Dragging the scrollbar thumb also releases bottom-follow.
+      if (this.stickToBottom && !this.isNearBottom()) this.stickToBottom = false;
+      else if (!this.stickToBottom && this.isNearBottom()) this.stickToBottom = true;
     }
-
-    if (wasFollowing !== this.stickToBottom) cx.notify();
-
-    const now = Date.now();
-    const interval = this.pollInterval(active);
-    if (now - this.lastPollAt >= interval - 10) {
-      this.refresh(cx, false);
-    }
+    const second = Math.floor(Date.now() / 1000);
+    const timed = active.status === "working" || active.status === "blocked";
+    if (wasFollowing !== this.stickToBottom || (timed && this.elapsedSecond !== second)) cx.notify();
+    this.elapsedSecond = timed ? second : null;
+    this.sync.pollScreen(conv, active, cx);
   }
 
-  async ensureTermMeta(target, canApply) {
-    const addr = target.address;
-    const signature = terminalSignature(target);
-    const existing = this.termMeta.get(addr);
-    const epoch = controlEpoch(target);
-    if (target.status !== "blocked" && existing?.signature === signature && existing.epoch === epoch && Date.now() - existing.checkedAt < 30000) return existing;
-    try {
-      const res = await hc(["get", addr, "--json"]);
-      if (res.code === 0 && res.stdout) {
-        const g = JSON.parse(res.stdout);
-        const meta = {
-          signature, epoch,
-          coreStatusMs: g.status_ms ?? null,
-          checkedAt: Date.now(),
-          pid: g.foreground?.pid ?? g.pid ?? null,
-          launchCwd: g.cwd ?? null,
-          fgCwd: g.foreground?.cwd ?? g.cwd ?? null,
-          fgName: g.foreground?.name ?? null,
-          fgArgv: g.foreground?.argv ?? g.argv ?? null,
-          createdMs: g.created_ms ?? null,
-          statusKind: g.status?.state === "blocked" ? g.status.kind ?? null : null,
-        };
-        if (canApply() && (target.processId == null || meta.pid == null || target.processId === meta.pid)) {
-          this.termMeta.set(addr, meta);
-        }
-        return meta;
-      }
-    } catch {
-      // Optional metadata; ignore failures.
-    }
-    return null;
-  }
-
-  visibleControlsChanged(addr, prev, nextParsed, readError, status) {
-    if (!prev) return true;
-    if (prev.status !== status || (prev.error ?? null) !== (readError ?? null)) return true;
-    const pm = prev.termParsed?.meta;
-    const nm = nextParsed?.meta;
-    if (pm?.sideChat !== nm?.sideChat) return true;
-    if (pm?.activity !== nm?.activity) return true;
-    if (pm?.model !== nm?.model || pm?.activeModel !== nm?.activeModel ||
-        pm?.modelProvider !== nm?.modelProvider || pm?.context !== nm?.context) return true;
-    if (pm?.approvalKind !== nm?.approvalKind || pm?.approvalContext !== nm?.approvalContext) return true;
-    if (JSON.stringify(pm?.approvalLines ?? []) !== JSON.stringify(nm?.approvalLines ?? [])) return true;
-    if (JSON.stringify(pm?.picker ?? null) !== JSON.stringify(nm?.picker ?? null)) return true;
-    if (this.openTerminalOutput === addr && pm?.outputPreview !== nm?.outputPreview) return true;
-    return false;
-  }
-
+  /** Reads the screen now and, with `force`, the whole transcript again. */
   refresh(cx, force = false) {
     if (!this.isChatShown()) return;
     const { active } = this.resolveActiveTarget();
     if (!this.isConversationTarget(active)) return;
+    const conv = this.conversation(active.address);
+    if (!conv) return;
+    this.sync.pollScreen(conv, active, cx, true);
+    if (force) this.sync.requestRead(conv, cx, true);
+  }
 
-    const addr = active.address;
-    const appKey = active.app || active.program?.key || "";
-    const status = active.status;
-    const reset = this.sessionResets.get(addr);
-    const slashTrack = this.pendingSlashTrack.get(addr);
-    const epoch = controlEpoch(active);
-    const existing = this.readRequests.get(addr);
-    if (existing?.epoch === epoch && !force) {
-      existing.refreshControls?.(cx);
+  conversationChanged(conv, cx, kind) {
+    if (conv.address !== this.currentAddress) return;
+    if (kind === "session-switched") {
+      conv.readingPosition = null;
+      this.suspendedTimeline = null;
+      this.restorePosition = null;
+      this.rowHeights.clear();
+      this.quoteSelection = null;
+      this.findHit = null;
+      if (this.historyOpen) {
+        this.closeHistory();
+        this.focusEditor();
+      }
+    }
+    if (kind === "session-switched" || (this.stickToBottom && !this.restorePosition)) {
+      this.stickToBottom = true;
+      this.pendingScrollBottom = true;
+      this.scrollLockUntil = Date.now() + 600;
+      this.scheduleScrollSettle(cx, conv.address);
+    }
+    cx.notify();
+  }
+
+  screenObserved(conv, active, cx) {
+    const entry = conv.entry;
+    const parsed = entry?.termParsed;
+    if (parsed?.meta?.sideChat) {
+      if (this.currentAddress === conv.address) {
+        this.closeHistory();
+        this.outbox.pause();
+      }
+      conv.slashTrack = null;
+      conv.slashFeedback = null;
       return;
     }
-    const request = { epoch };
-    this.readRequests.set(addr, request);
-    const canApply = () => {
-      const current = this.resolveActiveTarget().active;
-      return this.isChatShown() && this.readRequests.get(addr) === request && this.sessionResets.get(addr) === reset &&
-        current?.address === addr && controlEpoch(current) === epoch;
-    };
-    this.lastPollAt = Date.now();
+    const track = conv.slashTrack;
+    if (track && !parsed?.retryControls && parsed?.controlScreen != null) {
+      this.observeSlashScreen(track, active, parsed.controlScreen, parsed.meta.picker, cx);
+    }
+    if (conv.slashTrack === track && track && !entry.error) this.observeSlashResult(track, active, entry.rawText, cx);
+    this.ensureCommandsLoaded(active, conv.agentKey, false, cx);
+    if (!entry?.error && entry?.source === "terminal" && !entry.sessionError) this.outbox.advance(active, cx);
+  }
 
-    cx.spawn(async (cx) => {
-      let slashScreen = null;
-      try {
-        const previous = this.cache.get(addr);
-        const menu = this.activeInteractiveSlash.get(addr);
-        const expectPicker = Boolean(menu && Date.now() - menu.startedAt < INTERACTIVE_SLASH_TTL_MS);
-        const sessionScreenOnly = !force && !reset && !slashTrack && previous?.source === "session" && Boolean(previous.sessionId);
-        // Structured Pi history comes from its session file. Read only the visible
-        // grid first and fall back to local scrollback only if session lookup misses.
-        const piFirstScreenOnly = !reset && !slashTrack && detectFirstClassAgent(active, this.termMeta?.get(addr)) === "pi" &&
-          (!previous || previous.source === "session" || previous.error);
-        const screenOnly = sessionScreenOnly || expectPicker || Boolean(previous?.termParsed?.meta?.picker) || piFirstScreenOnly;
-        const cachedMeta = this.termMeta?.get(addr);
-        const metaFresh = status !== "blocked" && cachedMeta?.signature === terminalSignature(active) &&
-          cachedMeta.epoch === epoch && Date.now() - cachedMeta.checkedAt < 30000;
-        const cachedAgent = metaFresh ? detectFirstClassAgent(active, cachedMeta) : null;
-        const canParallelSession = sessionScreenOnly && !expectPicker && status !== "blocked" && Boolean(cachedAgent) &&
-          (["claude", "codex", "antigravity", "copilot", "grok"].includes(cachedAgent) ||
-            (cachedAgent === "pi" && status !== "working" && Boolean(previous?.rawText)));
-        const parallelLookup = canParallelSession ? {
-          agent: cachedAgent,
-          termMeta: cachedMeta,
-          cwd: cachedMeta.fgCwd || active.cwd || "",
-          pid: cachedMeta.pid ?? null,
-          conversationHint: previous?.termParsed?.meta?.conversationHint ?? null,
-          fingerprint: previous?.termParsed?.meta?.fingerprint ?? [],
-          screenText: previous?.rawText ?? "",
-          selectedSessionId: null,
-          lastResolvedSession: this.lastResolvedSessions.get(addr),
-          progressSource: previous?.progressSource,
-          progressRev: force ? null : previous?.progressRev,
-          prevRev: force ? null : previous?.sessionRev ?? null,
-          prevSessionId: previous?.sessionId ?? null,
-          prevSessionPath: previous?.sessionPath ?? null,
-          allowDelta: !force && previous?.source === "session" && Boolean(previous?.sessionId && previous?.sessionRev),
-          maxTurns: this.turnLimits.get(addr) ?? 40,
-          createdMs: cachedMeta.createdMs ?? null,
-          resetAt: reset?.at,
-          clearedSessions: reset ? [...reset.clearedSessions] : undefined,
-        } : null;
-
-        const [meta, readRes, parallelSessionRes] = await Promise.all([
-          this.ensureTermMeta(active, canApply),
-          hc(["read", "--json", "--lines", screenOnly ? "0" : READ_LINES, addr]),
-          canParallelSession ? fetchAgentSession(active, parallelLookup) : Promise.resolve(null),
-        ]);
-        if (!canApply() || (active.processId != null && meta?.pid != null && meta.pid !== active.processId)) return;
-
-        const prev = this.cache.get(addr);
-        let rawText = prev?.rawText ?? "";
-        let readError = null;
-        if (readRes.code === 0) {
-          rawText = terminalReadText(readRes.stdout);
-          slashScreen = rawText;
-        } else {
-          readError = (readRes.stderr || readRes.stdout || "hc read failed").trim();
-        }
-
-        const statusKind = status === "blocked" ? meta?.statusKind ?? null : null;
-        const firstClass = detectFirstClassAgent(active, meta);
-        let termChanged =
-          !prev?.termParsed || prev.termParsed.retryControls || prev.rawText !== rawText || prev.status !== status ||
-          prev.expectPicker !== expectPicker || prev.termParsed.meta.statusKind !== statusKind ||
-          prev.termParsed.meta.agentKind !== (firstClass || "generic") || prev.termParsed.controlEpoch !== epoch;
-        const parseOptions = { agentKey: firstClass || appKey, status, statusKind, sentPrompts: this.sentByAddress.get(addr) ?? [],
-          expectPicker, beforeReset: reset?.baseline };
-        let termParsed = termChanged ? parseTerminalOutput(rawText, parseOptions) : prev.termParsed;
-        const readControls = () => hc(["read", "--json", "--lines", "0", addr]).catch(() => null);
-        const updateControls = live => {
-          const screen = live?.code === 0 ? terminalReadText(live.stdout) : "";
-          const retry = live?.code !== 0;
-          if (retry && (termParsed.meta.sideChat || prev?.termParsed?.meta.sideChat)) {
-            termParsed = { ...(prev?.termParsed?.meta.sideChat ? prev.termParsed : termParsed), retryControls: true };
-            return true;
-          }
-          if (screen === termParsed.controlScreen && retry === Boolean(termParsed.retryControls)) return false;
-          termParsed = { ...reconcileLiveControls(rawText, termParsed, screen, parseOptions),
-            controlScreen: screen, retryControls: retry, controlEpoch: epoch };
-          termChanged = true;
-          return true;
-        };
-        if (status === "blocked" || expectPicker || termParsed.meta.picker || termParsed.meta.approvalLines.length) {
-          const live = screenOnly && !readError ? readRes : await readControls();
-          if (!canApply()) return;
-          updateControls(live);
-        }
-        if (termParsed.controlEpoch !== epoch) termParsed = { ...termParsed, controlEpoch: epoch };
-
-        // Codex stores only the parent thread on disk while its side chat is
-        // visible. The current grid is the only source for that conversation.
-        const showSideChat = () => {
-          if (!termParsed.meta.sideChat) return false;
-          const previous = this.cache.get(addr);
-          if (previous?.termParsed !== termParsed || previous.error !== readError) {
-            this.cache.set(addr, { source: "terminal", status, rawText: termParsed.controlScreen ?? "",
-              termParsed, expectPicker, processId: meta?.pid, sessionId: null, sessionTitle: "Codex side chat",
-              sessionMessages: [], messages: [], error: readError });
-            if (this.currentAddress === addr && !previous?.termParsed?.meta.sideChat) {
-              this.closeHistory();
-              this.outbox.pause();
-            }
-            this.pendingSlashTrack.delete(addr);
-            this.slashFeedback.delete(addr);
-            cx.notify();
-          }
-          return true;
-        };
-        if (showSideChat()) return;
-        if (!firstClass || prev?.source === "session") this.ensureCommandsLoaded(active, meta, firstClass, false, cx);
-        let sessionRes = null;
-        let publishedControls = false;
-        let lookup;
-        if (firstClass) {
-          // Publish PTY controls independently of transcript confirmation. A
-          // slow filesystem lookup should leave the current menu usable.
-          const publishControls = cx => {
-            if (showSideChat()) return;
-            const current = this.cache.get(addr) ?? { source: "terminal", pendingHistory: !reset, messages: [], sessionMessages: [] };
-            if (current.source === "session" && !this.visibleControlsChanged(addr, current, termParsed, readError, status)) return;
-            this.cache.set(addr, { ...current, rawText, status, termParsed, expectPicker, error: readError,
-              ...sessionTelemetry(termParsed.meta, null, current) });
-            publishedControls = true;
-            cx.notify();
-          };
-          if (termChanged || !prev || prev.error !== readError) publishControls(cx);
-          if (slashTrack && !termParsed.retryControls && termParsed.controlScreen != null) {
-            this.observeSlashScreen(slashTrack, active, termParsed.controlScreen, termParsed.meta.picker, cx);
-          }
-          if (status === "blocked" || expectPicker || termParsed.meta.picker || termParsed.meta.approvalLines.length) {
-            request.refreshControls = cx => {
-              if (request.checkingScreen) return;
-              request.checkingScreen = true;
-              this.lastPollAt = Date.now();
-              cx.spawn(async cx => {
-                try {
-                  const live = await readControls();
-                  if (!canApply()) return;
-                  if (updateControls(live)) publishControls(cx);
-                  if (slashTrack && live?.code === 0) {
-                    this.observeSlashScreen(slashTrack, active, termParsed.controlScreen, termParsed.meta.picker, cx);
-                  }
-                } finally {
-                  request.checkingScreen = false;
-                }
-              });
-            };
-          }
-          const piStreaming = firstClass === "pi" && !reset &&
-            (status === "working" || status === "blocked" || Boolean(termParsed?.meta?.activity));
-          lookup = {
-            agent: firstClass,
-            termMeta: meta,
-            cwd: meta?.fgCwd || active.cwd || "",
-            pid: meta?.pid ?? null,
-            conversationHint: termParsed?.meta?.conversationHint ?? null,
-            fingerprint: termParsed?.meta?.fingerprint ?? [],
-            screenText: rawText,
-            selectedSessionId: null,
-            lastResolvedSession: this.lastResolvedSessions.get(addr),
-            progressSource: prev?.progressSource,
-            progressRev: force ? null : prev?.progressRev,
-            prevRev: force ? null : prev?.sessionRev ?? null,
-            prevSessionId: prev?.sessionId ?? null,
-            prevSessionPath: prev?.sessionPath ?? null,
-            keepPrevOnStreaming: piStreaming && prev?.source === "session" && Boolean(prev.sessionPath) &&
-              Boolean(prev.processId && prev.processId === meta?.pid),
-            allowDelta: !force && prev?.source === "session" && Boolean(prev?.sessionId && prev?.sessionRev),
-            maxTurns: this.turnLimits.get(addr) ?? 40,
-            createdMs: meta?.createdMs ?? null,
-            resetAt: reset?.at,
-            clearedSessions: reset ? [...reset.clearedSessions] : undefined,
-          };
-          if (parallelSessionRes && parallelLookup.agent === firstClass && parallelLookup.pid === lookup.pid &&
-              parallelLookup.cwd === lookup.cwd && (firstClass !== "pi" || parallelLookup.screenText === rawText)) {
-            sessionRes = parallelSessionRes;
-          } else {
-            sessionRes = await fetchAgentSession(active, lookup);
-          }
-          if (!canApply() || termParsed.meta.sideChat) return;
-          if ((sessionScreenOnly || (piFirstScreenOnly && !machineOf(addr))) && sessionRes?.noSession) {
-            const fullRead = await hc(["read", "--json", "--lines", READ_LINES, addr]);
-            if (!canApply()) return;
-            if (fullRead.code === 0) {
-              rawText = terminalReadText(fullRead.stdout);
-              slashScreen = rawText;
-              termParsed = parseTerminalOutput(rawText, parseOptions);
-              lookup = {
-                ...lookup,
-                conversationHint: termParsed?.meta?.conversationHint ?? null,
-                fingerprint: termParsed?.meta?.fingerprint ?? [],
-                screenText: rawText,
-                spreadPiScreen: piStreaming,
-                prevRev: null,
-                allowDelta: false,
-              };
-              sessionRes = await fetchAgentSession(active, lookup);
-              if (!canApply() || termParsed.meta.sideChat) return;
-            }
-          }
-          if (sessionRes?.unchanged && (prev?.source !== "session" || sessionRes.sessionId !== prev.sessionId)) {
-            sessionRes = await fetchAgentSession(active, { ...lookup, prevRev: null, allowDelta: false });
-          }
-          if (!canApply() || termParsed.meta.sideChat) return;
-        }
-        if (firstClass && prev?.source !== "session") this.ensureCommandsLoaded(active, meta, firstClass, false, cx);
-
-        if (sessionRes?.ok && sessionRes.sessionId) {
-          this.lastResolvedSessions.set(addr, sessionRes.sessionId);
-          if (!readError) request.historySession = sessionRes.sessionId;
-        }
-        const addressPrompts = this.sentByAddress.get(addr) ?? [];
-        const sentPrompts = promptsForSession(addressPrompts, sessionRes?.ok && sessionRes.sessionId);
-        if (sentPrompts.length !== addressPrompts.length) {
-          // Prompt text doubles as a role hint in a plain PTY snapshot.
-          this.sentByAddress.set(addr, sentPrompts);
-          termParsed = { ...termParsed, messages: parseTerminalOutput(rawText, { ...parseOptions, sentPrompts }).messages };
-          termChanged = true;
-        }
-        const hasExpiredEcho = prev?.messages?.some(row => row.optimistic && row.expires < Date.now());
-        const isCurrent = addr === this.currentAddress;
-        const shouldFollow = isCurrent && this.stickToBottom && !this.restorePosition;
-
-        if (sessionRes?.ok && sessionRes.unchanged && prev?.source === "session" && sessionRes.sessionId === prev.sessionId) {
-          // A changed terminal fingerprint can verify the same on-disk revision.
-          // Use the new lookup token on the next poll without rebuilding the rows.
-          const targetEntry = this.cache.get(addr) ?? prev;
-          if (sessionRes.rev) targetEntry.sessionRev = sessionRes.rev;
-          targetEntry.historyRev = sessionRes.historyRev ?? sessionRes.rev;
-          if (sessionRes.sessionPath) targetEntry.sessionPath = sessionRes.sessionPath;
-          if (sessionRes.sessionDir) targetEntry.sessionDir = sessionRes.sessionDir;
-          targetEntry.sessionLookup = lookup;
-          if (sessionRes.progressRev) targetEntry.progressRev = sessionRes.progressRev;
-          let progressNotified = false;
-          if (sessionRes.progress && JSON.stringify(targetEntry.progress) !== JSON.stringify(sessionRes.progress)) {
-            targetEntry.progress = sessionRes.progress;
-            progressNotified = true;
-          }
-          const uiChanged = this.visibleControlsChanged(addr, prev, termParsed, readError, status);
-          const layoutTriggerChanged = hasExpiredEcho ||
-            JSON.stringify(prev.termParsed?.meta?.approvalLines ?? []) !== JSON.stringify(termParsed?.meta?.approvalLines ?? []) ||
-            JSON.stringify(prev.termParsed?.meta?.picker ?? null) !== JSON.stringify(termParsed?.meta?.picker ?? null) ||
-            (this.openTerminalOutput === addr && prev.termParsed?.meta?.outputPreview !== termParsed?.meta?.outputPreview);
-          const liveChanged = uiChanged || hasExpiredEcho || Boolean(prev.sessionError);
-          if (liveChanged) {
-            const nextMessages = hasExpiredEcho
-              ? withOptimisticPrompts(targetEntry.sessionMessages, sentPrompts, Date.now(), "session")
-              : targetEntry.messages;
-            const nextEntry = {
-              ...targetEntry,
-              rawText,
-              status,
-              termParsed,
-              ...sessionTelemetry(termParsed.meta, null, targetEntry),
-              expectPicker,
-              messages: nextMessages,
-              error: readError,
-              sessionError: null,
-              fetchedAt: Date.now(),
-            };
-            this.cache.set(addr, nextEntry);
-            if (shouldFollow && layoutTriggerChanged) {
-              this.stickToBottom = true;
-              this.pendingScrollBottom = true;
-              this.scrollLockUntil = Date.now() + 600;
-              this.scheduleScrollSettle(cx, addr);
-            }
-            if (!(firstClass && publishedControls) || hasExpiredEcho || Boolean(prev.sessionError) || progressNotified) cx.notify();
-          } else if (progressNotified) {
-            cx.notify();
-          }
-          this.syncSessionWatch(active, this.cache.get(addr), cx);
-          if (!readError) this.outbox.advance(active, cx, false, sessionRes.sessionId);
-          return;
-        }
-
-        if (sessionRes?.ok && !sessionRes.unchanged) {
-          const sessionChanged = isCurrent && prev?.sessionId && prev.sessionId !== sessionRes.sessionId;
-          if (sessionChanged) {
-            this.readingPositions.delete(addr);
-            this.suspendedTimeline = null;
-            this.restorePosition = null;
-            this.rowHeights.clear();
-            this.quoteSelection = null;
-            this.findHit = null;
-            if (this.historyOpen) {
-              this.closeHistory();
-              this.focusEditor();
-            }
-          }
-          let sessionMessages;
-          if (
-            sessionRes.delta === true &&
-            prev?.source === "session" &&
-            prev.sessionId === sessionRes.sessionId &&
-            prev.sessionRev === lookup.prevRev &&
-            Array.isArray(prev.sessionMessages) &&
-            Number.isInteger(sessionRes.dropHead) &&
-            Number.isInteger(sessionRes.keepCount) &&
-            sessionRes.dropHead >= 0 &&
-            sessionRes.keepCount >= 0 &&
-            sessionRes.dropHead + sessionRes.keepCount <= prev.sessionMessages.length
-          ) {
-            sessionMessages = prev.sessionMessages
-              .slice(sessionRes.dropHead, sessionRes.dropHead + sessionRes.keepCount)
-              .concat(sessionRes.messages ?? []);
-          } else {
-            sessionMessages = sessionRes.messages ?? [];
-          }
-          const nextEntry = {
-            source: "session",
-            processId: meta?.pid,
-            historyPane: panes().find(p => p.terminal === addr)?.pane,
-            worktreeRoot: sessionRes.worktreeRoot ?? (sessionRes.delta ? prev?.worktreeRoot : undefined),
-            sessionLookup: lookup,
-            progress: sessionRes.progress ?? (sessionRes.sessionId === prev?.sessionId ? prev?.progress : null),
-            progressRev: sessionRes.progressRev,
-            progressSource: sessionRes.progressSource,
-            legacyGoal: sessionRes.legacyGoal,
-            syncMembers: sessionRes.syncMembers,
-            historyRev: sessionRes.historyRev ?? sessionRes.rev,
-            hasEarlier: Boolean(sessionRes.hasEarlier),
-            rawText,
-            status,
-            termParsed,
-            expectPicker,
-            sessionMessages,
-            messages: withOptimisticPrompts(sessionMessages, sentPrompts, Date.now(), "session"),
-            sessionId: sessionRes.sessionId ?? null,
-            sessionPath: sessionRes.sessionPath ?? prev?.sessionPath ?? null,
-            sessionDir: sessionRes.sessionDir ?? prev?.sessionDir ?? null,
-            sessionTitle: sessionRes.title ?? null,
-            firstUser: sessionRes.firstUser !== undefined
-              ? sessionRes.firstUser
-              : (sessionRes.hasEarlier && sessionRes.delta ? prev?.firstUser ?? null : null),
-            ...sessionTelemetry(termParsed.meta, sessionRes),
-            candidates: sessionRes.candidates ?? (sessionRes.delta ? prev?.candidates ?? [] : []),
-            sessionRev: sessionRes.rev ?? null,
-            sessionError: null,
-            error: readError,
-            fetchedAt: Date.now(),
-          };
-          this.cache.set(addr, nextEntry);
-          this.syncSessionWatch(active, nextEntry, cx);
-          if (!readError) this.outbox.advance(active, cx, false, sessionRes.sessionId);
-          if (shouldFollow || sessionChanged) {
-            this.stickToBottom = true;
-            this.pendingScrollBottom = true;
-            this.scrollLockUntil = Date.now() + 600;
-            this.scheduleScrollSettle(cx, addr);
-          }
-          cx.notify();
-          return;
-        }
-
-        const sessionErr =
-          firstClass && sessionRes && !sessionRes.noSession
-            ? sessionRes.error ?? null
-            : null;
-        // A failed remote read should not replace a known conversation with an empty view.
-        // A successful lookup reporting no matching session can indicate a new conversation.
-        // A model menu or a long unpersisted thought can cover the text used to identify a Pi log.
-        const piTransientNoSession = firstClass === "pi" && sessionRes?.noSession && !reset &&
-          (termParsed.meta.picker?.kind === "pi" || status === "working" || status === "blocked" || Boolean(termParsed?.meta?.activity));
-        if ((sessionErr || piTransientNoSession) && prev?.source === "session" && prev.processId && prev.processId === meta?.pid) {
-          this.cache.set(addr, { ...prev, rawText, status, termParsed, expectPicker,
-            ...sessionTelemetry(termParsed.meta, null, prev),
-            error: readError, sessionError: sessionErr, fetchedAt: Date.now() });
-          if (termChanged || prev.sessionError !== sessionErr || prev.error !== readError) cx.notify();
-          return;
-        }
-        const recentSends = sentPrompts.filter(receipt => Date.now() - receipt.at <= 45000);
-        const newSession = reset && (active.turn ?? 0) <= reset.turn && !recentSends.length &&
-          status !== "working" && status !== "blocked";
-        const fallback = terminalView(termParsed.messages, newSession ? "idle" : status, sessionRes,
-          recentSends, newSession ? 0 : active.turn);
-        if (
-          termChanged || hasExpiredEcho ||
-          !prev ||
-          prev.source !== "terminal" ||
-          prev.sessionError !== sessionErr ||
-          prev.pendingHistory !== fallback.pendingHistory || prev.error !== readError
-        ) {
-          const fallbackMsgs = terminalMessagesToBlocks(fallback.messages);
-          this.cache.set(addr, {
-            source: "terminal",
-            pendingHistory: fallback.pendingHistory,
-            rawText,
-            status,
-            termParsed,
-            expectPicker,
-            sessionMessages: [],
-            messages: withOptimisticPrompts(fallbackMsgs, sentPrompts),
-            sessionId: null,
-            sessionTitle: null,
-            model: termParsed?.meta?.model || (termParsed?.meta?.picker ? prev?.model : null) || null,
-            modelProvider: termParsed?.meta?.modelProvider || (termParsed?.meta?.picker ? prev?.modelProvider : null),
-            context: termParsed?.meta?.context ?? null,
-            candidates: [],
-            sessionRev: null,
-            sessionError: sessionErr,
-            error: readError,
-            fetchedAt: Date.now(),
-          });
-          if (shouldFollow) {
-            this.stickToBottom = true;
-            this.pendingScrollBottom = true;
-            this.scrollLockUntil = Date.now() + 600;
-            this.scheduleScrollSettle(cx, addr);
-          }
-          cx.notify();
-        }
-        if (!readError && !sessionErr) this.outbox.advance(active, cx);
-      } catch (e) {
-        if (!canApply()) return;
-        const prev = this.cache.get(addr);
-        this.cache.set(addr, {
-          ...prev,
-          source: prev?.source ?? "terminal",
-          rawText: prev?.rawText ?? "",
-          status,
-          termParsed: prev?.termParsed ?? null,
-          expectPicker: prev?.expectPicker,
-          sessionMessages: prev?.sessionMessages ?? [],
-          messages: prev?.messages ?? [],
-          sessionId: prev?.sessionId ?? null,
-          sessionTitle: prev?.sessionTitle ?? null,
-          model: prev?.model ?? null,
-          context: prev?.context ?? null,
-          candidates: prev?.candidates ?? [],
-          sessionRev: prev?.sessionRev ?? null,
-          sessionError: prev?.sessionError ?? null,
-          error: String(e?.message ?? e),
-          fetchedAt: Date.now(),
-        });
-        cx.notify();
-      } finally {
-        if (this.readRequests.get(addr) === request) {
-          if (this.pendingHistoryJump?.focusRequested && this.pendingHistoryJump.target.address === addr && this.currentAddress === addr && canApply()) {
-            this.finishProjectHistoryJump(request.historySession, cx);
-          }
-          this.readRequests.delete(addr);
-          if (slashTrack && this.pendingSlashTrack.get(addr) === slashTrack) {
-            this.observeSlashResult(slashTrack, active, slashScreen, cx);
-          }
-          if (this.loadingOlder === addr) {
-            this.loadingOlder = null;
-            cx.notify();
-          }
-        }
-      }
-    });
+  sessionObserved(conv, active, cx) {
+    const jump = this.pendingHistoryJump;
+    if (jump?.focusRequested && jump.target.address === conv.address && this.currentAddress === conv.address) {
+      this.finishProjectHistoryJump(conv.session?.id ?? null, cx);
+    }
+    if (conv.slashTrack) this.observeSlashResult(conv.slashTrack, active, null, cx);
+    if (!conv.entry?.error && conv.session) this.outbox.advance(active, cx, false, conv.session.id);
   }
 
   waitingForChoice(active) {
     if (!active) return false;
-    const entry = this.cache.get(active.address);
+    const entry = this.entryOf(active.address);
     if (pendingBlockedRequest(active, entry)) return true;
     const meta = entry?.termParsed?.meta;
     return Boolean(meta?.picker || (meta?.approvalKind &&
@@ -1350,23 +744,21 @@ export default class AgentChat extends View {
     if (!target) return null;
     const addr = target.address;
     const terminal = this.liveData().terminals.find(term => term.address === addr);
-    const cached = this.termMeta.get(addr);
-    const pid = terminal?.foreground?.pid ?? target.processId ?? cached?.pid ?? terminal?.pid;
-    const meta = cached?.pid === pid ? cached : null;
-    const fgName = terminal?.foreground?.name ?? meta?.fgName;
-    const fgArgv = terminal?.foreground?.argv ?? meta?.fgArgv;
+    const pid = terminal?.foreground?.pid ?? target.processId ?? terminal?.pid;
+    const fgName = terminal?.foreground?.name;
+    const fgArgv = terminal?.foreground?.argv;
     const agentKey = detectFirstClassAgent(target, { fgName, fgArgv });
     return {
       address: addr, app: target.app || target.program?.key || agentKey,
-      agentKey, sessionId: this.cache.get(addr)?.sessionId,
+      agentKey, sessionId: this.entryOf(addr)?.sessionId,
       foregroundProgram: foregroundProgram(fgName, fgArgv),
       pid,
-      createdMs: terminal?.created_ms ?? meta?.createdMs, turn: terminal?.turn,
+      createdMs: terminal?.created_ms, turn: terminal?.turn,
       // Desktop and core can report different timestamps for the same idle turn.
-      // Compare each clock only with later observations from its own source.
-      identity: terminal?.identity, viewStatusMs: terminal?.status_ms, statusMs: meta?.coreStatusMs,
-      prompt, expectPicker: Boolean(prompt?.picker || this.cache.get(addr)?.expectPicker),
-      beforeReset: this.sessionResets.get(addr)?.baseline,
+      // The view clock is compared here; the core clock inside sendVerifiedAction.
+      identity: terminal?.identity, viewStatusMs: terminal?.status_ms,
+      prompt, expectPicker: Boolean(prompt?.picker || this.entryOf(addr)?.expectPicker),
+      beforeReset: this.conversation(addr)?.reset?.baseline,
     };
   }
 
@@ -1497,27 +889,26 @@ export default class AgentChat extends View {
   }
 
   promptReceipt(addr, text) {
-    const receipt = createPromptReceipt(this.cache.get(addr), text, "sent-" + (++this.sendSerial));
-    receipt.harness = this.harnessByAddress.get(addr);
-    receipt.reset = this.sessionResets.get(addr);
+    const receipt = createPromptReceipt(this.entryOf(addr), text, "sent-" + (++this.sendSerial));
+    receipt.owner = this.conversation(addr)?.capture() ?? null;
     return receipt;
   }
 
   ownsPromptReceipt(addr, receipt) {
-    const entry = this.cache.get(addr);
+    const entry = this.entryOf(addr);
     if (entry?.termParsed?.meta.sideChat) return false;
     const session = entry?.sessionId;
-    return receipt.harness === this.harnessByAddress.get(addr) && receipt.reset === this.sessionResets.get(addr) &&
+    return Boolean(this.conversation(addr)?.owns(receipt.owner)) &&
       (!receipt.sessionId || !session || receipt.sessionId === session);
   }
 
   recordSentPrompt(addr, text, cx, receipt = this.promptReceipt(addr, text)) {
     if (!this.ownsPromptReceipt(addr, receipt)) return;
-    this.pendingSlashTrack.delete(addr);
-    const cached = this.cache.get(addr);
-    const prompts = [...(this.sentByAddress.get(addr) ?? []), receipt].slice(-12);
-    this.sentByAddress.set(addr, prompts);
-    if (cached) cached.messages = withOptimisticPrompts(cached.messages, prompts, Date.now(), cached.source);
+    const conv = this.conversation(addr);
+    conv.slashTrack = null;
+    conv.receipts = [...conv.receipts, receipt].slice(-12);
+    const target = this.liveTargetOf(conv);
+    if (target) conv.entry = composeEntry(conv, target);
     if (this.currentAddress === addr) this.followLatest(cx);
     this.fastPollUntil = Date.now() + 9000;
   }
@@ -1581,35 +972,35 @@ export default class AgentChat extends View {
     this.runUserAction(cx, request, { kind: "option", index });
   }
 
-  catalogKeyFor(target, meta, agentOverride = null) {
+  catalogKeyFor(target, agentOverride = null) {
     if (!target) return "__local__::generic::";
     const machine = machineOf(target.address) ?? "__local__";
-    const agent = agentOverride ?? detectFirstClassAgent(target, meta) ?? "generic";
-    const cwd = meta?.fgCwd || target.cwd || "";
-    return JSON.stringify([machine, agent, cwd, meta?.pid ?? target.address]);
+    const agent = agentOverride ?? this.agentOf(target) ?? "generic";
+    return JSON.stringify([machine, agent, target.cwd || "", target.processId ?? target.address]);
+  }
+
+  agentOf(target) {
+    return detectFirstClassAgent(target, { fgName: target?.foregroundName, fgArgv: target?.foregroundArgv });
   }
 
   getCommandCatalog(target) {
     if (!target) {
       return { agent: "generic", items: [], disabled: true, loading: false };
     }
-    const meta = this.termMeta.get(target.address) ?? null;
-    const agent = detectFirstClassAgent(target, meta) ?? "generic";
-    if (agent === "generic" || slashCommandsDisabled(agent, meta?.fgArgv ?? target.foregroundArgv)) {
+    const agent = this.agentOf(target) ?? "generic";
+    if (agent === "generic" || slashCommandsDisabled(agent, target.foregroundArgv)) {
       return { agent, items: [], disabled: true, loading: false };
     }
-    const key = this.catalogKeyFor(target, meta, agent);
-    const cached = this.commandCatalogs.get(key);
+    const cached = this.commandCatalogs.get(this.catalogKeyFor(target, agent));
     if (cached) return { agent, items: cached.items, loading: cached.loading, unavailable: cached.unavailable };
     return { agent, items: getStaticCommands(agent), loading: discoversCommands(agent) };
   }
 
-  ensureCommandsLoaded(target, meta, agentOverride, force, cx) {
+  ensureCommandsLoaded(target, agentOverride, force, cx) {
     if (!target || checking()) return;
-    const agent = agentOverride ?? detectFirstClassAgent(target, meta) ?? "generic";
-    if (agent === "generic" || slashCommandsDisabled(agent, meta?.fgArgv ?? target.foregroundArgv)) return;
-    const cwd = meta?.fgCwd || target.cwd || "";
-    const key = this.catalogKeyFor(target, meta, agent);
+    const agent = agentOverride ?? this.agentOf(target) ?? "generic";
+    if (agent === "generic" || slashCommandsDisabled(agent, target.foregroundArgv)) return;
+    const key = this.catalogKeyFor(target, agent);
     const existing = this.commandCatalogs.get(key);
     if (!force && existing && (existing.loading || Date.now() - existing.fetchedAt < CMD_CACHE_TTL_MS)) return;
     const pending = { items: existing?.items ?? getStaticCommands(agent), loading: true, fetchedAt: 0 };
@@ -1618,7 +1009,7 @@ export default class AgentChat extends View {
       let items = pending.items;
       let unavailable = true;
       try {
-        const res = await discoverAgentCommands(target, { agent, cwd, pid: meta?.pid, argv: meta?.fgArgv });
+        const res = await discoverAgentCommands(target, { agent, cwd: target.cwd || "", pid: target.processId, argv: target.foregroundArgv });
         if (res.ok) {
           items = res.items;
           unavailable = false;
@@ -1725,7 +1116,7 @@ export default class AgentChat extends View {
       this.dismissedTrigger = null;
       this.highlightedCommand = null;
       const catalog = this.getCommandCatalog(active);
-      if (catalog.unavailable) this.ensureCommandsLoaded(active, this.termMeta.get(active.address), catalog.agent, true, cx);
+      if (catalog.unavailable) this.ensureCommandsLoaded(active, catalog.agent, true, cx);
       if (!parseSlashDraft(this.composer.value(), this.composer.selected_range())) {
         const hasDraft = Boolean(this.composer.value());
         this.composer.set_selected_range({ start: 0, end: 0 });
@@ -1786,11 +1177,10 @@ export default class AgentChat extends View {
   }
 
   slashOwnerMatches(owner, active) {
-    if (this.harnessByAddress.get(owner.addr) !== owner.harness ||
-        this.sessionResets.get(owner.addr) !== owner.reset) return false;
+    if (!this.conversation(owner.addr)?.owns(owner.token)) return false;
     if (active?.address === owner.addr && (active.app || active.program?.key) !== owner.app) return false;
     if (active?.address === owner.addr && active.processId && owner.pid !== active.processId) return false;
-    const sessionId = this.cache.get(owner.addr)?.sessionId;
+    const sessionId = this.entryOf(owner.addr)?.sessionId;
     return !owner.sessionId || !sessionId || sessionId === owner.sessionId;
   }
 
@@ -1832,7 +1222,7 @@ export default class AgentChat extends View {
       this.slashFeedback.delete(addr);
       return;
     }
-    const entry = this.cache.get(addr);
+    const entry = this.entryOf(addr);
     if (!entry) return;
     if (owner.sessionId && !entry.sessionId) return;
     if (!owner.sessionId && entry.sessionId) owner.sessionId = entry.sessionId;
@@ -1857,8 +1247,7 @@ export default class AgentChat extends View {
     const result = extractSlashOutputDelta(track.beforeRaw, raw, track.submitted, owner.agentKey);
     if (result) {
       if (track.command === "/reload" && /^Reloaded keybindings,/im.test(result)) {
-        const meta = this.termMeta.get(addr);
-        if (detectFirstClassAgent(active, meta) === "pi") this.ensureCommandsLoaded(active, meta, "pi", true, cx);
+        if (this.agentOf(active) === "pi") this.ensureCommandsLoaded(active, "pi", true, cx);
       }
       this.slashFeedback.set(addr, { addr, owner, command: track.command, text: result });
       this.pendingSlashTrack.delete(addr);
@@ -1869,12 +1258,12 @@ export default class AgentChat extends View {
   dispatchSlashCommand(item, rawText, target, rendered, cx, fromControl = false, queued = null) {
     if (!target || this.sendingTo.has(target.address)) return;
     const addr = target.address;
-    const prev = this.cache.get(addr);
+    const prev = this.entryOf(addr);
 
     const terminalText = terminalCommandText(item, rawText);
     const track = item.resetsSession ? null : {
       owner: { addr, app: target.app || target.program?.key, agentKey: rendered.agentKey, pid: rendered.pid,
-        sessionId: prev?.sessionId, harness: this.harnessByAddress.get(addr), reset: this.sessionResets.get(addr) },
+        sessionId: prev?.sessionId, token: this.conversation(addr)?.capture() },
       command: item.dispatch, submitted: terminalText, beforeRaw: null,
       anchor: prev?.sessionMessages?.at(-1)?.id,
       emptyHistory: prev?.source === "session" && prev.sessionMessages?.length === 0,
@@ -1900,10 +1289,10 @@ export default class AgentChat extends View {
       try {
         let beforeReset = prev?.rawText ?? "";
         if (item.resetsSession || track) {
-          const lines = item.mode === "interactive" && !item.resetsSession ? "0" : READ_LINES;
-          const snapshot = await hc(["read", "--json", "--lines", lines, addr]).catch(() => null);
-          if (snapshot?.code === 0) {
-            beforeReset = terminalReadText(snapshot.stdout);
+          const history = item.mode === "interactive" && !item.resetsSession ? 0 : HISTORY_LINES;
+          const snapshot = await readScreen(hc, addr, history);
+          if (snapshot.text != null) {
+            beforeReset = snapshot.text;
             if (track) track.beforeRaw = beforeReset;
           }
         }
@@ -1920,24 +1309,19 @@ export default class AgentChat extends View {
         if (!owned) return;
         if (track) this.startSlashTrack(track, cx);
         if (!fromControl) this.finishDraft(addr, submitted);
-        if (item.resetsSession) {
-          const clearedSessions = new Set(this.sessionResets.get(addr)?.clearedSessions);
-          for (const id of [prev?.sessionId, this.cache.get(addr)?.sessionId]) {
+        const conv = this.conversation(addr);
+        if (item.resetsSession && conv) {
+          const clearedSessions = new Set(conv.reset?.clearedSessions);
+          for (const id of [prev?.sessionId, conv.entry?.sessionId]) {
             if (id) clearedSessions.add(id);
           }
-          this.sessionResets.set(addr, {
+          conv.clear({
             at: startedAt,
             turn: target.turn ?? 0,
             baseline: terminalResetBaseline(beforeReset),
             clearedSessions,
           });
-          this.cache.delete(addr);
-          this.readingPositions.delete(addr);
           if (this.currentAddress === addr) this.followLatest(cx);
-          this.turnLimits.delete(addr);
-          this.sentByAddress.delete(addr);
-          this.pendingSlashTrack.delete(addr);
-          this.activeInteractiveSlash.delete(addr);
         }
       } catch (e) {
         queued?.finish(false, e);
@@ -1958,10 +1342,7 @@ export default class AgentChat extends View {
           }
         }
         cx.notify();
-        await cx.sleep(100);
-        this.refresh(cx, false);
-        await cx.sleep(450);
-        this.refresh(cx, false);
+        this.schedulePoll(cx, 100);
       }
     });
   }
@@ -2009,27 +1390,7 @@ export default class AgentChat extends View {
   }
 
   isConversationTarget(target) {
-    if (!target) return false;
-    const foreground = target.foregroundName?.split(/[\\/]/u).pop().replace(/^-|\.exe$/gi, "");
-    const native = target.program?.shell ||
-      /^(?:sh|bash|dash|ash|zsh|fish|ksh|tcsh|csh|pwsh|powershell|cmd|nu|nushell|vi|vim|nvim)$/i.test(foreground);
-    // OSC status can outlive the reporting process. Once its shell returns,
-    // an unrelated process in that pane can still carry the exact same report.
-    const reported = target.program?.agent || (!target.program && target.isAgent);
-    if (reported && target.address && target.processId != null) {
-      this.reportOwners ??= new Map();
-      const stamp = JSON.stringify([target.app, target.reportedAt]);
-      const previous = this.reportOwners.get(target.address);
-      if (native || previous?.stamp !== stamp) {
-        this.reportOwners.set(target.address, { stamp, pid: native ? null : target.processId });
-      }
-      if (native) return false;
-      if (this.reportOwners.get(target.address).pid === target.processId) return true;
-      return Boolean(detectFirstClassAgent(null, { fgName: target.foregroundName, fgArgv: target.foregroundArgv }));
-    }
-    if (native) return false;
-    return Boolean(reported || detectFirstClassAgent(target.program ? { app: target.program.key } : target,
-      { fgName: target.foregroundName, fgArgv: target.foregroundArgv }));
+    return this.conversationFilter.accepts(target);
   }
 
   rawOwner(active) {
@@ -2078,20 +1439,13 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
+  /** Binds the active pane to its conversation. True when a different harness replaced the previous one. */
   syncHarness(active) {
     if (!active) return false;
-    const addr = active.address;
-    const identity = JSON.stringify([active.app, active.program?.key, Boolean(active.isAgent), active.processId]);
-    const before = this.harnessByAddress.get(addr);
-    this.harnessByAddress.set(addr, identity);
-    if (!before || before === identity) return false;
+    const { replaced } = this.store.sync(active);
+    if (!replaced) return false;
     if (!this.launcherOverlay) this.launching = false;
-    // A CLI can exit to its shell, or another CLI can take the same pane.
-    // Invalidate its outstanding reads and controls before showing that pane.
-    for (const map of [this.cache, this.readRequests, this.termMeta, this.sessionResets, this.lastResolvedSessions,
-      this.sentByAddress, this.turnLimits, this.activeInteractiveSlash, this.pendingSlashTrack,
-      this.slashFeedback, this.sendErrors, this.seenMarkedSeq, this.readingPositions]) map.delete(addr);
-    if (this.currentAddress === addr) {
+    if (this.currentAddress === active.address) {
       this.suspendedTimeline = null;
       this.timelineAddress = null;
       this.restorePosition = null;
@@ -2105,7 +1459,6 @@ export default class AgentChat extends View {
     this.closeHistory();
     this.quoteSelection = null;
     this.findHit = null;
-    this.lastSeenSeq = null;
     return true;
   }
 
@@ -2115,8 +1468,7 @@ export default class AgentChat extends View {
 
   reviewFolder(active) {
     if (!active) return null;
-    const meta = this.termMeta.get(active.address);
-    return (meta?.signature === terminalSignature(active) && meta.fgCwd) || active.cwd;
+    return active.cwd;
   }
 
   openReview(active, cx) {
@@ -2171,7 +1523,7 @@ export default class AgentChat extends View {
 
   offerHandoff(active, entry, cx) {
     if (!active || this.resolveActiveTarget().active?.address !== active.address ||
-        this.cache.get(active.address)?.termParsed?.meta.sideChat) return;
+        this.entryOf(active.address)?.termParsed?.meta.sideChat) return;
     const text = buildHandoff({
       title: entry?.sessionTitle || targetDisplayName(active),
       provider: active.program?.name || active.app,
@@ -2211,17 +1563,16 @@ export default class AgentChat extends View {
 
   draftContextOwner(active) {
     const addr = active.address;
-    const initial = this.cache.get(addr);
+    const initial = this.entryOf(addr);
     let origin = initial?.sessionId;
     const sideChat = Boolean(initial?.termParsed?.meta?.sideChat);
-    const owner = terminalSignature(active);
-    const reset = this.sessionResets.get(addr);
+    const token = this.conversation(addr)?.capture();
     return () => {
       const current = this.resolveActiveTarget().active;
-      const entry = this.cache.get(addr);
+      const entry = this.entryOf(addr);
       origin ??= entry?.sessionId;
-      return this.currentAddress === addr && current?.address === addr && terminalSignature(current) === owner &&
-        this.sessionResets.get(addr) === reset && !this.outbox.edit &&
+      return this.currentAddress === addr && current?.address === addr && Boolean(this.conversation(addr)?.owns(token)) &&
+        harnessIdentity(current) === token.conv.identity && current.cwd === active.cwd && !this.outbox.edit &&
         Boolean(entry?.termParsed?.meta?.sideChat) === sideChat &&
         (!origin || entry?.sessionId === origin) && this.isChatShown() && !this.showLauncher(current) &&
         !this.answer && !this.waitingForChoice(current) && current.status !== "blocked";
@@ -2292,8 +1643,9 @@ export default class AgentChat extends View {
   }
 
   openHistoryChats(addr) {
-    if (this.cache.size < 2 || props()?.terminal) return [];
-    return visitedProjectChats(addr, this.cache, panes(), terminals(), spaces());
+    const entries = new Map([...this.store.byAddress].filter(([, conv]) => conv.entry).map(([key, conv]) => [key, conv.entry]));
+    if (entries.size < 2 || props()?.terminal) return [];
+    return visitedProjectChats(addr, entries, panes(), terminals(), spaces());
   }
 
   projectHistoryJump(row, cx) {
@@ -2305,7 +1657,7 @@ export default class AgentChat extends View {
       cx.notify();
       return;
     }
-    const current = this.cache.get(target.address);
+    const current = this.entryOf(target.address);
     const query = this.history.input.value();
     const generation = this.history.generation;
     const jump = { target, row, query, generation };
@@ -2321,7 +1673,7 @@ export default class AgentChat extends View {
         if (core.code !== 0 || read.code !== 0) throw new Error();
         const native = JSON.parse(core.stdout), owner = native.foreground || native;
         const lookup = current.sessionLookup;
-        const screenText = terminalReadText(read.stdout);
+        const screenText = hcReadText(read.stdout);
         const meta = parseTerminalOutput(screenText, { agentKey: lookup.agent, status: native.status?.state, statusKind: native.status?.kind }).meta;
         if (owner.pid !== current.processId || (lookup.createdMs != null && native.created_ms !== lookup.createdMs) ||
             (owner.cwd || native.cwd) !== lookup.cwd || meta.sideChat || meta.approvalKind === "auth" || !this.isConversationTarget(active) ||
@@ -2362,11 +1714,11 @@ export default class AgentChat extends View {
     this.pendingHistoryJump = null;
     if (!jump || this.currentAddress !== jump.target.address) return;
     const addr = this.currentAddress;
-    const entry = this.cache.get(addr);
+    const entry = this.entryOf(addr);
     const owner = this.openHistoryChats(addr).find(chat => chat.key === jump.target.key);
     const message = owner?.messages.find(m => m.id === jump.row.messageId);
     this.historyOpen = true;
-    this.history.open(JSON.stringify([addr, this.harnessByAddress.get(addr), entry?.sessionId]));
+    this.history.open(this.historyScope(addr, entry?.sessionId));
     this.history.input.set_value(jump.query);
     if (sessionId !== jump.target.sessionId || !message || !historyHitStillMatches(message, jump.row)) {
       this.history.projectError = "That match is no longer in the selected chat.";
@@ -2374,20 +1726,25 @@ export default class AgentChat extends View {
       return;
     }
     this.history.openedHit = jump.row;
-    const current = () => this.currentAddress === addr && this.cache.get(addr)?.sessionId === sessionId &&
-      this.cache.get(addr)?.processId === entry.processId ? this.cache.get(addr) : null;
+    const current = () => this.currentAddress === addr && this.entryOf(addr)?.sessionId === sessionId &&
+      this.entryOf(addr)?.processId === entry.processId ? this.entryOf(addr) : null;
     this.jumpToMessage(addr, message.id, jump.row, cx, current, true);
+  }
+
+  historyScope(addr, sessionId) {
+    const conv = this.conversation(addr);
+    return JSON.stringify([addr, conv?.identity, conv?.epoch, sessionId]);
   }
 
   toggleHistory(cx) {
     const { active } = this.resolveActiveTarget();
-    if (!this.isConversationTarget(active) || this.cache.get(active.address)?.termParsed?.meta.sideChat) return;
+    if (!this.isConversationTarget(active) || this.entryOf(active.address)?.termParsed?.meta.sideChat) return;
     this.launching = false;
     this.review.close();
     this.historyOpen = !this.historyOpen;
     if (this.historyOpen) {
       const addr = this.currentAddress;
-      this.history.open(JSON.stringify([addr, this.harnessByAddress.get(addr), this.cache.get(addr)?.sessionId]));
+      this.history.open(this.historyScope(addr, this.entryOf(addr)?.sessionId));
     } else {
       this.closeHistory();
       this.focusEditor();
@@ -2511,13 +1868,13 @@ export default class AgentChat extends View {
 
   renderTurnIndex(t, active, entry, cx) {
     const addr = active.address;
-    const harness = this.harnessByAddress.get(addr);
-    const reset = this.sessionResets.get(addr);
+    const token = this.conversation(addr)?.capture();
+    const harness = token ? JSON.stringify([token.conv.identity, token.epoch]) : null;
     const messages = entry?.messages;
     const currentEntry = () => {
-      const latest = this.cache.get(addr);
-      if (!entry || !latest || this.currentAddress !== addr || this.harnessByAddress.get(addr) !== harness ||
-          this.sessionResets.get(addr) !== reset || latest.sessionId !== entry.sessionId) return null;
+      const latest = this.entryOf(addr);
+      if (!entry || !latest || this.currentAddress !== addr || !this.conversation(addr)?.owns(token) ||
+          latest.sessionId !== entry.sessionId) return null;
       // PTY-only IDs are positions in a bounded screen snapshot and can be reused.
       return entry.sessionId || latest.messages === messages ? latest : null;
     };
@@ -2539,7 +1896,7 @@ export default class AgentChat extends View {
       });
     }
     return this.history.render(t, {
-      address: active.address, entry, archive, searchingSoon: Boolean(scope && this.pendingHistorySearch === scope && !archive), loading: this.loadingOlder === active.address,
+      address: active.address, entry, archive, searchingSoon: Boolean(scope && this.pendingHistorySearch === scope && !archive), loading: Boolean(this.conversation(addr)?.loadingOlder),
       openChats: this.openHistoryChats(addr),
       onProjectJump: (row, cx) => this.projectHistoryJump(row, cx),
       onClose: cx => { if (this.historyOpen && this.currentAddress === addr) this.toggleHistory(cx); },
@@ -2551,15 +1908,16 @@ export default class AgentChat extends View {
   }
 
   loadEarlier(addr, cx) {
-    if (addr !== this.currentAddress || this.loadingOlder === addr) return;
+    const conv = this.conversation(addr);
+    if (addr !== this.currentAddress || !conv || conv.loadingOlder) return;
     this.rememberReadingPosition(true);
     this.restorePosition = this.readingPositions.get(addr) ?? null;
     this.stickToBottom = false;
     this.pendingScrollBottom = false;
     this.scrollSettleGen++;
-    this.loadingOlder = addr;
-    this.turnLimits.set(addr, (this.turnLimits.get(addr) ?? 40) + 40);
-    this.refresh(cx, true);
+    conv.loadingOlder = true;
+    conv.turnLimit += 40;
+    this.sync.requestRead(conv, cx, true);
     cx.notify();
   }
 
@@ -2569,7 +1927,7 @@ export default class AgentChat extends View {
     return h_flex().id("chat-model").accessibility_label(description).tooltip(description)
       .h(24).px(8).min_w(0).max_w(compact ? 104 : 180).flex_none().items_center()
       .rounded(6).bg(t.surface).border_1().border_color(t.border)
-      .child(div().truncate().text_size(11).text_color(t.muted).child(entry.model));
+      .child(div().truncate().text_size(11).text_color(t.muted).child(modelLabel(entry.model)));
   }
 
   renderProgress(t, active, entry) {
@@ -2597,6 +1955,16 @@ export default class AgentChat extends View {
     }));
   }
 
+  renderStatusPill(t, active) {
+    const live = active.status === "working" || active.status === "blocked";
+    const elapsed = live ? elapsedLabel(active.reportedAt) : "";
+    const label = (STATUS_LABEL[active.status] ?? active.status) + (elapsed ? " · " + elapsed : "");
+    return h_flex().id("chat-status").gap(6).h(24).px(8).flex_none().items_center().rounded_full()
+      .when(live, el => el.bg(t.surface))
+      .child(this.renderStatusDot(t, active.status, 6))
+      .child(div().text_size(11.5).text_color(live ? t.foreground : t.muted).child(label));
+  }
+
   renderHeader(t, active, entry, tabPanes, activeTabId) {
     const landing = this.showLauncher(active);
     const review = active && this.review.isOpenFor(active, this.reviewFolder(active));
@@ -2621,10 +1989,11 @@ export default class AgentChat extends View {
           .when(Boolean(scope), el => el.child(div().truncate().text_size(11).text_color(t.dim).tooltip(scope).child(scope))))
         .child(h_flex().flex_none().gap(6).items_center()
           .when(!landing && !review && Boolean(entry?.model), el => el.child(this.renderModelLabel(t, entry, compact)))
-          .when(!landing && Boolean(active.status) && !compact, el => el.child(
-            h_flex().gap(5).h(24).px(6).flex_none().items_center().child(this.renderStatusDot(t, active.status, 6))
-              .child(div().text_size(11.5).text_color(t.muted).child(STATUS_LABEL[active.status] ?? active.status))))
-          .when(!landing && !review, el => el.child(button("chat-refresh", "refresh", "Refresh conversation", cx => this.refresh(cx, true))))
+          .when(!landing && Boolean(active.status) && !compact, el => el.child(this.renderStatusPill(t, active)))
+          .when(!landing && !review && Boolean(entry?.sessionId), el => el.child(button("chat-history", "search", "Search this conversation", cx => this.toggleHistory(cx), this.historyOpen)))
+          .when(!landing && Boolean(active.cwd), el => el.child(button("chat-review", "diff", review ? "Back to conversation" : "Review workspace changes",
+            cx => review ? this.review.close(cx) : this.openReview(active, cx), review)))
+          .when(!landing && !review, el => el.child(button("chat-new", "plus", "New chat in this project", cx => this.offerHandoff(active, entry, cx))))
           .when(Boolean(active && !props()?.stack), el => el.child(button("chat-open-terminal", "terminal", "Open terminal", () => this.openUnderlyingTerminal(active))))
           .when(Boolean(props()?.overlay), el => el.child(button("chat-close", "close", "Close", () => closeOverlay(props().overlay))))))
       .when(tabPanes.length > 1, el => el.child(h_flex().id("chat-splits").px(12).h(30).gap(4).items_center().overflow_x_scroll()
@@ -2654,7 +2023,7 @@ export default class AgentChat extends View {
   }
 
   renderUserBubble(t, addr, msg) {
-    const key = messageViewKey(addr, this.cache.get(addr)?.sessionId, msg.id);
+    const key = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
     const content = cachedUserMarkdown(msg, this.findHit?.key === key ? this.findHit.range : null);
     const files = Array.isArray(msg.attachments) ? msg.attachments : [];
     const count = Array.isArray(msg.attachments) ? files.length : msg.attachments || 0;
@@ -2768,7 +2137,7 @@ export default class AgentChat extends View {
   }
 
   renderSelectableMarkdown(t, addr, key, markdown, userContent) {
-    const session = this.cache.get(addr)?.sessionId;
+    const session = this.entryOf(addr)?.sessionId;
     const selection = this.quoteSelection?.key === key && this.quoteSelection.markdown === markdown
       ? this.quoteSelection : null;
     const quote = (_e, cx) => {
@@ -2780,7 +2149,7 @@ export default class AgentChat extends View {
     };
     const view = this.markdownView(t, key, markdown, userContent?.range)
       .on_selection_change((sel, cx) => {
-        if (this.currentAddress !== addr || this.cache.get(addr)?.sessionId !== session) return;
+        if (this.currentAddress !== addr || this.entryOf(addr)?.sessionId !== session) return;
         if (!sel) {
           const cleared = this.quoteSelection;
           if (cleared?.key !== key) return;
@@ -2832,7 +2201,7 @@ export default class AgentChat extends View {
 
   savedOutputOwner(target) {
     const active = this.resolveActiveTarget().active;
-    const entry = this.cache.get(target.addr);
+    const entry = this.entryOf(target.addr);
     if (this.currentAddress !== target.addr || active?.address !== target.addr || !entry?.sessionLookup ||
         entry.sessionId !== target.sessionId || entry.processId !== target.pid || entry.sessionLookup.agent !== target.agent ||
         (active.processId != null && active.processId !== target.pid)) return null;
@@ -2894,7 +2263,7 @@ export default class AgentChat extends View {
   }
 
   renderSavedOutput(t, addr, messageId, block, item, result, detailKey) {
-    const entry = this.cache.get(addr);
+    const entry = this.entryOf(addr);
     const agent = entry?.sessionLookup?.agent;
     const key = JSON.stringify([addr, agent, entry?.processId, entry?.sessionId, messageId, block, item, result.ref]);
     const target = { addr, agent, pid: entry?.processId, sessionId: entry?.sessionId, messageId, block, item,
@@ -2939,19 +2308,19 @@ export default class AgentChat extends View {
     const open = this.expandedActivities.has(key);
     const summary = summarizeActivities(items);
 
+    // A work log row, not a card: prose stays the primary content of the turn.
     return v_flex()
       .w_full()
-      .rounded(10)
-      .bg(t.surface)
-      .border_1()
-      .border_color(t.border)
+      .rounded(8)
+      .when(open, el => el.bg(t.surface))
       .overflow_hidden()
       .child(
         actionButton(t, `act-toggle-${addr}-${msgId}-b${blockIdx}`, `${open ? "Collapse" : "Expand"} · ${summary}`)
           .w_full()
-          .px(11)
-          .py(7)
+          .px(8)
+          .py(4)
           .gap(7)
+          .rounded(8)
           .items_center()
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
@@ -2971,10 +2340,8 @@ export default class AgentChat extends View {
             .w_full()
             .px(12)
             .pb(10)
-            .pt(6)
+            .pt(4)
             .gap(6)
-            .border_t(1)
-            .border_color(t.border)
             .children(
               items.map((act, idx) => {
                 const detailKey = `${key}:i${idx}`;
@@ -3075,10 +2442,11 @@ export default class AgentChat extends View {
 
   renderAssistantTurn(t, active, msg) {
     const addr = active.address;
-    const rowKey = messageViewKey(addr, this.cache.get(addr)?.sessionId, msg.id);
+    const rowKey = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
     const label = active.program?.name || "Assistant";
     const blocks = msg.blocks ?? [];
     const copyText = assistantCopyText(msg);
+    const worked = this.turnDurations?.get(msg.id) ?? null;
 
     return h_flex()
       .id(`row-${addr}-${msg.id}`)
@@ -3124,15 +2492,6 @@ export default class AgentChat extends View {
                     .child(`· ${msg.model}`)
                 )
               )
-              .when(Boolean(copyText), (el) => el.child(this.renderCopy(t, addr, msg, copyText)))
-              .when(Boolean(msg.duration), (el) =>
-                el.child(
-                  div()
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .child(`· ${msg.duration}`)
-                )
-              )
           )
           .when(this.findHit?.rowKey === rowKey && this.findHit.literal && historyHitStillMatches(msg, this.findHit.hit),
             row => row.child(this.renderMatchExcerpt(t)))
@@ -3174,11 +2533,14 @@ export default class AgentChat extends View {
                 );
             })
           )
+          .when(Boolean(worked || copyText), col => col.child(h_flex().pl(30).h(22).gap(8).items_center()
+            .when(Boolean(worked), row => row.child(div().text_size(11).text_color(t.dim).child("Worked for " + worked)))
+            .when(Boolean(copyText), row => row.child(this.renderCopy(t, addr, msg, copyText)))))
       );
   }
 
   renderBlockedCard(t, active, approvalLines, approvalKind, pending = false) {
-    const approvalContext = this.cache.get(active.address)?.termParsed?.meta.approvalContext;
+    const approvalContext = this.entryOf(active.address)?.termParsed?.meta.approvalContext;
     const request = this.actionSnapshot(active, { approvalLines, approvalKind, approvalContext });
     const native = hasAnswerField(request?.prompt) || ["codex-decision", "codex-question", "opencode-permission", "pi-input"].includes(approvalKind);
     const controls = active.status === "blocked" || native ? requestControls(approvalKind, approvalLines) : [];
@@ -3468,7 +2830,7 @@ export default class AgentChat extends View {
 
   dismissPicker(active, cx) {
     if (!active) return false;
-    const entry = this.cache.get(active.address) ?? null;
+    const entry = this.entryOf(active.address) ?? null;
     const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
     const key = promptDismissKey(prompt, active.status);
     if (!key) return false;
@@ -3652,6 +3014,18 @@ export default class AgentChat extends View {
       );
   }
 
+  renderEmptyState(t, active, entry) {
+    const reading = entry.pendingHistory || (!entry.sessionId && this.conversation(active.address)?.lane.running);
+    const name = active.program?.name || "the agent";
+    return v_flex().id("chat-empty").w_full().pt(64).gap(10).items_center()
+      .child(h_flex().size(40).items_center().justify_center().rounded(12).bg(t.surface)
+        .child(programIcon(active.program, 20, t.foreground)))
+      .child(div().text_size(15).font_semibold().text_color(t.foreground)
+        .child(reading ? "Reading the conversation…" : "Start a conversation with " + name))
+      .when(!reading, col => col.child(div().text_size(12).text_color(t.dim)
+        .child("Ctrl+Enter sends · / opens commands · drop files to reference them")));
+  }
+
   renderMessages(t, active, entry) {
     const messages = entry?.messages ?? [];
     const checkingRequest = pendingBlockedRequest(active, entry);
@@ -3663,7 +3037,7 @@ export default class AgentChat extends View {
 
 
     if (entry?.hasEarlier) {
-      const loading = this.loadingOlder === active.address;
+      const loading = Boolean(this.conversation(active.address)?.loadingOlder);
       rows.push(h_flex().id("history-previous-page").h(28).justify_center().items_center()
         .child(actionButton(t, "chat-load-earlier", loading ? "Loading earlier messages" : "Load earlier messages").disabled(loading)
           .px(12).py(4).rounded(6).text_size(12).text_color(t.muted)
@@ -3672,12 +3046,16 @@ export default class AgentChat extends View {
           .child(loading ? "Loading earlier messages…" : "Load earlier messages")));
     }
 
+    this.turnDurations = turnDurations(messages, active.status === "working");
     for (const msg of messages) {
       if (msg.role === "user") {
         rows.push(this.renderUserBubble(t, active.address, msg));
       } else {
         rows.push(this.renderAssistantTurn(t, active, msg));
       }
+    }
+    if (!messages.length && entry && active.status !== "working" && !picker && !approvalLines.length) {
+      rows.push(this.renderEmptyState(t, active, entry));
     }
 
     if (!checkingRequest && active.status === "working" && termMeta && entry.termParsed.messages?.length && !picker && !approvalLines.length) {
@@ -3745,7 +3123,7 @@ export default class AgentChat extends View {
     this.lastRowCount = rows.length;
 
     const scroll = this.scroll;
-    if (this.restorePosition && entry && this.loadingOlder !== active.address) {
+    if (this.restorePosition && entry && !this.conversation(active.address)?.loadingOlder) {
       const anchor = this.restorePosition;
       this.restorePosition = null;
       const index = anchor.sessionId === entry.sessionId ? messages.findIndex(m => m.id === anchor.messageId) : -1;
@@ -3874,13 +3252,20 @@ export default class AgentChat extends View {
               h_flex()
                 .px(12)
                 .py(7)
+                .gap(10)
+                .items_center()
                 .rounded(10)
                 .bg(t.surface)
                 .border_1()
                 .border_color(t.blocked)
                 .text_size(12)
                 .text_color(t.blocked)
-                .child(errText)
+                .child(div().flex_1().min_w(0).child(errText))
+                // Reading recovers by itself; Retry asks for the full transcript now.
+                .when(!this.sendErrors.get(active?.address), row => row.child(
+                  actionButton(t, "chat-retry-read", "Read the conversation again").flex_none().px(8).py(2).rounded(6)
+                    .text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover))
+                    .on_click((_e, cx) => this.refresh(cx, true)).child("Retry")))
             )
           )
           .when(Boolean(fbCard), (el) => el.child(fbCard))
@@ -4028,16 +3413,6 @@ export default class AgentChat extends View {
                               .on_click((_e, cx) => this.toggleSlashPalette(active, cx))
                               .child(icon("slash", 13, paletteVisible ? t.accent : t.muted))
                           ))
-                          .child(
-                            div()
-                              .px(8)
-                              .py(2)
-                              .rounded_full()
-                              .bg(t.raised)
-                              .text_size(11)
-                              .text_color(t.muted)
-                              .child(active.address)
-                          )
                       )
                       .when(Boolean(contextBadge), (el) =>
                         el.child(
@@ -4159,15 +3534,12 @@ export default class AgentChat extends View {
       if (nextAddr !== this.currentAddress || harnessChanged) {
         this.switchTarget(nextAddr, cx);
         if (nextAddr && !checking()) {
-          if (this.cache.has(nextAddr)) {
-            this.scheduleScrollSettle(cx, nextAddr);
-          }
-          this.refresh(cx, !harnessChanged && this.cache.get(nextAddr)?.source === "session" ? false : true);
+          if (this.entryOf(nextAddr)) this.scheduleScrollSettle(cx, nextAddr);
+          this.refresh(cx, false);
         }
       }
 
       if (!this.isConversationTarget(active) && !this.launching) {
-        this.stopSessionWatch();
         const p = props();
         if (p?.overlay && !checking() && !this.closingForShell) {
           this.closingForShell = true;
@@ -4183,23 +3555,20 @@ export default class AgentChat extends View {
       }
 
       if (this.isChatShown()) {
-        this.schedulePoll(cx);
-        if (this.paused) {
+        // A status report changes the screen first; read it without waiting for the next tick.
+        const statusChanged = active.seq && active.seq !== this.lastSeenSeq;
+        this.lastSeenSeq = active.seq;
+        if (this.paused || statusChanged) {
           this.paused = false;
           this.refresh(cx, false);
+          const conv = this.conversation(active.address);
+          if (conv) this.sync.resume(conv, cx);
         }
-      } else {
-        this.stopSessionWatch();
+        this.schedulePoll(cx);
       }
 
-      if (active && active.seq && active.seq !== this.lastSeenSeq && !checking()) {
-        this.lastSeenSeq = active.seq;
-        this.refresh(cx, false);
-      }
-
-      const entry = active ? this.cache.get(active.address) ?? null : null;
+      const entry = active ? this.entryOf(active.address) ?? null : null;
       this.syncAnswer(active, entry);
-      if (this.isChatShown() && entry?.sessionDir) this.syncSessionWatch(active, entry, cx);
       const overlay = props()?.overlay;
       const landing = this.showLauncher(active);
       if (this.review.context && !this.review.context.available()) this.review.close();

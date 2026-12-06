@@ -32,8 +32,8 @@ function harness() {
   const active = { address, status: "working", app: "codex", turn: 1 };
   const view = {
     currentAddress: address,
-    termMeta: new Map([[address, { pid: 42 }]]),
-    cache: new Map([[address, { sessionId: "thread" }]]),
+    entries: new Map([[address, { sessionId: "thread" }]]),
+    entryOf(addr) { return this.entries.get(addr) ?? null; },
     sendingTo: new Set(), sendErrors: new Map(),
     isConversationTarget: target => target?.app === "codex",
     resolveActiveTarget: () => ({ active }),
@@ -57,7 +57,7 @@ function harness() {
   h.queue = new QueueDelivery(view, state);
   h.poll = () => {
     h.queue.observe(active);
-    h.queue.advance(active, cx, false, view.cache.get(address)?.sessionId);
+    h.queue.advance(active, cx, false, view.entryOf(address)?.sessionId);
   };
   return h;
 }
@@ -419,7 +419,7 @@ test("manual queue recovery on error retains the item if a new prompt, process, 
     if (changed === "permission") h.report.status = { state: "blocked", kind: "permission", app: "codex" };
     if (changed === "new process") h.report.foreground.pid++;
     if (changed === "no report") h.report.status = null;
-    if (changed === "new session") h.view.cache.get(h.address).sessionId = "different";
+    if (changed === "new session") h.view.entries.get(h.address).sessionId = "different";
     h.queue.advance(h.active, h.cx, true, "thread");
     await Promise.all(h.tasks);
     assert.equal(h.calls.filter(args => args[0] === "send").length, 0, changed);

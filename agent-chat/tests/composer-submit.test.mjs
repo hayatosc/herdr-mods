@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { loadNativeView } from "./native-view.mjs";
+import { loadNativeView, seed } from "./native-view.mjs";
 import test from "node:test";
 import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
 import { QueueDelivery } from "../mods/agent-chat/chat/queue-delivery.js";
@@ -190,6 +190,7 @@ test("pasting a clipboard image explains file intake without changing the draft 
     assert.throws(() => view.init({}, { focus_handle() {}, bind_keys() { throw new Error("inputs ready"); } }), /inputs ready/);
   } finally { delete globalThis.localStorage; }
   view.currentAddress = active.address;
+  seed(view, active);
   view.resolveActiveTarget = () => ({ active });
   view.waitingForChoice = () => false;
   view.composer.set_value = () => assert.fail("pasting non-text changed the draft");
@@ -236,17 +237,17 @@ test("an asynchronous send snapshots the literal multiline prompt and leaves lat
 test("a late send result cannot add a bubble to a replacement conversation on the same terminal", () => {
   const view = new AgentChat();
   const addr = "host/t1";
-  Object.assign(view, {
-    currentAddress: addr, sendSerial: 0, sentByAddress: new Map(), sessionResets: new Map(),
-    harnessByAddress: new Map([[addr, "codex:42"]]),
-    cache: new Map([[addr, { sessionId: "A", source: "session", messages: [], sessionMessages: [] }]]),
-  });
+  view.currentAddress = addr;
+  view.sendSerial = 0;
+  const conv = seed(view, { address: addr, app: "codex", processId: 42 },
+    { sessionId: "A", source: "session", messages: [], sessionMessages: [] });
   const receipt = view.promptReceipt(addr, "continue");
-  view.cache.get(addr).sessionId = "B";
+  conv.entry.sessionId = "B";
   view.recordSentPrompt(addr, "continue", {}, receipt);
-  assert.equal(view.sentByAddress.has(addr), false);
-  view.cache.delete(addr);
-  view.harnessByAddress.set(addr, "pi:97");
+  assert.deepEqual(conv.receipts, []);
+  conv.entry.sessionId = "A";
+  assert.equal(view.ownsPromptReceipt(addr, receipt), true);
+  seed(view, { address: addr, app: "pi", processId: 97 }, { sessionId: "A", source: "session", messages: [], sessionMessages: [] });
   assert.equal(view.ownsPromptReceipt(addr, receipt), false);
 });
 
@@ -258,11 +259,11 @@ test("a model option clicked before the opening command finishes is checked once
   const commands = [];
   const tasks = [];
   const cx = { notify() {}, sleep() {}, timer: { after() {} }, spawn(f) { tasks.push(f); } };
+  seed(view, target);
   Object.assign(view, {
-    resolveActiveTarget: () => ({active: target}), harnessByAddress: new Map(), sessionResets: new Map(),
-    currentAddress: "t1", activeInteractiveSlash: new Map(), pendingSlashTrack: new Map(), cache: new Map(), sendingTo: new Set(),
-    sendErrors: new Map(), slashFeedback: new Map(), composer: { value: () => "unsent draft" },
-    refresh() {}, isChatShown: () => true, verifiedAction: async (snapshot, action) => {
+    resolveActiveTarget: () => ({active: target}),
+    currentAddress: "t1", composer: { value: () => "unsent draft" },
+    schedulePoll() {}, refresh() {}, isChatShown: () => true, verifiedAction: async (snapshot, action) => {
       commands.push([snapshot, action]);
       return { code: 0 };
     },
@@ -284,11 +285,10 @@ function commandView() {
   const tasks = [], timers = [];
   const cx = { notify() {}, sleep() {}, spawn(task) { tasks.push(task); }, timer: { after(ms, run) { timers.push({ ms, run }); } } };
   const view = new AgentChat();
+  seed(view, active, entry);
   Object.assign(view, {
-    currentAddress: active.address, composer: input("/status"), cache: new Map([[active.address, entry]]),
-    sendingTo: new Set(), slashFeedback: new Map(), pendingSlashTrack: new Map(), activeInteractiveSlash: new Map(),
-    sessionResets: new Map(), harnessByAddress: new Map([[active.address, "opencode:42"]]), sendErrors: new Map(),
-    resolveActiveTarget: () => ({ active }), refresh() {}, finishDraft() {}, isChatShown: () => true,
+    currentAddress: active.address, composer: input("/status"),
+    resolveActiveTarget: () => ({ active }), schedulePoll() {}, finishDraft() {}, isChatShown: () => true,
   });
   return { active, entry, tasks, timers, cx, view, dispatch: () =>
     view.dispatchSlashCommand({ mode: "immediate", dispatch: "/status" }, "/status", active, { ...active, pid: 42 }, cx) };
@@ -414,12 +414,11 @@ test("a cold Pi catalog holds possible extension commands and leaves paths and o
 
 test("failed discovery keeps the prior catalog, finishes loading and allows retry from the command menu", async () => {
   const { view, active, cx, tasks } = commandView();
-  const meta = { pid: active.processId, fgCwd: "/project" };
-  view.termMeta = new Map([[active.address, meta]]);
+  active.cwd = "/project";
   const old = [{ dispatch: "/custom", category: "custom", mode: "interactive" },
     { dispatch: "/known-skill", category: "skill", mode: "prompt" }];
-  view.commandCatalogs = new Map([[view.catalogKeyFor(active, meta, "opencode"), { items: old }]]);
-  view.ensureCommandsLoaded(active, meta, "opencode", true, cx);
+  view.commandCatalogs = new Map([[view.catalogKeyFor(active, "opencode"), { items: old }]]);
+  view.ensureCommandsLoaded(active, "opencode", true, cx);
   const queue = new QueueDelivery(view, new ComposerState());
   assert.equal(view.getCommandCatalog(active).loading, true);
   assert.equal(queue.commandFor(active, "/known-skill example"), null);
@@ -476,9 +475,7 @@ test("confirmed Pi reload output invalidates command discovery only once", async
   const reload = "Reloaded keybindings, extensions, skills, prompts, themes, and context files";
   globalThis.testSlashRead = async () => ({ code: 0, stdout: JSON.stringify({ text: screen }) });
   t.after(() => { delete globalThis.testSlashRead; });
-  active.app = "pi";
-  const meta = { pid: 42, fgName: "pi", fgArgv: ["pi"] };
-  view.termMeta = new Map([[active.address, meta]]);
+  Object.assign(active, { app: "pi", foregroundName: "pi", foregroundArgv: ["pi"] });
   view.verifiedAction = async () => ({ code: 0 });
   const discoveries = [];
   view.ensureCommandsLoaded = (...args) => discoveries.push(args);
@@ -490,52 +487,47 @@ test("confirmed Pi reload output invalidates command discovery only once", async
   assert.equal(discoveries.length, 0);
   view.observeSlashResult(track, active, screen + "\n" + reload, cx);
   view.observeSlashResult(track, active, screen + "\n" + reload, cx);
-  assert.deepEqual(discoveries, [[active, meta, "pi", true, cx]]);
+  assert.deepEqual(discoveries, [[active, "pi", true, cx]]);
   assert.equal(view.slashFeedback.get(active.address).text, reload);
 });
 
-test("a live Codex side chat detaches the parent history, search, handoff and queued follow-ups", async t => {
-  const { active, entry, tasks, cx, view } = commandView();
+test("a live Codex side chat detaches the parent history, search, handoff and queued follow-ups", async () => {
+  const { active, entry, cx, view } = commandView();
   Object.assign(active, { app: "codex", status: "idle", turn: 4 });
   const side = "› Ask a follow-up question\n← for agents · ? for shortcuts · Side from main thread · ^/ to switch · ^c to close";
   entry.sessionMessages = [{ role: "assistant", text: "Parent conversation" }];
   entry.messages = entry.sessionMessages;
-  const reads = [];
-  globalThis.testSlashRead = async args => {
-    reads.push(args);
-    return { code: 0, stdout: JSON.stringify({ text: args.includes("0") ? side : "Parent conversation\n" + side }) };
-  };
-  t.after(() => { delete globalThis.testSlashRead; });
+  const conv = seed(view, active, entry);
+  conv.session = { id: entry.sessionId, messages: entry.messages, raw: {} };
+  const receipt = view.promptReceipt(active.address, "late follow-up");
   let paused = 0;
   Object.assign(view, {
-    historyOpen: true, historyArchive: { messages: entry.messages }, outbox: { pause() { paused++; } },
-    readRequests: new Map(), sentByAddress: new Map(), ensureTermMeta: async () => ({ pid: active.processId }),
+    historyOpen: true, historyArchive: { messages: entry.messages }, outbox: { pause() { paused++; }, advance() {} },
     ensureCommandsLoaded() { assert.fail("looked up a command in the parent session"); },
-    refresh: AgentChat.prototype.refresh,
+    conversationChanged() {},
   });
-  view.refresh(cx, true);
-  await tasks.shift()(cx);
-  const showing = view.cache.get(active.address);
+  view.sync.applyScreen(conv, active, { text: "Parent conversation\n" + side }, { text: side }, cx);
+  const showing = view.entryOf(active.address);
   assert.equal(showing?.termParsed?.meta?.sideChat, true);
   assert.equal(showing.sessionId, null);
-  const lateReceipt = { harness: view.harnessByAddress.get(active.address), reset: undefined, sessionId: entry.sessionId };
-  assert.equal(view.ownsPromptReceipt(active.address, lateReceipt), false);
+  assert.equal(view.ownsPromptReceipt(active.address, receipt), false);
   assert.deepEqual(showing.messages, []);
-  assert.equal(showing.rawText, side);
   assert.equal(view.historyArchive, null);
   assert.equal(paused, 1);
   assert.equal(view.waitingForChoice(active), true);
   view.toggleHistory(cx);
   assert.equal(view.historyOpen, false);
+  let handoff = 0;
+  view.openNewChat = () => handoff++;
   view.offerHandoff(active, entry, cx);
-  assert.equal(reads.length, 2);
+  assert.equal(handoff, 0);
 });
 
 test("a remote Pi /model result is confirmed from its current footer without waiting for session history", () => {
   const { active, view, cx } = commandView();
   active.app = "pi";
   const addr = active.address;
-  const owner = { addr, app: "pi", pid: active.processId, harness: view.harnessByAddress.get(addr), agentKey: "pi" };
+  const owner = { addr, app: "pi", pid: active.processId, token: view.conversation(addr).capture(), agentKey: "pi" };
   const track = { owner, command: "/model", submitted: "/model openai-codex/astra" };
   view.pendingSlashTrack.set(addr, track);
   const screen = ["The assistant mentioned openai-codex/astra.", "────────────────", "  2 active agents · ↓/← to inspect",
@@ -590,7 +582,7 @@ test("a typed Pi effort alias confirms only the requested level on the live stat
   const { view, active, cx } = commandView();
   active.app = "pi";
   const addr = active.address;
-  const owner = { addr, app: "pi", pid: active.processId, harness: view.harnessByAddress.get(addr), agentKey: "pi" };
+  const owner = { addr, app: "pi", pid: active.processId, token: view.conversation(addr).capture(), agentKey: "pi" };
   const track = { owner, command: "/effort", submitted: "/thinking high" };
   view.pendingSlashTrack.set(addr, track);
   const screen = ["> /thinking high", "────────────────", "  1 active agent · ↓/← to inspect",

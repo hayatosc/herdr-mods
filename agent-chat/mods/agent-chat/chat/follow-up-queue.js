@@ -44,11 +44,11 @@ export class FollowUpQueue extends QueueDelivery {
     const request = command?.dispatch ? this.view.actionSnapshot(active) : null;
     const title = this.pending ? "Sending…" : command?.loading ? "Reading agent commands…" : command ? "Review queued command" : armed ? "Queued for next turn" :
       deliveryUnconfirmed ? "Queue paused · check delivery" : failedTurn ? "Queue paused after an error" : "Queue paused";
-    const session = this.view.cache.get(addr)?.sessionId;
+    const session = this.view.entryOf(addr)?.sessionId;
     const here = () => {
       const current = this.view.resolveActiveTarget().active;
       return this.view.currentAddress === addr && current?.address === addr && current.app === active.app &&
-        current.processId === active.processId && this.view.cache.get(addr)?.sessionId === session;
+        current.processId === active.processId && this.view.entryOf(addr)?.sessionId === session;
     };
     const edit = this.edit;
     return v_flex().w_full().min_w(0).rounded(10).border_1().border_color(t.border).bg(t.surface)

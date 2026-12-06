@@ -3,9 +3,7 @@ import { register } from "node:module";
 const moduleUrl = source => "data:text/javascript," + encodeURIComponent(source);
 
 export async function loadNativeView(host) {
-  if (!/\bwatchFolder\b/.test(host)) {
-    host += "\nexport const watchFolder = () => { let done; const p = new Promise(r => { done = r; }); p.cancel = () => done([]); return p; };";
-  }
+  if (!/\bterminalRows\b/.test(host)) host += "\nexport const terminalRows = (...args) => globalThis.fixture?.terminalRows?.(...args) ?? null;";
   host += "\nexport const Button = { new: id => { globalThis.testNativeButtons?.add(id); return h_flex().id(id); } };";
   host += "\nexport const shared = key => globalThis.testSharedState?.get(key) ?? null, setShared = (key, value) => globalThis.testSharedState?.set(key, value);";
   register(moduleUrl(`
@@ -15,4 +13,18 @@ export async function loadNativeView(host) {
     }
   `));
   return (await import("../mods/agent-chat/main.js")).default;
+}
+
+/** Binds `target` to a conversation in `view` and gives it `entry` as its current state. */
+export function seed(view, target, entry = null, fields = {}) {
+  const { conv } = view.store.sync(typeof target === "string" ? { address: target } : target);
+  if (entry) conv.entry = entry;
+  return Object.assign(conv, fields);
+}
+
+/** Replaces the current state of the conversation at `address`, creating one when absent. */
+export function setEntry(view, address, entry) {
+  const conv = view.store.get(address) ?? view.store.sync({ address }).conv;
+  conv.entry = entry;
+  return conv;
 }

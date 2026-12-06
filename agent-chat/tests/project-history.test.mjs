@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { indexProjectHistory, visitedProjectChats } from "../mods/agent-chat/history/history-index.js";
-import { loadNativeView } from "./native-view.mjs";
+import { loadNativeView, setEntry } from "./native-view.mjs";
 
 const Chat = await loadNativeView(`
   export class View {}
@@ -77,15 +77,16 @@ test("a selected project hit verifies the native session before focusing, then r
         return { code: 0, stdout: JSON.stringify({ ok: true, sessionId: stale === "remote session" ? "elsewhere" : entry.sessionId,
           worktreeRoot: "/repo", messages: stale === "changed text" ? [{ role: "user", id: "u-0", text: "uncorrelated" }] : entry.messages }) };
       } };
-    const view = Object.assign(new Chat(), { cache: f.cache, currentAddress: source, historyOpen: true,
-      harnessByAddress: new Map(), expandedActivities: new Set(), expandedDetails: new Set(), scrollSettleGen: 0,
+    const view = Object.assign(new Chat(), { currentAddress: source, historyOpen: true,
+      expandedActivities: new Set(), expandedDetails: new Set(), scrollSettleGen: 0,
       history: { project: true, close() { this.project = false; }, open() { this.project = false; }, input: { value: () => "match", set_value() {}, focus() {} } },
       rememberReadingPosition() {}, saveCurrentDraft() {}, outbox: { pause() {} }, review: { close() {} },
       launcher: { leaveHandoff() {} }, draftStore: { draft: () => null }, composer: { set_value() {} },
-      rowHeights: new Map(), readingPositions: new Map(),
+      rowHeights: new Map(),
       buildTargetRecord: address => ({ address, app: "claude", processId: entry.processId }),
       resolveActiveTarget: () => ({ active: { address: view.currentAddress } }), isConversationTarget: () => true,
       scroll: { scroll_to_item: n => scrolled.push(n) } });
+    for (const [address, cached] of f.cache) setEntry(view, address, cached);
     const row = indexProjectHistory(f.list(), "match").page(0).rows.find(hit => hit.chatAddress === target);
     view.projectHistoryJump(row, cx);
     await Promise.all(tasks);

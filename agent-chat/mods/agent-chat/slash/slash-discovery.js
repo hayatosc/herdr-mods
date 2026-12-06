@@ -1,5 +1,5 @@
 import { discoversCommands, getStaticCommands, slashCommandsDisabled } from "./slash-catalog.js";
-import { piResourceArgs } from "../launch/launch-options.js";
+import { piResourceArgs } from "../agents/launch-options.js";
 import { pythonHelper } from "../agents/python-helper.js";
 
 export const DISCOVERY_PY = String.raw`import fnmatch, glob, json, os, re, sys

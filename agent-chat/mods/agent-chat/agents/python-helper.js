@@ -254,28 +254,28 @@ export function pythonHelper(name, source, timeout) {
     }
   }
 
-  async function execute(machine, digest, payload) {
+  async function execute(machine, digest, payload, runTimeout) {
     const request = JSON.stringify(payload);
     const args = ["-c", RUN_PY, "run", key, digest, request];
-    if (commandUnits(args) <= TRANSPORT_BUDGET) return python(machine, args, timeout);
+    if (commandUnits(args) <= TRANSPORT_BUDGET) return python(machine, args, runTimeout);
 
     const parts = uploadChunks(request, key);
     const token = await step(machine, "begin", "partial", parts[0]);
     try {
       for (const part of parts.slice(1)) await step(machine, "append", token, part);
-      return await python(machine, ["-c", RUN_PY, "run-file", key, digest, token], timeout);
+      return await python(machine, ["-c", RUN_PY, "run-file", key, digest, token], runTimeout);
     } finally {
       await step(machine, "discard", token).catch(() => {});
     }
   }
 
-  return async (payload, machine = null) => {
+  return async (payload, machine = null, runTimeout = timeout) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!installs.has(machine)) installs.set(machine, install(machine));
       const ready = installs.get(machine);
       try {
         const digest = await ready;
-        const result = await execute(machine, digest, payload);
+        const result = await execute(machine, digest, payload, runTimeout);
         if (result.code !== 75 || attempt === 1) return result;
       } catch (e) {
         if (installs.get(machine) === ready) installs.delete(machine);

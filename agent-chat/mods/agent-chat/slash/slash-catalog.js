@@ -1,5 +1,5 @@
 import { nativeCommandItems } from "./slash-native.js";
-import { launchSessionOptions } from "../launch/launch-options.js";
+import { launchSessionOptions } from "../agents/launch-options.js";
 
 export const AGENT_LABELS = {
   claude: "Claude Code",

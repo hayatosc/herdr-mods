@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { launchSessionOptions } from "../mods/agent-chat/launch/launch-options.js";
+import { launchSessionOptions } from "../mods/agent-chat/agents/launch-options.js";
 
 test("Codex resume is the first subcommand, including after global options", () => {
   for (const args of [
@@ -61,7 +61,7 @@ test("Copilot scopes legacy profiles and exact session selectors to local launch
 });
 
 test("Pi command discovery forwards only resource switches before the literal prompt", async () => {
-  const { piResourceArgs } = await import("../mods/agent-chat/launch/launch-options.js");
+  const { piResourceArgs } = await import("../mods/agent-chat/agents/launch-options.js");
   assert.deepEqual(piResourceArgs(["node", "pi.js", "--system-prompt", "-ns", "--api-key", "private-token",
     "-na", "--skill=one.md", "--prompt-template", "two.md", "-e", "three.ts", "--", "--no-extensions"]),
     ["-na", "--skill", "one.md", "--prompt-template", "two.md", "-e", "three.ts"]);
