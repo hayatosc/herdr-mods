@@ -18,7 +18,6 @@ const Chat = await loadNativeView(`
 `);
 const { ConversationSync } = await import("../mods/agent-chat/core/sync.js");
 const { Conversation, mergeSessionMessages, visibleControlsChanged } = await import("../mods/agent-chat/core/conversation.js");
-const { viewFingerprint, screenUnchanged } = await import("../mods/agent-chat/core/screen.js");
 
 // Speaks the helper's upload protocol and answers each `run` with `respond(payload)`.
 function python(respond) {
@@ -43,13 +42,13 @@ function python(respond) {
   };
 }
 
-function harness(target, { visible = () => true } = {}) {
+function harness(target, { visible = () => true, readTextFile } = {}) {
   const conv = new Conversation(target);
   const changes = [];
   const sync = new ConversationSync({ terminalRows: (...args) => globalThis.fixture.terminalRows?.(...args) ?? null,
-    hc: args => globalThis.fixture.hc(args) }, {
+    hc: args => globalThis.fixture.hc(args), readTextFile }, {
     target: c => (c.alive ? target : null), visible,
-    changed: (_c, _cx, kind) => changes.push(kind), screenObserved() {}, sessionObserved() {},
+    changed: (_c, _cx, kind) => changes.push(kind),
   });
   const tasks = [];
   const cx = { spawn: fn => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
@@ -126,8 +125,26 @@ test("a delta read keeps the identity of unchanged rows", () => {
   assert.strictEqual(merged[0], m0);
   assert.strictEqual(merged[1], m1);
   assert.strictEqual(merged[2], updated);
-  assert.deepEqual(mergeSessionMessages({ id: "s", rev: "r0", messages: [m0] },
-    { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, messages: [updated] }, "r1"), [updated]);
+  // Rows read against another revision are not merged into a partial transcript.
+  assert.equal(mergeSessionMessages({ id: "s", rev: "r0", messages: [m0] },
+    { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, messages: [updated] }, "r1"), null);
+});
+
+test("a delta of the running turn carries only its new blocks", () => {
+  const first = { kind: "markdown", text: "Plan" }, tool = { kind: "activities", items: [{ kind: "tool", title: "Read" }] };
+  const m0 = { id: "u-0", role: "user", text: "Go" };
+  const turn = { id: "a-1", role: "assistant", duration: null, blocks: [first, tool] };
+  const previous = { id: "s", rev: "r1", messages: [m0, turn] };
+  const grown = { kind: "markdown", text: "Done" };
+  const merged = mergeSessionMessages(previous, { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, keepBlocks: 2,
+    messages: [{ id: "a-1", role: "assistant", duration: 3, blocks: [grown] }] }, "r1");
+  assert.strictEqual(merged[0], m0);
+  assert.deepEqual(merged[1], { id: "a-1", role: "assistant", duration: 3, blocks: [first, tool, grown] });
+  assert.strictEqual(merged[1].blocks[1], tool);
+  for (const bad of [{ keepBlocks: 3 }, { keepBlocks: 0 }, { keepBlocks: 1, id: "a-2" }]) {
+    assert.equal(mergeSessionMessages(previous, { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, keepBlocks: bad.keepBlocks,
+      messages: [{ id: bad.id ?? "a-1", role: "assistant", blocks: [] }] }, "r1"), null);
+  }
 });
 
 test("a streaming Pi keeps its confirmed transcript while its log does not name the session yet", async () => {
@@ -149,31 +166,47 @@ test("a streaming Pi keeps its confirmed transcript while its log does not name 
   assert.equal(conv.entry.source, "terminal");
 });
 
-test("an idle view whose rows did not change skips the screen read, and a working agent always reads", async () => {
+test("the attached view is the screen: it applies synchronously and only a changed view is parsed again", () => {
   const target = { address: "t1", app: "claude", status: "idle", processId: 42, rows: 2 };
-  const { conv, sync, tasks, cx } = harness(target, { visible: () => false });
+  const { conv, sync, changes, tasks, cx } = harness(target, { visible: () => false });
   conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
-  let rows = ["Ready", ""];
+  let rows = [["Ready", false], ["", false]];
   const reads = [];
   globalThis.fixture = {
-    terminalRows: (_addr, from, count) => ({ total: 2, rows: rows.slice(from, from + count).map(text => ({ cells: [{ text }], wrapped: false })) }),
-    hc: async args => { reads.push(args); return { code: 0, stdout: JSON.stringify({ text: rows.join("\n") }) }; },
+    terminalRows: (_addr, from, count) => ({ total: rows.length, rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map(text => ({ text })), wrapped })) }),
+    hc: async args => { reads.push(args); return { code: 0, stdout: JSON.stringify({ text: "Ready" }) }; },
     exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
   };
   sync.pollScreen(conv, target, cx);
-  await Promise.all(tasks);
+  assert.equal(conv.screen.rawText, "Ready");
+  const parsed = conv.screen.parsed;
   sync.pollScreen(conv, target, cx);
-  assert.equal(reads.length, 1);
-  rows = ["Ready", "> typed"];
+  assert.strictEqual(conv.screen.parsed, parsed);
+  // A row wrapped by a narrower view is one logical line of the core grid.
+  rows = [["> long inp", true], ["ut", false]];
   sync.pollScreen(conv, target, cx);
-  await Promise.all(tasks);
-  assert.equal(reads.length, 2);
-  target.status = "working";
-  sync.pollScreen(conv, target, cx);
-  await Promise.all(tasks);
-  assert.equal(reads.length, 3);
-  assert.equal(screenUnchanged({ fingerprint: "a", at: 0 }, "a", 10_000), false);
-  assert.equal(viewFingerprint(() => null, "t1", 2), null);
+  assert.equal(conv.screen.rawText, "> long input");
+  assert.ok(changes.includes("screen"));
+  assert.ok(reads.every(args => args[3] === "0"), "hc read only revalidates the screen");
+});
+
+test("a view that keeps disagreeing with the core grid is replaced by hc read", async () => {
+  const target = { address: "t1", app: "claude", status: "idle", processId: 42, rows: 1 };
+  const { conv, sync, tasks, cx } = harness(target, { visible: () => false });
+  conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
+  globalThis.fixture = {
+    terminalRows: (_addr, from, count) => ({ total: 1, rows: [{ cells: [{ text: "stale" }], wrapped: false }].slice(from, from + count) }),
+    hc: async () => ({ code: 0, stdout: JSON.stringify({ text: "live  \n\n" }) }),
+    exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
+  };
+  for (let round = 0; round < 2; round++) {
+    conv.viewTrust.checkedAt = 0;
+    sync.pollScreen(conv, target, cx);
+    await Promise.all(tasks.splice(0));
+  }
+  await Promise.all(tasks.splice(0));
+  assert.equal(conv.viewTrust.usable(), false);
+  assert.equal(conv.screen.rawText, "live");
 });
 
 test("a screen read that only advances a spinner leaves a session-backed view untouched", () => {
@@ -185,14 +218,12 @@ test("a screen read that only advances a spinner leaves a session-backed view un
   assert.equal(visibleControlsChanged(before, asking), true);
 });
 
-test("the view polls quickly only while the agent works, waits for input or runs a command", () => {
+test("the view polls quickly only while the agent works or waits for input", () => {
   const view = new Chat();
   const conv = seed(view, { address: "t1", app: "claude", processId: 1 });
-  assert.equal(view.pollInterval({ status: "idle" }, conv), 1500);
-  assert.equal(view.pollInterval({ status: "working" }, conv), 250);
-  assert.equal(view.pollInterval({ status: "blocked" }, conv), 250);
-  conv.slashTrack = {};
-  assert.equal(view.pollInterval({ status: "idle" }, conv), 250);
+  assert.equal(view.pollInterval({ status: "idle" }, conv), 500);
+  assert.equal(view.pollInterval({ status: "working" }, conv), 100);
+  assert.equal(view.pollInterval({ status: "blocked" }, conv), 100);
 });
 
 test("row measurements during one frame coalesce into a single notify", () => {
@@ -207,4 +238,125 @@ test("row measurements during one frame coalesce into a single notify", () => {
   assert.equal(timers.length, 1);
   timers[0].fn(cx);
   assert.equal(notified, 1);
+});
+
+test("a hidden conversation is loaded once in the background, and the visible one is left to its lane", async () => {
+  const target = { address: "t9", app: "claude", status: "idle", processId: 9, cwd: "/repo", rows: 3 };
+  let visible = false;
+  const { conv, sync, tasks, cx } = harness(target, { visible: () => visible });
+  const reads = [], payloads = [];
+  globalThis.fixture = {
+    hc: async args => { reads.push(args); return { code: 0, stdout: JSON.stringify({ text: "> waiting" }) }; },
+    exec: python(payload => {
+      payloads.push(payload);
+      return { ok: true, sessionId: "s9", sessionPath: "/s9.jsonl", sessionDir: "/", rev: "r1", messages: [reply("a", "Earlier answer")] };
+    }),
+  };
+  await sync.prefetch(conv, target, cx);
+  await Promise.all(tasks);
+  // No attached view: the screen comes from the core, then one transcript read.
+  assert.equal(reads.length, 1);
+  assert.equal(payloads.length, 1);
+  assert.equal(conv.screen.rawText, "> waiting");
+  assert.equal(payloads[0].cwd, "/repo");
+  assert.equal(payloads[0].watch, undefined);
+  assert.equal(conv.lane.running, false);
+  assert.deepEqual(conv.entry.messages.map(m => m.id), ["a"]);
+  assert.equal(conv.screenRead.key, null, "the first visible poll parses the screen again");
+
+  visible = true;
+  await sync.prefetch(conv, target, cx);
+  assert.equal(reads.length, 1);
+  assert.equal(payloads.length, 1);
+});
+
+test("other agents are loaded one at a time, skipping shells and the shown chat, and again after a status report", async () => {
+  const view = new Chat();
+  const records = {
+    t1: { address: "t1", app: "claude", isAgent: true, processId: 1, seq: 4 },
+    t2: { address: "t2", app: "codex", isAgent: true, processId: 2, seq: 7 },
+    t3: { address: "t3", app: "", isAgent: false, processId: 3, seq: 0 },
+    t4: { address: "t4", app: "pi", isAgent: true, processId: 4, seq: 1 },
+  };
+  Object.assign(view, { currentAddress: "t1", liveData: () => ({ terminals: Object.keys(records).map(address => ({ address })) }),
+    buildTargetRecord: address => records[address], isConversationTarget: target => target.isAgent });
+  const loaded = [];
+  let release;
+  view.sync.prefetch = async (conv, target) => { loaded.push([conv.address, target.seq]); await new Promise(done => { release = done; }); };
+  const tasks = [];
+  const cx = { spawn: fn => tasks.push(fn(cx)) };
+  view.prefetchHidden(cx);
+  view.prefetchHidden(cx);
+  assert.deepEqual(loaded, [["t2", 7]]);
+  release();
+  await tasks.shift();
+  view.prefetchHidden(cx);
+  release();
+  await tasks.shift();
+  view.prefetchHidden(cx);
+  assert.deepEqual(loaded, [["t2", 7], ["t4", 1]]);
+  records.t2.seq = 8;
+  view.prefetchHidden(cx);
+  assert.deepEqual(loaded, [["t2", 7], ["t4", 1], ["t2", 8]]);
+  assert.equal(view.store.get("t1"), null, "the shown chat is bound by render, not by the prefetch");
+});
+
+test("a shown transcript follows its feed in order, restarts it on a broken chain and falls back when it cannot run", async () => {
+  const target = { address: "lab/t1", app: "claude", status: "working", processId: 42, cwd: "/repo" };
+  let visible = true;
+  const files = new Map(), reads = [];
+  const readTextFile = async (path, options) => { reads.push([path, options.on]); return files.get(path) ?? null; };
+  const { conv, sync, tasks } = harness(target, { visible: () => visible, readTextFile });
+  const sleeps = [];
+  const cx = { spawn: fn => tasks.push(fn(cx)), notify() {}, sleep: () => new Promise(resolve => sleeps.push(resolve)) };
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const feeds = [], longPolls = [];
+  globalThis.fixture = { exec: python(payload => {
+    if (payload.feed) return new Promise(resolve => feeds.push({ payload, end: () => resolve({ ok: true, feedEnded: true }) }));
+    if (payload.watch?.timeoutMs) {
+      longPolls.push(payload);
+      visible = false;
+      return { ok: true, idle: true, watchSig: "sig-2", watchPaths: ["/s.jsonl"] };
+    }
+    return { ok: true, sessionId: "s", sessionPath: "/s.jsonl", rev: "r1", messages: [reply("a", "Hi")],
+      watchSig: "sig-1", watchPaths: ["/s.jsonl"], stateDir: "/home/u/.state" };
+  }) };
+  const publish = (entries, inline = false) => {
+    const { id } = feeds.at(-1).payload.feed;
+    files.set(`/home/u/.state/feed-${feeds.at(-1).payload.feed.key}.log`, JSON.stringify({ id, entries }));
+    files.set(`/home/u/.state/feed-${feeds.at(-1).payload.feed.key}.head`,
+      JSON.stringify({ id, ...(inline ? { entries } : {}), seq: entries.at(-1).seq }));
+  };
+  sync.requestRead(conv, cx);
+  await settle();
+  assert.equal(feeds.length, 1);
+  assert.deepEqual(feeds[0].payload.watch, { paths: ["/s.jsonl"], sig: "sig-1", timeoutMs: 0 });
+  assert.equal(feeds[0].payload.prevRev, "r1");
+  assert.deepEqual(reads.at(-1)[1], "lab");
+
+  publish([{ seq: 1, prevRev: "r1", result: { ok: true, delta: true, sessionId: "s", rev: "r2", dropHead: 0, keepCount: 1, messages: [reply("b", "More")] } }], true);
+  sleeps.shift()();
+  await settle();
+  assert.deepEqual(conv.entry.messages.map(m => m.id), ["a", "b"]);
+  assert.ok(!reads.some(([path]) => path.endsWith(".log")), "a log inlined in the head is not read again");
+
+  // A delta read against another revision would drop rows; the lane starts a feed from its own state instead.
+  publish([{ seq: 2, prevRev: "r9", result: { ok: true, delta: true, sessionId: "s", rev: "r3", dropHead: 0, keepCount: 0, messages: [] } }]);
+  sleeps.shift()();
+  await settle();
+  assert.deepEqual(conv.entry.messages.map(m => m.id), ["a", "b"]);
+  assert.equal(feeds.length, 2);
+  assert.equal(feeds[1].payload.prevRev, "r2");
+  assert.notEqual(feeds[1].payload.feed.id, feeds[0].payload.feed.id);
+
+  // A feed that ends before publishing anything is not retried for this conversation.
+  feeds[1].end();
+  await settle();
+  sleeps.shift()();
+  await settle();
+  assert.equal(conv.lane.noFeed, true);
+  assert.equal(longPolls.length, 1);
+  assert.equal(longPolls[0].watch.sig, "sig-1");
+  assert.equal(feeds.length, 2);
+  for (const feed of feeds) feed.end();
 });

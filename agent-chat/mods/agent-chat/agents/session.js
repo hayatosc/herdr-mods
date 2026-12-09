@@ -80,11 +80,13 @@ export async function fetchAgentSession(target, opts = {}) {
     resetAt: opts.resetAt ?? null,
     clearedSessions: opts.clearedSessions ?? [],
     watch: opts.watch?.paths?.length ? { paths: opts.watch.paths, sig: opts.watch.sig ?? null, timeoutMs: opts.watch.timeoutMs ?? 0 } : undefined,
+    feed: opts.feed,
   };
 
   try {
-    // A watch holds the helper open until the transcript changes.
-    const res = await runPython(payload, machine, payload.watch ? payload.watch.timeoutMs + 15000 : undefined);
+    // A watch holds the helper open until the transcript changes; a feed until its deadline.
+    const held = payload.feed ? payload.feed.seconds * 1000 : payload.watch?.timeoutMs;
+    const res = await runPython(payload, machine, held != null ? held + 15000 : undefined);
     if (res.code !== 0) {
       return { ok: false, error: (res.stderr || res.stdout || `python exited ${res.code}`).trim() };
     }

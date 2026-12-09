@@ -5,9 +5,127 @@ import json, os, re, sys, time
 
 REQ = json.loads(sys.argv[1])
 
-# Long-poll: block until a watched path's stat changes, then extract once the
-# writes settle. The caller passes back the signature from its last result, so
-# a write that lands while the previous extraction ran still wakes this call.
+# Feed: one process keeps extracting as the transcript changes and publishes
+# each result to <key>.log/<key>.head under the state dir, which the view polls
+# with a cheap file read. Starting a process per change costs far more than
+# the extraction itself, and the checkpoints keep each pass incremental.
+def _run_feed(req):
+    import contextlib, io, stat
+    feed = req.pop("feed")
+    key, me = str(feed.get("key", "")), str(feed.get("id", ""))
+    if not re.fullmatch(r"[0-9a-f]{8,64}", key) or not re.fullmatch(r"[0-9a-z-]{1,64}", me):
+        raise ValueError("Invalid feed")
+    root = os.path.join(os.path.expanduser("~"), ".herdr-agent-chat-state")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode) or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        raise PermissionError("State dir must be private to its owner")
+    base = os.path.join(root, "feed-" + key)
+    owner = base + ".owner"
+
+    def put(path, text):
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf8") as stream:
+            stream.write(text)
+        os.replace(tmp, path)
+
+    def owned():
+        try:
+            with open(owner, encoding="utf8") as stream:
+                return stream.read() == me
+        except OSError:
+            return False
+
+    put(owner, me)
+    # Feeds of closed views end on their own; their files are swept later.
+    now = time.time()
+    for name in os.listdir(root):
+        if name.startswith("feed-") and not name.startswith("feed-" + key + "."):
+            try:
+                if now - os.stat(os.path.join(root, name)).st_mtime > 3600:
+                    os.unlink(os.path.join(root, name))
+            except OSError:
+                pass
+    with open(__file__, encoding="utf8") as stream:
+        code = compile(stream.read(), __file__, "exec")
+    deadline = time.monotonic() + min(max(float(feed.get("seconds") or 0), 1), 600)
+    watch = req.get("watch") or {}
+    paths, sig = watch.get("paths") or [], watch.get("sig")
+    entries, seq = [], 0
+    memo, ns = {}, {}
+
+    def flush():
+        import marshal
+        for cpath, (blob, dirty) in list(memo.items()):
+            if dirty and "_write_ckpt" in ns:
+                ns["_write_ckpt"](cpath, marshal.loads(blob))
+                memo[cpath] = (blob, False)
+
+    while time.monotonic() < deadline and owned():
+        left = deadline - time.monotonic()
+        # Short waits let a replaced feed notice its successor and exit.
+        req["watch"] = {"paths": paths, "sig": sig, "timeoutMs": int(min(left, 5) * 1000)}
+        out = io.StringIO()
+        sys.argv = [__file__, json.dumps(req)]
+        with contextlib.redirect_stdout(out):
+            ns = {"__name__": "__main__", "__file__": __file__, "_FEED_CHILD": True, "_FEED_MEMO": memo}
+            try:
+                exec(code, ns)
+            except SystemExit:
+                pass
+        try:
+            res = json.loads(out.getvalue())
+        except ValueError:
+            res = {"ok": False, "error": "feed extraction failed"}
+        if res.get("watchPaths") is not None:
+            paths, sig = res["watchPaths"], res.get("watchSig")
+        if res.get("idle"):
+            flush()
+            continue
+        seq += 1
+        now = time.monotonic()
+        entries.append({"seq": seq, "prevRev": req.get("prevRev"), "result": res, "at": now})
+        # The reader polls far more often than this window, so the log stays
+        # small to read, and under readTextFile's 1 MiB limit. A reader that
+        # fell behind sees the gap and restarts the feed from its own state.
+        entries = [e for e in entries[-32:] if now - e["at"] < 3] or entries[-1:]
+        text = json.dumps({"id": me, "entries": entries}, ensure_ascii=False)
+        while len(entries) > 1 and len(text) > 600000:
+            entries.pop(0)
+            text = json.dumps({"id": me, "entries": entries}, ensure_ascii=False)
+        if not owned():
+            break
+        text = re.sub(r"[\ud800-\udfff]", "�", text)
+        put(base + ".log", text)
+        # A small log rides in the head, which the reader polls anyway.
+        put(base + ".head", text[:-1] + f',"seq":{seq}}}' if len(text) < 65536 else json.dumps({"id": me, "seq": seq}))
+        if not res.get("ok"):
+            break
+        if res.get("sessionId"):
+            req["prevSessionId"] = res["sessionId"]
+            req["prevSessionPath"] = res.get("sessionPath") or req.get("prevSessionPath")
+        if res.get("rev"):
+            req["prevRev"] = res["rev"]
+        if res.get("progressRev"):
+            req["progressRev"] = res["progressRev"]
+        req["allowDelta"] = bool(req.get("prevSessionId") and req.get("prevRev"))
+    flush()
+    if owned():
+        for suffix in (".log", ".head", ".owner"):
+            try:
+                os.unlink(base + suffix)
+            except OSError:
+                pass
+    print(json.dumps({"ok": True, "feedEnded": True}))
+    sys.exit(0)
+
+if isinstance(REQ.get("feed"), dict) and not globals().get("_FEED_CHILD"):
+    _run_feed(REQ)
+
+# Long-poll: block until a watched path's stat changes, then extract. Readers
+# take complete JSONL lines only, so a write in progress needs no settling. The
+# caller passes back the signature from its last result, so a write that lands
+# while the previous extraction ran still wakes this call.
 def _watch_sig(paths):
     parts = []
     for path in paths:
@@ -18,25 +136,57 @@ def _watch_sig(paths):
             parts.append("-")
     return "|".join(parts)
 
+def _inotify(paths):
+    # Wakes on the write itself. The stat signature stays the authority: the fd
+    # only shortens the wait, and filesystems without events fall back to polling.
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return None
+        # MODIFY ATTRIB CLOSE_WRITE MOVED_FROM MOVED_TO CREATE DELETE DELETE_SELF MOVE_SELF
+        mask = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+        if sum(libc.inotify_add_watch(fd, os.fsencode(p), mask) >= 0 for p in paths) == 0:
+            os.close(fd)
+            return None
+        return fd
+    except Exception:
+        return None
+
+def _wait_for_change(paths, sig, deadline):
+    import select
+    fd = _inotify(paths)
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return sig
+            if fd is None:
+                time.sleep(min(left, 0.1))
+            elif select.select([fd], [], [], min(left, 1.0))[0]:
+                try:
+                    os.read(fd, 65536)
+                except OSError:
+                    pass
+            current = _watch_sig(paths)
+            if current != sig:
+                return current
+    finally:
+        if fd is not None:
+            os.close(fd)
+
 _WATCH = REQ.get("watch") if isinstance(REQ.get("watch"), dict) else None
 _WATCH_PATHS = [p for p in (_WATCH or {}).get("paths") or [] if isinstance(p, str) and os.path.isabs(p)][:4]
 WATCH_SIG = _watch_sig(_WATCH_PATHS) if _WATCH_PATHS else None
 if _WATCH_PATHS and _WATCH.get("sig") == WATCH_SIG:
     _deadline = time.monotonic() + min(max(float(_WATCH.get("timeoutMs") or 0), 0), 60000) / 1000
-    while WATCH_SIG == _WATCH["sig"] and time.monotonic() < _deadline:
-        time.sleep(0.1)
-        WATCH_SIG = _watch_sig(_WATCH_PATHS)
+    WATCH_SIG = _wait_for_change(_WATCH_PATHS, WATCH_SIG, _deadline)
     if WATCH_SIG == _WATCH["sig"]:
         print(json.dumps({"ok": True, "idle": True, "watchSig": WATCH_SIG, "watchPaths": _WATCH_PATHS}))
         sys.exit(0)
-    # Appends arrive in bursts. Wait until the files are quiet, at most 250 ms.
-    _settle = time.monotonic() + 0.25
-    while time.monotonic() < _settle:
-        time.sleep(0.04)
-        _next = _watch_sig(_WATCH_PATHS)
-        if _next == WATCH_SIG:
-            break
-        WATCH_SIG = _next
 
 AGENT = REQ.get("agent")
 CWD = os.path.normpath(REQ["cwd"]) if REQ.get("cwd") else ""
@@ -98,14 +248,19 @@ def _load_ckpt(agent, path, st):
         return None, None
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-        info = os.lstat(cpath)
-        if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
-            return None, cpath
-        with os.fdopen(os.open(cpath, flags), "rb") as s:
-            finfo = os.fstat(s.fileno())
-            if not stat.S_ISREG(finfo.st_mode) or (os.name == "posix" and (finfo.st_uid != os.getuid() or finfo.st_mode & 0o077)):
+        memo = globals().get("_FEED_MEMO")
+        if memo is not None and cpath in memo:
+            import marshal
+            ckpt = marshal.loads(memo[cpath][0])
+        else:
+            info = os.lstat(cpath)
+            if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
                 return None, cpath
-            ckpt = json.loads(s.read().decode("utf-8"))
+            with os.fdopen(os.open(cpath, flags), "rb") as s:
+                finfo = os.fstat(s.fileno())
+                if not stat.S_ISREG(finfo.st_mode) or (os.name == "posix" and (finfo.st_uid != os.getuid() or finfo.st_mode & 0o077)):
+                    return None, cpath
+                ckpt = json.loads(s.read().decode("utf-8"))
         if not isinstance(ckpt, dict) or ckpt.get("v") != 1 or ckpt.get("agent") != agent:
             return None, cpath
         if ckpt.get("path") != str(path) or ckpt.get("ino") != st.st_ino:
@@ -125,6 +280,17 @@ def _load_ckpt(agent, path, st):
 def _save_ckpt(cpath, ckpt):
     if not cpath or not ckpt or ckpt.get("offset", 0) <= 0:
         return
+    memo = globals().get("_FEED_MEMO")
+    if memo is not None:
+        # A feed keeps its checkpoints in memory: JSON costs ~20 ms a pass on a
+        # long session. Version 2 stores no shared references, so like JSON the
+        # restored window cannot alias the turns that the next pass updates.
+        import marshal
+        memo[cpath] = (marshal.dumps(ckpt, 2), True)
+        return
+    _write_ckpt(cpath, ckpt)
+
+def _write_ckpt(cpath, ckpt):
     import tempfile
     d = os.path.dirname(cpath)
     try:
@@ -331,13 +497,28 @@ def _finish_page_and_ckpt(state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta
                 while keep_count < limit and prev_w[drop_head + keep_count] == new_w[keep_count]:
                     keep_count += 1
         if drop_head is not None and keep_count > 0:
+            rest = new_w[keep_count:]
+            # The running turn is one message that grows a block at a time; resend
+            # only its changed tail, which keeps a long turn's update small.
+            keep_blocks = 0
+            if rest and drop_head + keep_count < len(prev_w):
+                old_m, new_m = prev_w[drop_head + keep_count], rest[0]
+                old_b, new_b = old_m.get("blocks"), new_m.get("blocks")
+                if old_m.get("id") == new_m.get("id") and isinstance(old_b, list) and isinstance(new_b, list):
+                    limit = min(len(old_b), len(new_b))
+                    while keep_blocks < limit and old_b[keep_blocks] == new_b[keep_blocks]:
+                        keep_blocks += 1
+                    if keep_blocks:
+                        rest = [{**new_m, "blocks": new_b[keep_blocks:]}] + rest[1:]
             delta_page = {
                 "delta": True,
                 "dropHead": drop_head,
                 "keepCount": keep_count,
-                "messages": new_w[keep_count:],
+                "messages": rest,
                 "hasEarlier": page["hasEarlier"],
             }
+            if keep_blocks:
+                delta_page["keepBlocks"] = keep_blocks
             if "firstUser" in page and not prev_ckpt.get("hasEarlier"):
                 delta_page["firstUser"] = page["firstUser"]
             return delta_page, True
@@ -3225,6 +3406,7 @@ try:
         if WATCH_SIG is not None and result.get("ok") and not OUTPUT_PAGE and not REQ.get("searchHistory"):
             result["watchSig"] = WATCH_SIG
             result["watchPaths"] = _WATCH_PATHS
+            result["stateDir"] = os.path.join(os.path.expanduser("~"), ".herdr-agent-chat-state")
         emit(result)
 except Exception as e:
     emit({"ok": False, "error": str(e)})

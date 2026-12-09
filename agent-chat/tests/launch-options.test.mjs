@@ -59,10 +59,3 @@ test("Copilot scopes legacy profiles and exact session selectors to local launch
   assert.deepEqual(launchSessionOptions("copilot", ["copilot", "-r", "named session"]), { isResumed: true });
   assert.deepEqual(launchSessionOptions("copilot", ["copilot", "-c", "--prompt", "--continue", "--", "-r", id]), { isResumed: false });
 });
-
-test("Pi command discovery forwards only resource switches before the literal prompt", async () => {
-  const { piResourceArgs } = await import("../mods/agent-chat/agents/launch-options.js");
-  assert.deepEqual(piResourceArgs(["node", "pi.js", "--system-prompt", "-ns", "--api-key", "private-token",
-    "-na", "--skill=one.md", "--prompt-template", "two.md", "-e", "three.ts", "--", "--no-extensions"]),
-    ["-na", "--skill", "one.md", "--prompt-template", "two.md", "-e", "three.ts"]);
-});

@@ -14,11 +14,10 @@ In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when yo
 
 ## Requirements
 
-Agent Chat runs inside Herdr. Its structured transcript history and custom
-command discovery execute a standard-library Python helper on the machine that
-owns the terminal, so that machine needs Python 3.9 or newer. Without it, the
-chat falls back to the terminal screen and keeps working, but structured
-history and discovered commands are unavailable. Compressed Codex history also
+Agent Chat runs inside Herdr. Its structured transcript history executes a
+standard-library Python helper on the machine that owns the terminal, so that
+machine needs Python 3.9 or newer. Without it, the chat falls back to the
+terminal screen and keeps working, but structured history is unavailable. Compressed Codex history also
 needs Python 3.14 or newer, or the `zstd` executable.
 
 ## Layout

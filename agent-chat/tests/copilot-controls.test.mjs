@@ -1,23 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractSlashOutputDelta, parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 import { pickerRowAvailable, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
 
 // Reduced from Copilot CLI 1.0.117 with two models on a local test provider.
 const rule = "─".repeat(64);
 const ready = " ← open sidebar · Interactive · Manual Approval · / commands · ? help · tab next tab      QA Third";
 const parse = (screen, extra) => parseTerminalOutput(screen, { agentKey: "copilot", status: "idle", ...extra }).meta;
-test("Copilot immediate command feedback survives a fixed composer and scrollbar repaint", () => {
-  const grid = (lines, scrollbar = false) => [...lines.map(line => scrollbar ? line.padEnd(62) + " ┃" : line),
-    "", "/tmp/project", "╻" + "▄".repeat(62), "┃", "╹" + "▀".repeat(62), ready].join("\n");
-  const report = ["● Context Usage", "○ ◌ · model · 16k/128k tokens (13%)", "· ○ System Prompt 5.3k (4%)"];
-  const earlier = ["● Previous reply", ...report];
-  const delta = (before, after, cmd = "/context") => extractSlashOutputDelta(before, after, cmd, "copilot");
-  assert.equal(delta(grid(earlier), grid(earlier, true)), null);
-  assert.equal(delta(grid(earlier), grid([...earlier, ...report], true)), report.join("\n"));
-  const usage = ["● Local CLI activity · this device", "Activity · last 180 days · 14 messages", "Duration 17m 13s"];
-  assert.equal(delta(grid(earlier), grid([...earlier, ...usage], true), "/usage"), usage.join("\n"));
-});
 function modelScreen(selected = 0, scope = "Session only. Copilot Fusion chooses a model; it does not change Autopilot") {
   const row = (idx, label) => ((selected === idx ? " ❯ " : "   ") + label).padEnd(63) + "┃";
   return [rule, " " + scope, " or Assisted Permissions. Use `/config model` for future sessions.", "",
@@ -169,20 +158,4 @@ test("Copilot Vim normal mode retains the model and does not receive a chat draf
   const t = terminal(normal);
   await assert.rejects(t.run({ kind: "message", text: "user draft" }), /changed/);
   assert.deepEqual(t.sent, []);
-});
-
-test("Copilot searches the session catalog, including recovery from an empty result", async () => {
-  const grid = modelScreen();
-  const list = grid.slice(grid.indexOf("   Recent models"), grid.indexOf(rule + "\n ❯"));
-  const empty = grid.replace(list, "   No models match this search\n\n").replace("Search models…", "xyz");
-  assert.equal(parse(empty).picker.options.length, 0);
-  const session = terminal(empty);
-  await session.run({ kind: "model-search", query: "" });
-  assert.deepEqual(session.sent, [["t1", "end", "backspace", "backspace", "backspace"]]);
-  for (const other of [empty.replace("No models match this search", "Provider settings"),
-    empty.replace("Session only.", "Choose the default model for future sessions.")]) {
-    session.set(other);
-    await assert.rejects(session.run({ kind: "model-search", query: "next" }), /changed/);
-  }
-  assert.equal(session.sent.length, 1);
 });

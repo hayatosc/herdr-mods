@@ -1,4 +1,3 @@
-import { piFooterRule } from "./model-picker.js";
 import { parseTerminalOutput } from "./terminal-parser.js";
 import { detectFirstClassAgent, foregroundProgram } from "../agents/agent-detect.js";
 import { requestControls, requestIdentity, requestMenu, requestMenuIdentity } from "./terminal-request.js";
@@ -56,19 +55,6 @@ export function promptDismissKey(prompt, state) {
 
 // Pi handles these in its editor before streaming input is routed to the
 // steering queue. Other harness commands retain their normal send policy.
-export function piLiveControl(agent, text) {
-  return agent === "pi" && /^(?:\/model|\/thinking(?: (?:off|minimal|low|medium|high|xhigh|max))?)$/u.test(text);
-}
-
-function hasEmptyPiEditor(screen) {
-  const lines = screen.split("\n");
-  let top = piFooterRule(lines) - 1;
-  const bottom = top;
-  while (top >= 0 && !lines[top].trim()) top--;
-  // Streaming Pi puts its activity indicator in the editor's upper border.
-  return top >= 0 && top < bottom && /^\s*(?:[─━]{6,}|[─━]{2,}\s+\S+\s+Working\s+[─━]{3,})\s*$/u.test(lines[top]);
-}
-
 function actionArgs(request, action, state, fresh, agent) {
   const addr = request.address;
   const shown = request.prompt;
@@ -77,16 +63,9 @@ function actionArgs(request, action, state, fresh, agent) {
     // Herdr sends Escape by default. Both fullscreen clients bind cancellation to Ctrl+C.
     return agent === "copilot" || agent === "grok" ? ["keys", addr, "ctrl+c"] : ["interrupt", addr];
   }
-  if (action.kind === "pi-control") {
-    if (!piLiveControl(agent, action.text) || !["working", "idle", "done", "error"].includes(state) ||
-        !fresh || fresh.picker || fresh.approvalKind || fresh.approvalLines.length) throw changed();
-    if (state === "working" && !hasEmptyPiEditor(fresh.rawClean)) {
-      throw new Error("Pi’s terminal editor is busy. Try again when its input is empty.");
-    }
-    return ["send", ...(["working", "idle"].includes(state) ? ["--if", state] : []), "--", addr, action.text];
-  }
   if (action.kind === "message") {
-    if (state && !["idle", "done", "error"].includes(state)) throw changed();
+    // A message during a turn goes to the harness, which queues or steers it itself.
+    if (state && !["idle", "done", "error", "working"].includes(state)) throw changed();
     if (fresh?.picker || fresh?.approvalLines.length) throw changed();
     return ["send", ...(state === "idle" ? ["--if", "idle"] : []), "--", addr, action.text];
   }
@@ -159,23 +138,36 @@ async function sendText(hc, args) {
   throw error;
 }
 
+async function coreSnapshot(controls, address) {
+  const local = controls.core?.(address);
+  if (local) return local;
+  return JSON.parse(successful(await controls.hc(["get", address, "--json"])));
+}
+
+async function presentScreen(controls, address) {
+  const local = controls.screen?.(address);
+  if (local != null) return local;
+  // The transcript includes history; only the present screen can authorize
+  // a key. A closed picker may still be visible in the scrollback.
+  const output = successful(await controls.hc(["read", "--json", "--lines", "0", address])) ?? "";
+  try { return JSON.parse(output).text ?? output; } catch { return output; }
+}
+
 // `selected` resolves the view's exact split (including a local override).
 // Capture the screen and foreground again before writing any keys. Run the
-// final selection check and the hc call in the same synchronous continuation.
+// final selection check and the write in the same synchronous continuation.
+// `controls.core` / `controls.screen` serve those snapshots in-process.
 export async function sendVerifiedAction(request, action, controls) {
   const { hc, selected, identify, pause } = controls;
   if (!request || !selected(request)) throw changed();
   const openCodeStop = ["interrupt", "confirm-interrupt"].includes(action.kind) &&
     (request.agentKey || identify(request.app)) === "opencode";
   const needsPrompt = action.kind !== "interrupt" || openCodeStop || request.agentKey === "codex" || request.app === "codex";
-  const responses = await Promise.all([
-    hc(["get", request.address, "--json"]),
-    // The transcript includes history; only the present screen can authorize
-    // a key. A closed picker may still be visible in the scrollback.
-    needsPrompt ? hc(["read", "--json", "--lines", "0", request.address]) : null,
+  const [core, screen] = await Promise.all([
+    coreSnapshot(controls, request.address),
+    needsPrompt ? presentScreen(controls, request.address) : null,
   ]);
-  if (!responses[0] || (needsPrompt && !responses[1])) throw new Error("Could not read the current terminal.");
-  const core = JSON.parse(successful(responses[0]));
+  if (!core || (needsPrompt && screen == null)) throw new Error("Could not read the current terminal.");
   const foreground = core.foreground ?? { name: core.argv?.[0], argv: core.argv, pid: core.pid };
   const pid = foreground.pid ?? core.pid;
   const state = core.status?.state ?? null;
@@ -194,47 +186,16 @@ export async function sendVerifiedAction(request, action, controls) {
   const foregroundAgent = detectFirstClassAgent({ app: foreground.name }, { fgArgv: foreground.argv });
   if (request.agentKey && foregroundAgent && foregroundAgent !== expected) throw changed();
   const sameProcess = identify(foreground.name, foreground.argv) === expected;
-  const withoutReport = ["message", "pi-control"].includes(action.kind) || request.prompt?.picker || request.prompt?.approvalKind;
+  const withoutReport = action.kind === "message" || request.prompt?.picker || request.prompt?.approvalKind;
   const sameApp = reported ? identify(reported) === expected || (sameProcess && identify(reported) === identify(request.app)) :
     withoutReport && sameProcess;
   if (!request.app || !sameApp || (!core.foreground && !sameProcess)) throw changed();
   let fresh = null;
-  if (responses[1]) {
-    const output = successful(responses[1]);
-    let raw = output;
-    try { raw = JSON.parse(output).text ?? output; } catch { /* Plain text on older cores. */ }
-    fresh = parseTerminalOutput(raw, { agentKey: expected, status: state, statusKind: core.status?.kind, expectPicker: request.expectPicker,
+  if (screen != null) {
+    fresh = parseTerminalOutput(screen, { agentKey: expected, status: state, statusKind: core.status?.kind, expectPicker: request.expectPicker,
       beforeReset: request.beforeReset }).meta;
     if (expected === "codex" && (fresh.sideChat || request.prompt?.sideChat)) throw changed();
     if (expected === "grok" && action.kind === "message" && !fresh.rawClean.trim()) throw changed();
-  }
-  if (action.kind === "model-search" || action.kind === "verify-model-search") {
-    const picker = fresh?.picker;
-    const shown = request.prompt?.picker;
-    if (!shown || !picker || shown.kind !== picker.kind || shown.title !== picker.title ||
-        typeof picker.searchQuery !== "string" || fresh.approvalLines.length || !selected(request)) throw changed();
-    const query = action.query;
-    if (typeof query !== "string" || /[\x00-\x1f\x7f-\x9f]/u.test(query)) throw new Error("Enter a single-line search.");
-    if (query === picker.searchQuery) return { code: 0, stdout: "" };
-    if (action.kind === "verify-model-search") {
-      if (!pause || !action.retries) throw new Error("The model list has not confirmed this search yet.");
-      await pause(120);
-      return sendVerifiedAction(request, { ...action, retries: action.retries - 1 }, controls);
-    }
-    if (shown.searchQuery !== picker.searchQuery) throw changed();
-    const before = Array.from(picker.searchQuery), after = Array.from(query);
-    let same = 0;
-    // A native backspace can delete a grapheme, including adjacent combining marks.
-    // Rebuild the field from the start when its old value contains Unicode.
-    if (before.every(ch => ch.codePointAt(0) < 128)) {
-      while (same < before.length && same < after.length && before[same] === after[same]) same++;
-    }
-    const keys = [...(before.length ? ["end"] : []), ...before.slice(same).map(() => "backspace"),
-      ...after.slice(same).map(ch => ch === " " ? "space" : ch)];
-    const result = await hc(["keys", "--", request.address, ...keys]);
-    if (result.code !== 0 || !pause) return result;
-    await pause(90);
-    return sendVerifiedAction(request, { kind: "verify-model-search", query, retries: 4 }, controls);
   }
   if (openCodeStop) {
     if (state !== "working" || fresh?.picker || fresh?.approvalLines.length || !selected(request)) throw changed();
@@ -248,7 +209,7 @@ export async function sendVerifiedAction(request, action, controls) {
       throw changed();
     }
     if (hint) {
-      const result = await hc(["keys", request.address, "escape"]);
+      const result = await controls.hc(["keys", request.address, "escape"]);
       if (hint[1] || result.code !== 0) return result;
       if (pause) await pause(75);
       return sendVerifiedAction(request, { kind: "confirm-interrupt", retries: 2 }, controls);
@@ -267,7 +228,7 @@ export async function sendVerifiedAction(request, action, controls) {
       const delta = action.index - menu.selectedIndex;
       if (delta) {
         const option = menu.options[action.index];
-        successful(await hc(["keys", request.address, ...Array(Math.abs(delta)).fill(delta < 0 ? "up" : "down")]));
+        successful(await controls.hc(["keys", request.address, ...Array(Math.abs(delta)).fill(delta < 0 ? "up" : "down")]));
         if (pause) await pause(75);
         return sendVerifiedAction(request, { kind: "verify-request-option", option, identity, retries: 3 }, controls);
       }
@@ -286,7 +247,7 @@ export async function sendVerifiedAction(request, action, controls) {
         return sendVerifiedAction(request, { ...action, retries: action.retries - 1 }, controls);
       }
     }
-    return menu.confirmKey ? hc(["keys", request.address, menu.confirmKey]) : { code: 0, stdout: "" };
+    return menu.confirmKey ? controls.hc(["keys", request.address, menu.confirmKey]) : { code: 0, stdout: "" };
   }
   if (action.kind === "confirm-option") {
     const picker = fresh?.picker;
@@ -303,7 +264,7 @@ export async function sendVerifiedAction(request, action, controls) {
       await pause(90);
       return sendVerifiedAction(request, { ...action, retries: action.retries - 1 }, controls);
     }
-    return hc(["keys", request.address, picker.confirmKey || "enter"]);
+    return controls.hc(["keys", request.address, picker.confirmKey || "enter"]);
   }
   const args = actionArgs(request, action, state, fresh, expected);
   if (!selected(request)) throw changed();
@@ -312,7 +273,7 @@ export async function sendVerifiedAction(request, action, controls) {
     // Rows in one Codex menu can have different confirm keys. Pi can scroll
     // the viewport or refresh its catalog while the cursor is moving.
     const option = fresh.picker.options[action.index];
-    successful(await hc(args.slice(0, -1)));
+    successful(await controls.hc(args.slice(0, -1)));
     if (pause) await pause(75);
     return sendVerifiedAction(request, { kind: "confirm-option", option, retries: 3 }, controls);
   }
@@ -320,7 +281,7 @@ export async function sendVerifiedAction(request, action, controls) {
     action.beforeWrite?.();
     return sendText(hc, args);
   }
-  const result = await hc(args);
+  const result = await controls.hc(args);
   if (args[0] === "interrupt" && result.code === 0 && result.stdout) {
     let outcome;
     try { outcome = JSON.parse(result.stdout).outcome; } catch { /* Older Herdr cores return plain text. */ }

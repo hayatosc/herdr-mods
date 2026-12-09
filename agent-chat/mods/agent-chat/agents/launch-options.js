@@ -19,28 +19,6 @@ const VALUE_OPTIONS = {
   pi: new Set(["--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--mode", "--tools", "-t", "--name", "-n", "--models", "--thinking", "--extension", "-e", "--skill", "--theme", "--prompt-template"]),
 };
 
-// Send only resource switches to command discovery. Positional prompts and
-// values of unrelated options (including credentials) stay in the terminal.
-export function piResourceArgs(argv) {
-  if (!Array.isArray(argv) || !argv.length) return [];
-  const switches = new Set(["--no-extensions", "-ne", "--no-prompt-templates", "-np", "--no-skills", "-ns",
-    "--no-approve", "-na", "--approve", "-a", "--no-mcp"]);
-  const resources = new Set(["--extension", "-e", "--prompt-template", "--skill"]);
-  const values = new Set([...VALUE_OPTIONS.pi, "--session", "--session-id", "--session-dir", "--fork", "--exclude-tools", "-xt", "--use-theme", "--tui-mode"]);
-  const start = /(?:^|[/\\])(?:node|bun|deno)(?:\.exe)?$/i.test(argv[0]) ? 2 : 1;
-  const args = [];
-  for (let i = start; i < argv.length && argv[i] !== "--"; i++) {
-    if (typeof argv[i] !== "string") continue;
-    const eq = argv[i].indexOf("=");
-    const key = eq < 0 ? argv[i] : argv[i].slice(0, eq);
-    if (switches.has(key)) args.push(key);
-    if (!values.has(key)) continue;
-    const value = eq >= 0 ? argv[i].slice(eq + 1) : argv[++i];
-    if (resources.has(key) && typeof value === "string" && value) args.push(key, value);
-  }
-  return args;
-}
-
 const SESSION_UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
 export function launchSessionOptions(agent, argv) {
@@ -103,8 +81,6 @@ export function launchSessionOptions(agent, argv) {
         const selected = value();
         if (selected) pi.push(key, selected);
       } else if (["--no-session", "--continue", "-c", "--resume", "-r"].includes(arg)) pi.push(arg);
-    } else if (agent === "claude" && arg === "--disable-slash-commands") {
-      options.slashCommandsDisabled = true;
     } else if (agent === "opencode" && (key === "--session" || key === "-s")) {
       options.openCodeLaunchSession = value() || null;
     } else if (arg === "--continue" || arg === "-c") {

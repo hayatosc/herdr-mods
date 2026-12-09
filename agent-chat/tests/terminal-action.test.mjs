@@ -444,21 +444,3 @@ test("reports an interrupt that the core acknowledges without stopping the agent
   h.tools.hc = args => args[0] === "interrupt" ? { code: 0, stdout: '{"outcome":"still_working"}' } : hc(args);
   await assert.rejects(h.send({ kind: "interrupt" }), /still working/);
 });
-
-test("Pi can open its own selectors on an empty streaming editor without queuing or interrupting", async () => {
-  const editor = "── ⠇ Working ───────────────────\n\n────────────────────\n~/repo\n44.0%/500k (auto)     (openai-codex) model • high";
-  const h = fixture(editor, "working");
-  h.core.status.app = h.core.foreground.name = h.request.app = h.request.agentKey = "pi";
-  for (const text of ["/thinking", "/thinking high", "/model"]) {
-    await h.send({ kind: "pi-control", text });
-    assert.deepEqual(h.writes.at(-1), ["send", "--if", "working", "--", "lab/t5", text]);
-  }
-  for (const action of [{ kind: "message", text: "/thinking" }, { kind: "pi-control", text: "/compact" },
-    { kind: "pi-control", text: "/thinking\nnext message" }]) await assert.rejects(h.send(action), /changed/);
-  h.data.text = editor.replace("\n\n", "\nunfinished input\n");
-  await assert.rejects(h.send({ kind: "pi-control", text: "/thinking" }), /editor is busy/);
-  h.data.text = editor;
-  h.core.status.app = h.core.foreground.name = h.request.app = h.request.agentKey = "claude";
-  await assert.rejects(h.send({ kind: "pi-control", text: "/thinking" }), /changed/);
-  assert.equal(h.writes.length, 3);
-});

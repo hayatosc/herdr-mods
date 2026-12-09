@@ -19,49 +19,32 @@ import {
   closeOverlay,
   nextCommand,
   terminalRows,
+  readTextFile,
 } from "herdr";
 import { ConversationFilter, harnessIdentity, liveSnapshot, resolveActive, targetRecord } from "./core/target.js";
 import { ConversationStore, composeEntry, conversationField } from "./core/conversation.js";
 import { ConversationSync } from "./core/sync.js";
+import { TranscriptCache } from "./core/transcript-cache.js";
 import { conversationProgress } from "./chat/conversation-progress.js";
-import { WorkspaceReview } from "./review/review-view.js";
 import { createPromptReceipt } from "./chat/prompt-receipts.js";
 import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-state.js";
-import { buildHandoff } from "./chat/handoff.js";
-import { ChatLauncher } from "./launch/launcher-view.js";
-import { isInfoPanel, piLiveControl, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.js";
-import { piModelForCommand, piThinkingForCommand } from "./screen/model-picker.js";
+import { isInfoPanel, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.js";
 import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.js";
-import { HistoryNavigator } from "./history/history-view.js";
-import { historyHitKey, historyHitStillMatches, literalMatch, visitedProjectChats } from "./history/history-index.js";
 import { checkedAttachmentPath, localAttachmentPath, parseFileMention, matchingFiles, projectFiles } from "./chat/files.js";
 import { ComposerState } from "./chat/composer-state.js";
-import { FollowUpQueue } from "./chat/follow-up-queue.js";
-import { slashCommandHead } from "./slash/slash-native.js";
-import { parseTerminalOutput, extractSlashOutputDelta, terminalResetBaseline } from "./screen/terminal-parser.js";
+import { parseTerminalOutput, terminalResetBaseline } from "./screen/terminal-parser.js";
 import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.js";
 import { foregroundProgram } from "./agents/agent-detect.js";
-import {
-  getStaticCommands,
-  discoversCommands,
-  slashCommandsDisabled,
-  parseSlashDraft,
-  matchArmedCommand,
-  terminalCommandText,
-  filterCommands,
-} from "./slash/slash-catalog.js";
-import { discoverAgentCommands } from "./slash/slash-discovery.js";
 import { icon, programIcon, actionButton, chatButton } from "./ui.js";
 import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.js";
+import { DrawerBar, keyFor, openCommandDrawer } from "./ui/command-drawer.js";
 import {
   cachedUserMarkdown, assistantCopyText, hasAnswerField, summarizeActivities, messageViewKey, planStartsOpen,
   SPIN, READ_LINES, STATUS_LABEL,
 } from "./chat/chat-helpers.js";
 import { findNode, machineOf, targetDisplayName } from "./core/target.js";
 import { controlEpoch, pendingBlockedRequest } from "./core/sync.js";
-import { hcReadText, readScreen, HISTORY_LINES } from "./core/screen.js";
-
-const pickerCommands = new Set(["/model", "/models", "/thinking", "/effort", "/variants"]);
+import { hcReadText, readView } from "./core/screen.js";
 
 const MENU_KEYS = {
   up: "previous", "ctrl-p": "previous",
@@ -73,13 +56,12 @@ let editorKeysInstalled = false;
 // behind a dialog. Overlay ids arrive in props, and close() also runs on Esc.
 const commandDialogs = [];
 
-const SLASH_LIST_H = 288;
-const READING_COMMANDS = "Reading this agent’s commands. Your draft is saved.";
-const SLASH_ROW_H = 32;
-const CMD_CACHE_TTL_MS = 5 * 60 * 1000;
-const INTERACTIVE_SLASH_TTL_MS = 25 * 1000;
-const POLL_ACTIVE_MS = 250;
-const POLL_IDLE_MS = 1500;
+const SUGGEST_LIST_H = 288;
+const SUGGEST_ROW_H = 32;
+// The harness's own reset commands; a reset clears the chat before the new transcript exists.
+const RESET_COMMAND = /^\/(?:clear|new|reset)$/;
+const POLL_ACTIVE_MS = 100;
+const POLL_IDLE_MS = 500;
 
 export default class AgentChat extends View {
   // Conversation state exists before init so every method can rely on it.
@@ -90,18 +72,17 @@ export default class AgentChat extends View {
   attachingTo = conversationField(this.store, "attaching");
   sendingAnswers = conversationField(this.store, "sendingAnswer");
   readingPositions = conversationField(this.store, "readingPosition");
-  activeInteractiveSlash = conversationField(this.store, "slashMenu");
-  slashFeedback = conversationField(this.store, "slashFeedback");
-  pendingSlashTrack = conversationField(this.store, "slashTrack");
-  sync = new ConversationSync({ terminalRows, hc }, {
+  sync = new ConversationSync({ terminalRows, hc, readTextFile }, {
     target: conv => this.liveTargetOf(conv),
     visible: conv => conv.address === this.currentAddress && this.isChatShown(),
     changed: (conv, cx, kind) => this.conversationChanged(conv, cx, kind),
-    screenObserved: (conv, target, cx) => this.screenObserved(conv, target, cx),
-    sessionObserved: (conv, target, cx) => this.sessionObserved(conv, target, cx),
   });
 
   init(_props, cx) {
+    if (props()?.part === "drawer") {
+      this.drawer = new DrawerBar(props(), cx);
+      return;
+    }
     this.isTogglePart = props()?.part === "toggle";
 
     if (this.isTogglePart) {
@@ -111,9 +92,6 @@ export default class AgentChat extends View {
       return;
     }
 
-    this.launcher = new ChatLauncher(() => this.resolveActiveTarget().active, target => this.isConversationTarget(target));
-    this.review = new WorkspaceReview();
-    this.history = new HistoryNavigator(cx);
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     this.composer = TextareaState.new({
@@ -122,21 +100,6 @@ export default class AgentChat extends View {
     });
     this.composer.set_auto_grow(1, 6);
     this.composerFocused = false;
-    this.modelFilterInput = InputState.new({ placeholder: "Search…" });
-    this.modelFilterInput.on("focus", () => { this.modelFilterFocused = true; });
-    this.modelFilterInput.on("blur", () => { this.modelFilterFocused = false; });
-    this.modelFilterInput.on("change", (_e, cx) => {
-      const field = this.modelSearch;
-      if (!field) return;
-      this.queueModelSearch(field, this.modelFilterInput.value(), cx);
-    });
-    this.modelFilterInput.on("submit", (_e, cx) => {
-      const field = this.modelSearch;
-      const picker = field?.request.prompt.picker;
-      if (!field || field.busy || field.error || field.input.value().trim() !== picker.searchQuery ||
-          !pickerRowAvailable(picker, picker.selectedOptionIdx) || !this.isActionTarget(field.request)) return;
-      this.sendQuickApproval(cx, field.request, "enter");
-    });
     this.answerEditor = TextareaState.new({ placeholder: "Answer this question…", rows: 1 });
     this.answerEditor.set_auto_grow(1, 6);
 
@@ -144,18 +107,24 @@ export default class AgentChat extends View {
     this.expandedActivities = new Set();
     this.expandedDetails = new Set();
     this.sendSerial = 0;
-    this.commandCatalogs = new Map();
-    this.slashList = ScrollHandle.new();
+    this.suggestList = ScrollHandle.new();
     this.highlightedCommand = null;
     this.dismissedTrigger = null;
     this.draftStore = new ComposerState(checking() ? null : localStorage);
-    this.outbox = new FollowUpQueue(this, this.draftStore);
+    this.transcripts = new TranscriptCache(checking() ? null : localStorage);
+    this.cacheDirty = new Set();
+    this.store.onCreate = (conv, target) => {
+      const session = this.transcripts.restore(conv);
+      if (!session) return;
+      conv.session = session;
+      conv.entry = composeEntry(conv, target);
+    };
     this.fileIndexes = new Map();
-    this.closeHistory();
     this.copied = null;
     this.fastPollUntil = 0;
     this.pollDue = 0;
     this.pollGen = 0;
+    this.prefetching = false;
     this.rowSizeNotifyScheduled = false;
     this.frameSnapshot = null;
     this.paused = false;
@@ -170,6 +139,7 @@ export default class AgentChat extends View {
     this.scrollSettleGen = 0;
 
     this.composer.on("change", (_e, cx) => {
+      if (this.handOffSlash(cx)) return;
       this.saveCurrentDraft();
       const clearError = this.sendErrors.has(this.currentAddress);
       const clearHighlight = this.highlightedCommand !== null;
@@ -178,7 +148,7 @@ export default class AgentChat extends View {
       this.highlightedCommand = null;
       const controls = this.composerControls();
       if (controls.draft || this.renderedComposerControls?.draft) {
-        this.slashList.scroll_to_item(0);
+        this.suggestList.scroll_to_item(0);
       }
       if (clearError || clearHighlight) cx.notify();
       else this.notifyComposerControls(cx, controls);
@@ -191,13 +161,13 @@ export default class AgentChat extends View {
     this.composer.on("blur", (_e, cx) => {
       this.saveCurrentDraft();
       this.composerFocused = false;
-      this.dismissedTrigger = this.slashTrigger() ?? this.dismissedTrigger;
+      this.dismissedTrigger = this.mentionTrigger() ?? this.dismissedTrigger;
       cx.notify();
     });
     this.composer.on("paste_other", (_e, cx) => {
       const { active } = this.resolveActiveTarget();
       if (!active || active.address !== this.currentAddress || this.answer || this.waitingForChoice(active) ||
-          this.outbox.edit || this.sendErrors.has(active.address)) return;
+          this.sendErrors.has(active.address)) return;
       this.sendErrors.set(active.address,
         "Drop a file here or choose Add file references. For a clipboard image, save it as a file or paste it in the terminal.");
       cx.notify();
@@ -235,7 +205,6 @@ export default class AgentChat extends View {
         for (const context of ["AgentChatComposer > Input", "AgentChatMenu > Input"]) {
           bindings.push({ keystroke, action: "agent-chat-send", context });
         }
-        bindings.push({ keystroke, action: "agent-chat-start", context: "AgentChatLauncher > Input" });
       }
       bindings.push({ keystroke: "escape", action: "agent-chat-dismiss-picker", context: "AgentChatPicker > Input" });
       cx.bind_keys(bindings);
@@ -244,7 +213,6 @@ export default class AgentChat extends View {
 
     const initial = this.resolveActiveTarget();
     this.switchTarget(initial.active?.address ?? null, cx);
-    this.launching = false;
     cx.timer.after(120, () => {
       if (!props()?.stack && window()?.active !== false && this.isChatShown()) this.focusEditor();
     });
@@ -264,7 +232,6 @@ export default class AgentChat extends View {
   close() {
     this.pollGen++;
     this.store?.retireAll();
-    this.outbox?.close();
     const index = commandDialogs.indexOf(this);
     if (index >= 0) commandDialogs.splice(index, 1);
   }
@@ -274,28 +241,14 @@ export default class AgentChat extends View {
     // issued it is closing. All other commands belong to the frontmost chat.
     const dialog = commandDialogs.at(-1);
     if (dialog && dialog !== this && cmd !== "terminal") return;
-    if (cmd === "review") {
-      // Keep the old workspace review shortcut on Herdr's standard Changes view.
-      const placement = props();
-      const tree = layout();
-      const stack = placement?.stack && findNode(tree, placement.stack);
-      const ownsCommand = this.isTogglePart ? stack?.active !== "chat" : !stack || stack.active === "chat";
-      if (!ownsCommand) return;
-      const panel = findNode(tree, "panel");
-      const body = findNode(panel, "panel-body");
-      if (!placement?.overlay && body?.children?.some(c => c.id === "changes" && c.content?.mod === "changes")) {
-        run("layout.select", { stack: body.id, child: "changes" });
-        run("layout.show", { id: panel.id });
-      } else run("mod.open", { name: "changes" });
-      return;
-    }
     if (this.isTogglePart) {
-      if (["toggle", "terminal", "slash"].includes(cmd)) this.switchStack(cmd, cx);
+      if (["toggle", "terminal"].includes(cmd)) this.switchStack(cmd, cx);
+      else if (cmd === "slash") this.typeIntoShownTerminal("/", cx);
     } else if (cmd === "focus") {
       this.focusEditor();
       cx.notify();
-    } else if (cmd === "slash" && !this.showLauncher(this.resolveActiveTarget().active)) {
-      this.toggleSlashPalette(this.resolveActiveTarget().active, cx);
+    } else if (cmd === "slash") {
+      this.openCommands(this.resolveActiveTarget().active, "/");
     } else if (cmd === "toggle" && !props()?.stack) {
       this.openUnderlyingTerminal(this.resolveActiveTarget().active);
       cx.notify();
@@ -322,19 +275,9 @@ export default class AgentChat extends View {
 
   switchTarget(nextAddr, cx) {
     if (this.currentAddress === nextAddr) return;
-    const pendingJump = this.pendingHistoryJump;
-    const historyJump = pendingJump?.focusRequested && pendingJump.target.address === nextAddr &&
-      this.historyOpen && this.history.generation === pendingJump.generation ? pendingJump : null;
     this.scrollSettleGen++;
-    if (!this.suspendedTimeline) this.rememberReadingPosition();
-    this.suspendedTimeline = null;
-    this.timelineAddress = null;
+    this.rememberReadingPosition();
     this.saveCurrentDraft();
-    this.outbox.pause();
-    this.review.close();
-    this.launching = false;
-    this.launcher.leaveHandoff();
-    this.findHit = null;
     this.quoteSelection = null;
     this.currentAddress = nextAddr;
     this.openTerminalOutput = null;
@@ -347,8 +290,6 @@ export default class AgentChat extends View {
         this.composer.set_selected_range(draft.range);
       }
     });
-    this.closeHistory();
-    this.pendingHistoryJump = historyJump;
     this.highlightedCommand = null;
     this.dismissedTrigger = null;
     this.stickToBottom = !this.restorePosition;
@@ -410,7 +351,6 @@ export default class AgentChat extends View {
       this.draftSnapshot = recovered;
     }
     if (!editable) return;
-    this.outbox.edit = null;
     const draft = this.draftStore.validDraft(this.draftStore.answers(addr).find(answer => answer.key === key));
     this.answerEditor.set_value(draft?.value ?? "");
     if (draft?.range) this.answerEditor.set_selected_range(draft.range);
@@ -423,26 +363,6 @@ export default class AgentChat extends View {
     if (saved?.value !== submitted) return;
     this.draftStore.saveAnswer(answer.address, answer, "", null);
     if (this.answer?.address === answer.address && this.answer.key === answer.key) this.answerEditor.set_value("");
-  }
-
-  syncTimelineVisibility(visible) {
-    const addr = this.currentAddress;
-    if (!visible) {
-      if (addr && this.timelineAddress === addr) {
-        this.rememberReadingPosition();
-        this.suspendedTimeline = { addr, anchor: this.readingPositions.get(addr) };
-      }
-      this.timelineAddress = null;
-      return;
-    }
-    if (addr && this.suspendedTimeline?.addr === addr && !this.findHit) {
-      this.restorePosition = this.suspendedTimeline.anchor;
-      this.rowHeights.clear();
-      this.stickToBottom = !this.restorePosition;
-      this.pendingScrollBottom = this.stickToBottom;
-    }
-    this.suspendedTimeline = null;
-    this.timelineAddress = addr;
   }
 
   rememberReadingPosition(evenAtEnd = false) {
@@ -575,7 +495,6 @@ export default class AgentChat extends View {
       const dialog = commandDialogs.at(-1);
       return (!dialog || dialog === this) && this.currentAddress === addr && this.stickToBottom &&
         this.lastRowCount > 0 && !this.pendingScrollBottom && entry && !entry.pendingHistory && !entry.error &&
-        !this.historyOpen && !this.showLauncher(active) && !this.review.isOpenFor(active, this.reviewFolder(active)) &&
         window()?.active !== false && this.isChatShown() && this.scroll.viewport_size().height > 0 && this.isNearBottom();
     };
     const conv = this.conversation(addr);
@@ -620,8 +539,7 @@ export default class AgentChat extends View {
   }
 
   pollInterval(active, conv) {
-    const fast = active?.status === "working" || active?.status === "blocked" || Date.now() < this.fastPollUntil ||
-      Boolean(conv?.slashTrack || conv?.slashMenu);
+    const fast = active?.status === "working" || active?.status === "blocked" || Date.now() < this.fastPollUntil;
     return fast ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   }
 
@@ -650,12 +568,10 @@ export default class AgentChat extends View {
     if (!this.isConversationTarget(active) || active.address !== this.currentAddress) return;
     const conv = this.conversation(active.address);
     if (!conv) return;
-    if (!this.showLauncher(active)) this.maybeMarkSeen(active, cx);
-    this.outbox.observe(active);
+    this.maybeMarkSeen(active, cx);
 
     const wasFollowing = this.stickToBottom;
-    const reading = !this.historyOpen && !this.showLauncher(active) && !this.review.isOpenFor(active, this.reviewFolder(active));
-    if (reading && conv.entry && Date.now() > this.scrollLockUntil) {
+    if (conv.entry && Date.now() > this.scrollLockUntil) {
       // Dragging the scrollbar thumb also releases bottom-follow.
       if (this.stickToBottom && !this.isNearBottom()) this.stickToBottom = false;
       else if (!this.stickToBottom && this.isNearBottom()) this.stickToBottom = true;
@@ -665,6 +581,44 @@ export default class AgentChat extends View {
     if (wasFollowing !== this.stickToBottom || (timed && this.elapsedSecond !== second)) cx.notify();
     this.elapsedSecond = timed ? second : null;
     this.sync.pollScreen(conv, active, cx);
+    this.prefetchHidden(cx);
+  }
+
+  /**
+   * Loads the other agents' conversations one at a time in the background, and
+   * again after each status report, so switching to one shows it at once.
+   */
+  prefetchHidden(cx) {
+    if (this.prefetching || checking() || props()?.overlay) return;
+    for (const term of this.liveData().terminals) {
+      if (term.address === this.currentAddress) continue;
+      const target = this.buildTargetRecord(term.address);
+      if (!target?.isAgent || !this.isConversationTarget(target)) continue;
+      const { conv } = this.store.sync(target);
+      if (!conv?.agentKey || conv.prefetchedSeq === target.seq) continue;
+      conv.prefetchedSeq = target.seq;
+      this.prefetching = true;
+      cx.spawn(async cx => {
+        try {
+          await this.sync.prefetch(conv, target, cx);
+        } finally {
+          this.prefetching = false;
+        }
+      });
+      return;
+    }
+  }
+
+  /**
+   * Render may neither notify, which a synchronous view read does, nor spawn:
+   * a task started during render never resumes after its first await.
+   */
+  refreshAfterRender(cx, resume = false) {
+    cx.timer.after(0, cx => {
+      const conv = resume ? this.conversation(this.currentAddress) : null;
+      if (conv && this.isChatShown()) this.sync.resume(conv, cx);
+      this.refresh(cx, false);
+    });
   }
 
   /** Reads the screen now and, with `force`, the whole transcript again. */
@@ -679,18 +633,13 @@ export default class AgentChat extends View {
   }
 
   conversationChanged(conv, cx, kind) {
+    if (kind !== "screen") this.cacheLater(conv, cx);
     if (conv.address !== this.currentAddress) return;
     if (kind === "session-switched") {
       conv.readingPosition = null;
-      this.suspendedTimeline = null;
       this.restorePosition = null;
       this.rowHeights.clear();
       this.quoteSelection = null;
-      this.findHit = null;
-      if (this.historyOpen) {
-        this.closeHistory();
-        this.focusEditor();
-      }
     }
     if (kind === "session-switched" || (this.stickToBottom && !this.restorePosition)) {
       this.stickToBottom = true;
@@ -701,34 +650,17 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  screenObserved(conv, active, cx) {
-    const entry = conv.entry;
-    const parsed = entry?.termParsed;
-    if (parsed?.meta?.sideChat) {
-      if (this.currentAddress === conv.address) {
-        this.closeHistory();
-        this.outbox.pause();
-      }
-      conv.slashTrack = null;
-      conv.slashFeedback = null;
-      return;
-    }
-    const track = conv.slashTrack;
-    if (track && !parsed?.retryControls && parsed?.controlScreen != null) {
-      this.observeSlashScreen(track, active, parsed.controlScreen, parsed.meta.picker, cx);
-    }
-    if (conv.slashTrack === track && track && !entry.error) this.observeSlashResult(track, active, entry.rawText, cx);
-    this.ensureCommandsLoaded(active, conv.agentKey, false, cx);
-    if (!entry?.error && entry?.source === "terminal" && !entry.sessionError) this.outbox.advance(active, cx);
-  }
-
-  sessionObserved(conv, active, cx) {
-    const jump = this.pendingHistoryJump;
-    if (jump?.focusRequested && jump.target.address === conv.address && this.currentAddress === conv.address) {
-      this.finishProjectHistoryJump(conv.session?.id ?? null, cx);
-    }
-    if (conv.slashTrack) this.observeSlashResult(conv.slashTrack, active, null, cx);
-    if (!conv.entry?.error && conv.session) this.outbox.advance(active, cx, false, conv.session.id);
+  /** Saves changed transcripts together, a few seconds after the first change. */
+  cacheLater(conv, cx) {
+    if (!this.transcripts) return;
+    this.cacheDirty.add(conv);
+    if (this.cacheScheduled) return;
+    this.cacheScheduled = true;
+    cx.timer.after(3000, () => {
+      this.cacheScheduled = false;
+      for (const dirty of this.cacheDirty) this.transcripts.save(dirty);
+      this.cacheDirty.clear();
+    });
   }
 
   waitingForChoice(active) {
@@ -757,7 +689,7 @@ export default class AgentChat extends View {
       // Desktop and core can report different timestamps for the same idle turn.
       // The view clock is compared here; the core clock inside sendVerifiedAction.
       identity: terminal?.identity, viewStatusMs: terminal?.status_ms,
-      prompt, expectPicker: Boolean(prompt?.picker || this.entryOf(addr)?.expectPicker),
+      prompt, expectPicker: Boolean(prompt?.picker),
       beforeReset: this.conversation(addr)?.reset?.baseline,
     };
   }
@@ -775,20 +707,35 @@ export default class AgentChat extends View {
       (!snapshot.sessionId || snapshot.sessionId === current.sessionId) &&
       current.app === snapshot.app && (!snapshot.agentKey || snapshot.agentKey === current.agentKey) &&
       (!snapshot.foregroundProgram || snapshot.foregroundProgram === current.foregroundProgram) &&
-      !this.showLauncher(target) && this.isChatShown();
+      this.isChatShown();
   }
 
   verifiedAction(request, action, cx, stillCurrent = () => true) {
     const selected = snapshot => stillCurrent() && this.isActionTarget(snapshot);
     const identify = (app, argv) => detectFirstClassAgent({ app }, { fgArgv: argv }) ||
       String(app ?? "").toLowerCase().split(/[\\/]/u).pop().replace(/\.(?:exe|cmd)$/i, "");
-    return sendVerifiedAction(request, action, { selected, identify, hc, pause: cx ? ms => cx.sleep(ms) : null });
+    return sendVerifiedAction(request, action, {
+      selected, identify, hc, pause: cx ? ms => cx.sleep(ms) : null,
+      core: address => {
+        const term = this.liveData().terminals.find(term => term.address === address);
+        return term ? { ...term, status: term.report ?? null } : null;
+      },
+      screen: address => this.trustedView(address),
+    });
+  }
+
+  /** The present screen from the attached view, or null when hc read must serve it. */
+  trustedView(address) {
+    const conv = this.conversation(address);
+    const term = this.liveData().terminals.find(t => t.address === address);
+    if (!conv?.viewTrust.usable() || !term?.rows) return null;
+    return readView(terminalRows, address, term.rows);
   }
 
   sendMessage(cx, answerRequest = null) {
-    if (this.outbox.edit || this.attachingTo?.has(this.currentAddress)) return;
+    if (this.attachingTo?.has(this.currentAddress)) return;
     const { active } = this.resolveActiveTarget();
-    if (!this.isConversationTarget(active) || this.showLauncher(active) || active.address !== this.currentAddress ||
+    if (!this.isConversationTarget(active) || active.address !== this.currentAddress ||
       this.waitingForChoice(active) || this.sendingTo.has(active.address)) return;
 
     const reply = answerRequest ?? (this.blockedReply?.address === active.address ? this.blockedReply : null);
@@ -809,49 +756,11 @@ export default class AgentChat extends View {
       cx.notify();
       return;
     }
-    const catalog = !reply && this.getCommandCatalog(active);
-    const command = catalog && matchArmedCommand(text, catalog.items);
-    const unresolved = !command && catalog && slashCommandHead(text);
-    if (unresolved && catalog.loading) {
-      this.sendErrors.set(active.address, READING_COMMANDS);
-      cx.notify();
-      return;
-    }
-    if (command?.requiresArgs && command.category !== "skill" && text.trim() === command.dispatch) {
-      this.sendErrors.set(active.address, `Enter ${command.argHint || "an argument"} after ${command.dispatch}.`);
-      cx.notify();
-      return;
-    }
-    if (command?.category === "builtin" && piLiveControl(catalog.agent, terminalCommandText(command, text.trim()))) {
-      this.dispatchSlashCommand(command, text.trim(), active, rendered, cx);
-      return;
-    }
-    if (!reply && (active.status === "working" || this.draftStore.queue(active.address).length > 0)) {
-      if (unresolved && catalog.agent === "generic") {
-        this.sendErrors.set(active.address, "Send terminal commands after the current turn and queued messages finish.");
-      } else if (unresolved && catalog.unavailable) {
-        this.sendErrors.set(active.address, "Command list unavailable. Reopen the command menu to retry.");
-      } else if (command && command.category !== "skill") {
-        this.sendErrors.set(active.address, "Send harness commands after the current turn and queued messages finish.");
-      } else {
-        this.outbox.add(active, text);
-        this.finishDraft(active.address, text);
-        this.sendErrors.delete(active.address);
-      }
-      cx.notify();
-      return;
-    }
-    if (command && command.category !== "skill") {
-      this.dispatchSlashCommand(command, text.trim(), active, rendered, cx);
-      return;
-    }
-    if (unresolved && (catalog.unavailable || catalog.agent === "generic")) {
-      this.dispatchSlashCommand({ dispatch: unresolved, mode: "passthrough" }, text.trim(), active, rendered, cx);
-      return;
-    }
-
     const addr = active.address;
-    const receipt = this.promptReceipt(addr, text);
+    // A command answers in the harness's own editor, not as a conversation turn.
+    const command = !reply && !answer && text.trimStart().startsWith("/") ? text.trim() : null;
+    const before = this.entryOf(addr);
+    const receipt = command ? null : this.promptReceipt(addr, text);
     if (answer) {
       this.saveAnswer();
       this.sendingAnswers.set(addr, answer.key);
@@ -859,6 +768,12 @@ export default class AgentChat extends View {
     this.sendingTo.add(addr);
     this.sendErrors.delete(addr);
     this.fastPollUntil = Date.now() + 9000;
+    // The prompt shows and the composer clears now; a failed write takes both back.
+    const optimistic = !answer && !command;
+    if (optimistic) {
+      this.recordSentPrompt(addr, text, cx, receipt);
+      this.finishDraft(addr, text);
+    }
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -870,11 +785,13 @@ export default class AgentChat extends View {
           this.finishAnswer(answer, text);
           return;
         }
-        if (!this.ownsPromptReceipt(addr, receipt)) return;
-        this.finishDraft(addr, text);
-        this.recordSentPrompt(addr, text, cx, receipt);
+        if (command) {
+          this.finishDraft(addr, text);
+          this.commandSent(active, command, before, cx);
+        }
       } catch (e) {
         this.sendErrors.set(addr, String(e?.message ?? e));
+        if (optimistic) this.withdrawPrompt(addr, receipt, text);
       } finally {
         if (answer) {
           this.sendingAnswers.delete(addr);
@@ -886,6 +803,40 @@ export default class AgentChat extends View {
         this.refresh(cx, false);
       }
     });
+  }
+
+  commandSent(active, command, before, cx) {
+    const conv = this.conversation(active.address);
+    if (!conv || this.currentAddress !== active.address) return;
+    if (!RESET_COMMAND.test(command)) {
+      this.openCommands(active);
+      return;
+    }
+    const clearedSessions = new Set(conv.reset?.clearedSessions);
+    for (const id of [before?.sessionId, conv.entry?.sessionId]) if (id) clearedSessions.add(id);
+    conv.clear({ at: Date.now(), turn: active.turn ?? 0, baseline: terminalResetBaseline(before?.rawText ?? ""), clearedSessions });
+    this.followLatest(cx);
+  }
+
+  /** Shows the harness's own editor for its commands; `typed` is what the composer already received. */
+  openCommands(active, typed = "") {
+    if (!this.isConversationTarget(active) || props()?.part || checking()) return;
+    this.saveCurrentDraft();
+    openCommandDrawer({ address: active.address, width: this.bodyWidth, typed });
+  }
+
+  /** A "/" typed into an empty composer goes to the harness, which owns its commands. */
+  handOffSlash(cx) {
+    const value = this.composer.value();
+    if (this.answer || !value.startsWith("/") || value.includes("\n")) return false;
+    const { active } = this.resolveActiveTarget();
+    if (!this.isConversationTarget(active) || active.address !== this.currentAddress || this.waitingForChoice(active) ||
+        this.draftStore.draft(active.address)?.value) return false;
+    if (![...value].every(keyFor)) return false;
+    this.composer.set_value("");
+    this.openCommands(active, value);
+    cx.notify();
+    return true;
   }
 
   promptReceipt(addr, text) {
@@ -905,7 +856,6 @@ export default class AgentChat extends View {
   recordSentPrompt(addr, text, cx, receipt = this.promptReceipt(addr, text)) {
     if (!this.ownsPromptReceipt(addr, receipt)) return;
     const conv = this.conversation(addr);
-    conv.slashTrack = null;
     conv.receipts = [...conv.receipts, receipt].slice(-12);
     const target = this.liveTargetOf(conv);
     if (target) conv.entry = composeEntry(conv, target);
@@ -913,8 +863,24 @@ export default class AgentChat extends View {
     this.fastPollUntil = Date.now() + 9000;
   }
 
+  /** Takes back a prompt that never reached the terminal, returning its text to an empty draft. */
+  withdrawPrompt(addr, receipt, text) {
+    const conv = this.conversation(addr);
+    if (conv?.receipts.includes(receipt)) {
+      conv.receipts = conv.receipts.filter(item => item !== receipt);
+      const target = this.liveTargetOf(conv);
+      if (target) conv.entry = composeEntry(conv, target);
+    }
+    if (this.currentAddress === addr) {
+      if (this.composer.value()) return;
+      this.composer.set_value(text);
+      this.saveCurrentDraft();
+    } else if (!this.draftStore.draft(addr)?.value) {
+      this.draftStore.saveDraft(addr, text, null);
+    }
+  }
+
   followLatest(cx) {
-    this.findHit = null;
     this.restorePosition = null;
     this.stickToBottom = true;
     this.pendingScrollBottom = true;
@@ -926,13 +892,7 @@ export default class AgentChat extends View {
   runUserAction(cx, request, action) {
     if (!request) return;
     const addr = request.address;
-    if (this.sendingTo.has(addr)) {
-      // A remote menu can paint before hc acknowledges the slash command.
-      // Revalidate the clicked row after that command releases the terminal.
-      const menu = this.activeInteractiveSlash.get(addr);
-      if (menu?.opening && request.prompt?.picker) menu.nextAction = { request, action };
-      return;
-    }
+    if (this.sendingTo.has(addr)) return;
     this.sendingTo.add(addr);
     this.sendErrors.delete(addr);
     this.fastPollUntil = Date.now() + 6000;
@@ -941,7 +901,6 @@ export default class AgentChat extends View {
       try {
         const res = await this.verifiedAction(request, action, cx);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Terminal action failed").trim());
-        if (action.kind === "option" || ["enter", "escape"].includes(action.key)) this.activeInteractiveSlash.delete(addr);
       } catch (e) {
         this.sendErrors.set(addr, String(e?.message ?? e));
       } finally {
@@ -972,68 +931,16 @@ export default class AgentChat extends View {
     this.runUserAction(cx, request, { kind: "option", index });
   }
 
-  catalogKeyFor(target, agentOverride = null) {
-    if (!target) return "__local__::generic::";
-    const machine = machineOf(target.address) ?? "__local__";
-    const agent = agentOverride ?? this.agentOf(target) ?? "generic";
-    return JSON.stringify([machine, agent, target.cwd || "", target.processId ?? target.address]);
-  }
-
-  agentOf(target) {
-    return detectFirstClassAgent(target, { fgName: target?.foregroundName, fgArgv: target?.foregroundArgv });
-  }
-
-  getCommandCatalog(target) {
-    if (!target) {
-      return { agent: "generic", items: [], disabled: true, loading: false };
-    }
-    const agent = this.agentOf(target) ?? "generic";
-    if (agent === "generic" || slashCommandsDisabled(agent, target.foregroundArgv)) {
-      return { agent, items: [], disabled: true, loading: false };
-    }
-    const cached = this.commandCatalogs.get(this.catalogKeyFor(target, agent));
-    if (cached) return { agent, items: cached.items, loading: cached.loading, unavailable: cached.unavailable };
-    return { agent, items: getStaticCommands(agent), loading: discoversCommands(agent) };
-  }
-
-  ensureCommandsLoaded(target, agentOverride, force, cx) {
-    if (!target || checking()) return;
-    const agent = agentOverride ?? this.agentOf(target) ?? "generic";
-    if (agent === "generic" || slashCommandsDisabled(agent, target.foregroundArgv)) return;
-    const key = this.catalogKeyFor(target, agent);
-    const existing = this.commandCatalogs.get(key);
-    if (!force && existing && (existing.loading || Date.now() - existing.fetchedAt < CMD_CACHE_TTL_MS)) return;
-    const pending = { items: existing?.items ?? getStaticCommands(agent), loading: true, fetchedAt: 0 };
-    this.commandCatalogs.set(key, pending);
-    cx.spawn(async (cx) => {
-      let items = pending.items;
-      let unavailable = true;
-      try {
-        const res = await discoverAgentCommands(target, { agent, cwd: target.cwd || "", pid: target.processId, argv: target.foregroundArgv });
-        if (res.ok) {
-          items = res.items;
-          unavailable = false;
-        }
-      } catch { /* Keep the last available catalog. */ }
-      if (this.commandCatalogs.get(key) === pending) {
-        this.commandCatalogs.set(key, { items, loading: false, unavailable, fetchedAt: Date.now() });
-        if (this.sendErrors.get(target.address) === READING_COMMANDS) this.sendErrors.delete(target.address);
-        cx.notify();
-      }
-    });
-  }
-
-  slashTrigger(value = this.composer.value()) {
+  mentionTrigger(value = this.composer.value()) {
     if (this.answer) return null;
-    const selection = this.composer.selected_range();
-    const draft = parseSlashDraft(value, selection) ?? parseFileMention(value, selection);
+    const draft = parseFileMention(value, this.composer.selected_range());
     if (!draft) return null;
     const dismissed = this.dismissedTrigger;
     return dismissed?.start === draft.start && dismissed.query === draft.query ? null : draft;
   }
 
   fileIndexFor(target, cx) {
-    const cwd = this.reviewFolder(target);
+    const cwd = target?.cwd;
     if (!cwd) return { paths: [], error: "No project folder for this terminal" };
     const on = machineOf(target.address);
     const key = JSON.stringify([on, cwd]);
@@ -1046,7 +953,8 @@ export default class AgentChat extends View {
     }
     entry = { paths: entry?.paths ?? [], loading: true };
     this.fileIndexes.set(key, entry);
-    cx.spawn(async (cx) => {
+    // Suggestions are computed during render, which cannot spawn.
+    cx.timer.after(0, cx => cx.spawn(async (cx) => {
       try {
         entry.paths = await projectFiles(exec, cwd, on);
         entry.items = null;
@@ -1057,38 +965,25 @@ export default class AgentChat extends View {
         entry.loading = false;
         cx.notify();
       }
-    });
+    }));
     return entry;
   }
 
   suggestions(target, draft, cx) {
-    if (draft.prefix === "@") {
-      const index = this.fileIndexFor(target, cx);
-      if (index.loading && !index.paths.length) return { items: [], loading: true };
-      if (index.query !== draft.query || !index.items) {
-        index.query = draft.query;
-        index.items = matchingFiles(index.paths, draft.query);
-      }
-      return { items: index.items ?? [], loading: index.loading, error: index.error };
+    const index = this.fileIndexFor(target, cx);
+    if (index.loading && !index.paths.length) return { items: [], loading: true };
+    if (index.query !== draft.query || !index.items) {
+      index.query = draft.query;
+      index.items = matchingFiles(index.paths, draft.query);
     }
-    const catalog = this.getCommandCatalog(target);
-    if (catalog.agent === "generic" && draft.prefix === "/" && draft.query === "model" && !draft.inline &&
-        this.isConversationTarget(target)) {
-      // A custom agent owns its catalog. Only offer the exact command the user typed.
-      return { items: [{ id: "native:/model", category: "native", mode: "passthrough", name: "/model",
-        dispatch: "/model", description: "Show this agent’s model choices" }] };
-    }
-    return { items: filterCommands(catalog.items, draft), loading: catalog.loading };
+    return { items: index.items ?? [], loading: index.loading, error: index.error };
   }
 
   composerControls() {
-    if (this.answer) return { hasText: Boolean(this.answerEditor.value().trim()), draft: null, command: null };
+    if (this.answer) return { hasText: Boolean(this.answerEditor.value().trim()), draft: null };
     const value = this.composer.value();
     const text = value.trimStart();
-    const draft = this.slashTrigger(value);
-    const command = draft ? null : text.match(/^([/$]\S+)\s/u)?.[1] ?? null;
-    const pickerText = /^\/(?:model|models|thinking|effort|variants)(?:\s|$)/u.test(text) ? text.trim() : null;
-    return { hasText: Boolean(text), draft, command, pickerText };
+    return { hasText: Boolean(text), draft: this.mentionTrigger(value) };
   }
 
   notifyComposerControls(cx, controls = this.composerControls()) {
@@ -1097,7 +992,7 @@ export default class AgentChat extends View {
     const draft = controls.draft;
     const lastDraft = prev?.draft;
     if (
-      !prev || prev.hasText !== controls.hasText || prev.command !== controls.command || prev.pickerText !== controls.pickerText ||
+      !prev || prev.hasText !== controls.hasText ||
       lastDraft?.prefix !== draft?.prefix || lastDraft?.query !== draft?.query ||
       lastDraft?.start !== draft?.start || lastDraft?.end !== draft?.end ||
       lastDraft?.inline !== draft?.inline
@@ -1106,32 +1001,10 @@ export default class AgentChat extends View {
     }
   }
 
-  toggleSlashPalette(active, cx) {
-    if (!active || this.answer || this.getCommandCatalog(active).disabled) return;
-    const open = this.slashTrigger();
-    this.composer.focus();
-    if (open) {
-      this.dismissedTrigger = open;
-    } else {
-      this.dismissedTrigger = null;
-      this.highlightedCommand = null;
-      const catalog = this.getCommandCatalog(active);
-      if (catalog.unavailable) this.ensureCommandsLoaded(active, catalog.agent, true, cx);
-      if (!parseSlashDraft(this.composer.value(), this.composer.selected_range())) {
-        const hasDraft = Boolean(this.composer.value());
-        this.composer.set_selected_range({ start: 0, end: 0 });
-        this.composer.replace(hasDraft ? "/ " : "/");
-        this.composer.set_selected_range({ start: 1, end: 1 });
-      }
-      this.slashList.scroll_to_item(0);
-    }
-    cx.notify();
-  }
-
   handleMenuAction(action, target, cx, fromMenuInput = false) {
     // The Input key binding can arrive before the textarea's focus notification.
     if (!target || (!fromMenuInput && !this.composerFocused) || this.answer || this.waitingForChoice(target)) return false;
-    const draft = this.slashTrigger();
+    const draft = this.mentionTrigger();
     if (!draft) return false;
     if (action === "dismiss") {
       this.dismissedTrigger = draft;
@@ -1147,23 +1020,13 @@ export default class AgentChat extends View {
       const step = action === "next" ? 1 : -1;
       const next = (index + step + items.length) % items.length;
       this.highlightedCommand = items[next].id;
-      this.slashList.scroll_to_item(next);
+      this.suggestList.scroll_to_item(next);
     }
     cx.notify();
     return true;
   }
 
   activateCommand(item, draft, cx) {
-    const opensPicker = ["builtin", "native"].includes(item.category) && pickerCommands.has(item.dispatch) &&
-      (item.mode === "interactive" || ["/model", "/models", "/effort"].includes(item.dispatch));
-    const value = this.composer.value();
-    const standalone = !value.slice(0, draft.start).trim() && !value.slice(draft.end).trim();
-    if (opensPicker && standalone && !this.outbox.edit) {
-      if (!this.isActionTarget(this.messageTarget) || this.sendingTo.has(this.currentAddress)) return;
-      this.completeCommand(item, draft, cx);
-      this.sendMessage(cx);
-      return;
-    }
     this.completeCommand(item, draft, cx);
   }
 
@@ -1174,177 +1037,6 @@ export default class AgentChat extends View {
     this.composer.replace(item.dispatch + " ");
     this.composer.focus();
     cx.notify();
-  }
-
-  slashOwnerMatches(owner, active) {
-    if (!this.conversation(owner.addr)?.owns(owner.token)) return false;
-    if (active?.address === owner.addr && (active.app || active.program?.key) !== owner.app) return false;
-    if (active?.address === owner.addr && active.processId && owner.pid !== active.processId) return false;
-    const sessionId = this.entryOf(owner.addr)?.sessionId;
-    return !owner.sessionId || !sessionId || sessionId === owner.sessionId;
-  }
-
-  startSlashTrack(track, cx) {
-    const { addr } = track.owner;
-    if (!this.slashOwnerMatches(track.owner, this.resolveActiveTarget().active)) return;
-    this.pendingSlashTrack.set(addr, track);
-    // HC acknowledges the write, not the command's completion. Its response
-    // can be silent, or the next terminal/history read can fail altogether, so
-    // stop attributing output once the command can no longer be confirmed.
-    cx.timer.after(15000, () => {
-      if (this.pendingSlashTrack.get(addr) === track) this.pendingSlashTrack.delete(addr);
-    });
-  }
-
-  observeSlashScreen(track, active, screen, picker, cx) {
-    const { owner, command } = track;
-    if (this.pendingSlashTrack.get(owner.addr) !== track || !this.slashOwnerMatches(owner, active)) return;
-    if (picker) {
-      this.pendingSlashTrack.delete(owner.addr);
-      this.slashFeedback.delete(owner.addr);
-    } else {
-      if (owner.agentKey !== "pi" || !screen) return;
-      const model = command === "/model" && piModelForCommand(screen, track.submitted);
-      const level = ["/thinking", "/effort"].includes(command) && piThinkingForCommand(screen, track.submitted);
-      if (!model && !level) return;
-      this.pendingSlashTrack.delete(owner.addr);
-      this.slashFeedback.set(owner.addr, { addr: owner.addr, owner, command, text: level ? "Thinking level: " + level : "Current model: " + model });
-    }
-    cx.notify();
-  }
-
-  observeSlashResult(track, active, raw, cx) {
-    const { owner } = track;
-    const { addr } = owner;
-    if (this.pendingSlashTrack.get(addr) !== track) return;
-    if (!this.slashOwnerMatches(owner, active)) {
-      this.pendingSlashTrack.delete(addr);
-      this.slashFeedback.delete(addr);
-      return;
-    }
-    const entry = this.entryOf(addr);
-    if (!entry) return;
-    if (owner.sessionId && !entry.sessionId) return;
-    if (!owner.sessionId && entry.sessionId) owner.sessionId = entry.sessionId;
-    // Loading older history or recording the command's user echo increases
-    // row counts too. Only a response following this command is evidence.
-    const rows = entry.source === "session" ? entry.sessionMessages ?? [] : [];
-    const anchor = track.anchor ? rows.findIndex(row => row.id === track.anchor) : -1;
-    const appended = anchor >= 0 || track.emptyHistory ? rows.slice(anchor + 1) : [];
-    const user = appended.findIndex(row => row.role === "user");
-    if (user >= 0 && appended[user].text.trim() !== track.submitted.trim()) {
-      this.pendingSlashTrack.delete(addr);
-      return;
-    }
-    const answered = user >= 0 && appended[user + 1]?.role === "assistant";
-    if (answered || (raw != null && (entry.termParsed?.meta?.picker || entry.termParsed?.meta?.approvalLines?.length))) {
-      this.pendingSlashTrack.delete(addr);
-      this.slashFeedback.delete(addr);
-      cx.notify();
-      return;
-    }
-    if (raw == null) return;
-    const result = extractSlashOutputDelta(track.beforeRaw, raw, track.submitted, owner.agentKey);
-    if (result) {
-      if (track.command === "/reload" && /^Reloaded keybindings,/im.test(result)) {
-        if (this.agentOf(active) === "pi") this.ensureCommandsLoaded(active, "pi", true, cx);
-      }
-      this.slashFeedback.set(addr, { addr, owner, command: track.command, text: result });
-      this.pendingSlashTrack.delete(addr);
-      cx.notify();
-    }
-  }
-
-  dispatchSlashCommand(item, rawText, target, rendered, cx, fromControl = false, queued = null) {
-    if (!target || this.sendingTo.has(target.address)) return;
-    const addr = target.address;
-    const prev = this.entryOf(addr);
-
-    const terminalText = terminalCommandText(item, rawText);
-    const track = item.resetsSession ? null : {
-      owner: { addr, app: target.app || target.program?.key, agentKey: rendered.agentKey, pid: rendered.pid,
-        sessionId: prev?.sessionId, token: this.conversation(addr)?.capture() },
-      command: item.dispatch, submitted: terminalText, beforeRaw: null,
-      anchor: prev?.sessionMessages?.at(-1)?.id,
-      emptyHistory: prev?.source === "session" && prev.sessionMessages?.length === 0,
-    };
-    const submitted = this.composer.value();
-    this.pendingSlashTrack.delete(addr);
-    this.sendingTo.add(addr);
-    this.sendErrors.delete(addr);
-    this.slashFeedback.delete(addr);
-    this.fastPollUntil = Date.now() + 12000;
-
-    if (item.mode === "interactive" || item.mode === "passthrough") {
-      this.activeInteractiveSlash.set(addr, {
-        addr,
-        command: item.dispatch,
-        startedAt: Date.now(),
-        opening: true,
-      });
-    }
-    cx.notify();
-
-    cx.spawn(async (cx) => {
-      try {
-        let beforeReset = prev?.rawText ?? "";
-        if (item.resetsSession || track) {
-          const history = item.mode === "interactive" && !item.resetsSession ? 0 : HISTORY_LINES;
-          const snapshot = await readScreen(hc, addr, history);
-          if (snapshot.text != null) {
-            beforeReset = snapshot.text;
-            if (track) track.beforeRaw = beforeReset;
-          }
-        }
-        const startedAt = Date.now();
-        const sameConversation = () => (!queued || queued.current()) &&
-          (!track || this.slashOwnerMatches(track.owner, this.resolveActiveTarget().active));
-        const liveControl = !queued && target.status === "working" && item.category === "builtin" && piLiveControl(rendered.agentKey, terminalText);
-        const action = { kind: liveControl ? "pi-control" : "message", text: terminalText, fromControl };
-        if (queued) Object.assign(action, { queued: true, recoverFromError: target.status === "error", beforeWrite: queued.beforeWrite });
-        const res = await this.verifiedAction(rendered, action, cx, sameConversation);
-        if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Command failed").trim());
-        const owned = sameConversation();
-        queued?.finish(true);
-        if (!owned) return;
-        if (track) this.startSlashTrack(track, cx);
-        if (!fromControl) this.finishDraft(addr, submitted);
-        const conv = this.conversation(addr);
-        if (item.resetsSession && conv) {
-          const clearedSessions = new Set(conv.reset?.clearedSessions);
-          for (const id of [prev?.sessionId, conv.entry?.sessionId]) {
-            if (id) clearedSessions.add(id);
-          }
-          conv.clear({
-            at: startedAt,
-            turn: target.turn ?? 0,
-            baseline: terminalResetBaseline(beforeReset),
-            clearedSessions,
-          });
-          if (this.currentAddress === addr) this.followLatest(cx);
-        }
-      } catch (e) {
-        queued?.finish(false, e);
-        this.pendingSlashTrack.delete(addr);
-        this.activeInteractiveSlash.delete(addr);
-        if (!track || this.slashOwnerMatches(track.owner, this.resolveActiveTarget().active)) {
-          this.sendErrors.set(addr, String(e?.message ?? e));
-        }
-      } finally {
-        this.sendingTo.delete(addr);
-        const menu = this.activeInteractiveSlash.get(addr);
-        if (menu?.opening) {
-          menu.opening = false;
-          const next = menu.nextAction;
-          delete menu.nextAction;
-          if (next && this.currentAddress === addr && this.isChatShown()) {
-            this.runUserAction(cx, next.request, next.action);
-          }
-        }
-        cx.notify();
-        this.schedulePoll(cx, 100);
-      }
-    });
   }
 
   openUnderlyingTerminal(target) {
@@ -1421,22 +1113,20 @@ export default class AgentChat extends View {
     if (!stack) return;
     const { active } = this.resolveActiveTarget();
     const agent = this.isConversationTarget(active);
-    if (!agent || !["toggle", "terminal", "slash"].includes(command)) return;
-    if (command === "slash") {
-      if (agent && stack.active === "main") {
-        this.switchStack("toggle", cx);
-        cx.timer.after(30, () => {
-          const current = this.resolveActiveTarget().active;
-          if (!commandDialogs.length && current?.address === active.address && this.rawOwner(current) === this.rawOwner(active) &&
-            findNode(layout(), stack.id)?.active === "chat") run(`agent-chat.${command}`, {});
-        });
-      }
-      return;
-    }
+    if (!agent || !["toggle", "terminal"].includes(command)) return;
     const child = command === "terminal" || stack.active === "chat" ? "main" : "chat";
     if (agent) this.rawChoices.write("terminal-view", active.address, child === "main" ? this.rawOwner(active) : null);
     if (child !== stack.active) run("layout.select", { stack: stack.id, child });
     cx.notify();
+  }
+
+  /** With the terminal shown in the stack, its own editor takes the command. */
+  typeIntoShownTerminal(key, cx) {
+    const stack = findNode(layout(), props()?.stack ?? "main-stack");
+    const { active } = this.resolveActiveTarget();
+    if (stack?.active !== "main" || !this.isConversationTarget(active)) return;
+    run("pane.focus", { terminal: active.address });
+    cx.spawn(() => hc(["keys", active.address, key]));
   }
 
   /** Binds the active pane to its conversation. True when a different harness replaced the previous one. */
@@ -1444,47 +1134,21 @@ export default class AgentChat extends View {
     if (!active) return false;
     const { replaced } = this.store.sync(active);
     if (!replaced) return false;
-    if (!this.launcherOverlay) this.launching = false;
     if (this.currentAddress === active.address) {
-      this.suspendedTimeline = null;
-      this.timelineAddress = null;
       this.restorePosition = null;
       this.stickToBottom = true;
       this.pendingScrollBottom = true;
       this.rowHeights.clear();
       this.scrollSettleGen++;
     }
-    this.outbox.pause();
-    this.review.close();
-    this.closeHistory();
     this.quoteSelection = null;
-    this.findHit = null;
     return true;
-  }
-
-  showLauncher(active) {
-    return Boolean(this.launching);
-  }
-
-  reviewFolder(active) {
-    if (!active) return null;
-    return active.cwd;
-  }
-
-  openReview(active, cx) {
-    if (!this.isConversationTarget(active)) return;
-    const available = this.draftContextOwner(active);
-    if (!available()) return;
-    this.closeHistory();
-    this.review.open(active, this.reviewFolder(active), cx, available);
   }
 
   focusEditor() {
     const active = this.resolveActiveTarget().active;
-    if (this.showLauncher(active)) this.launcher.focus();
-    else if (!this.isConversationTarget(active)) return;
-    else if (this.historyOpen) this.history.input.focus();
-    else if (this.waitingForChoice(active) && !this.outbox.edit) (this.modelSearch?.input ?? this.handle).focus();
+    if (!this.isConversationTarget(active)) return;
+    if (this.waitingForChoice(active)) this.handle.focus();
     else (this.answer?.editor ?? this.composer).focus();
   }
 
@@ -1500,41 +1164,17 @@ export default class AgentChat extends View {
     // During a conversation, transfer only the editor/root this card replaces.
     const entering = (previous?.addr !== addr || previous.fromTerminal) && props()?.stack && focused()?.terminal === addr;
     next.fromTerminal = Boolean(entering);
-    if (!entering && !this.composerFocused && !this.answerFocused && !this.modelFilterFocused && !this.handle.is_focused()) return;
+    if (!entering && !this.composerFocused && !this.answerFocused && !this.handle.is_focused()) return;
     cx.timer.after(0, () => {
       if (this.controlFocus !== next || this.resolveActiveTarget().active?.address !== addr ||
-          !this.isChatShown() || window()?.active === false || this.historyOpen || this.launching || this.outbox.edit ||
-          this.review.isOpenFor(active, this.reviewFolder(active))) return;
+          !this.isChatShown() || window()?.active === false) return;
       if (entering && focused()?.terminal !== addr) return;
       this.focusEditor();
       if (surface === "choices") next.fromTerminal = false;
     });
   }
 
-  openNewChat(cx) {
-    this.launcher.leaveHandoff();
-    this.outbox.pause();
-    this.launching = true;
-    this.closeHistory();
-    this.review.close();
-    this.launcher.focus();
-    cx.notify();
-  }
 
-  offerHandoff(active, entry, cx) {
-    if (!active || this.resolveActiveTarget().active?.address !== active.address ||
-        this.entryOf(active.address)?.termParsed?.meta.sideChat) return;
-    const text = buildHandoff({
-      title: entry?.sessionTitle || targetDisplayName(active),
-      provider: active.program?.name || active.app,
-      messages: entry?.messages ?? [],
-      firstUser: entry?.firstUser,
-      hasEarlier: entry?.hasEarlier,
-    });
-    if (!text) return;
-    this.openNewChat(cx);
-    this.launcher.offerHandoff(active, text, active.program?.key || active.app, cx);
-  }
 
   appendContext(text, cx, fromAttachment = false) {
     const { active } = this.resolveActiveTarget();
@@ -1553,8 +1193,6 @@ export default class AgentChat extends View {
       const lead = before ? "\n\n".slice(before.match(/\n*$/u)[0].length) : "";
       const tail = after ? "\n\n".slice(after.match(/^\n*/u)[0].length) : "";
       this.composer.replace(lead + text + tail);
-      this.review.close();
-      this.closeHistory();
       this.composer.focus();
     }
     this.saveCurrentDraft();
@@ -1572,9 +1210,9 @@ export default class AgentChat extends View {
       const entry = this.entryOf(addr);
       origin ??= entry?.sessionId;
       return this.currentAddress === addr && current?.address === addr && Boolean(this.conversation(addr)?.owns(token)) &&
-        harnessIdentity(current) === token.conv.identity && current.cwd === active.cwd && !this.outbox.edit &&
+        harnessIdentity(current) === token.conv.identity && current.cwd === active.cwd &&
         Boolean(entry?.termParsed?.meta?.sideChat) === sideChat &&
-        (!origin || entry?.sessionId === origin) && this.isChatShown() && !this.showLauncher(current) &&
+        (!origin || entry?.sessionId === origin) && this.isChatShown() &&
         !this.answer && !this.waitingForChoice(current) && current.status !== "blocked";
     };
   }
@@ -1631,281 +1269,16 @@ export default class AgentChat extends View {
     });
   }
 
-  closeHistory() {
-    this.pendingHistoryJump = null;
-    this.history?.close?.();
-    this.historyOpen = false;
-    this.historyArchive = null;
-    this.historySearchScope = null;
-    this.pendingHistorySearch = null;
-    this.nextArchiveRead = null;
-    this.findHit = null;
-  }
 
-  openHistoryChats(addr) {
-    const entries = new Map([...this.store.byAddress].filter(([, conv]) => conv.entry).map(([key, conv]) => [key, conv.entry]));
-    if (entries.size < 2 || props()?.terminal) return [];
-    return visitedProjectChats(addr, entries, panes(), terminals(), spaces());
-  }
 
-  projectHistoryJump(row, cx) {
-    const source = this.currentAddress;
-    if (!this.historyOpen || !this.history.project) return;
-    const target = this.openHistoryChats(source).find(chat => chat.key === row.chatKey);
-    if (!target) {
-      this.history.projectError = "That chat changed or is no longer available.";
-      cx.notify();
-      return;
-    }
-    const current = this.entryOf(target.address);
-    const query = this.history.input.value();
-    const generation = this.history.generation;
-    const jump = { target, row, query, generation };
-    this.pendingHistoryJump = jump;
-    const active = this.buildTargetRecord(target.address);
-    const stillSelected = () => this.pendingHistoryJump === jump && this.currentAddress === source &&
-      this.resolveActiveTarget().active?.address === source && this.historyOpen && this.history.project &&
-      this.history.generation === generation && this.history.input.value() === query;
-    cx.spawn(async cx => {
-      try {
-        const [core, read] = await Promise.all([hc(["get", target.address, "--json"]), hc(["read", "--json", "--lines", READ_LINES, target.address])]);
-        if (!stillSelected()) return;
-        if (core.code !== 0 || read.code !== 0) throw new Error();
-        const native = JSON.parse(core.stdout), owner = native.foreground || native;
-        const lookup = current.sessionLookup;
-        const screenText = hcReadText(read.stdout);
-        const meta = parseTerminalOutput(screenText, { agentKey: lookup.agent, status: native.status?.state, statusKind: native.status?.kind }).meta;
-        if (owner.pid !== current.processId || (lookup.createdMs != null && native.created_ms !== lookup.createdMs) ||
-            (owner.cwd || native.cwd) !== lookup.cwd || meta.sideChat || meta.approvalKind === "auth" || !this.isConversationTarget(active) ||
-            (lookup.termMeta?.fgName && foregroundProgram(owner.name, owner.argv) !== foregroundProgram(lookup.termMeta.fgName, lookup.termMeta.fgArgv))) throw new Error();
-        const result = await fetchAgentSession(active, { ...lookup, prevRev: current.sessionRev, verifyProject: true, screenText,
-          conversationHint: meta.conversationHint, fingerprint: meta.fingerprint, lastResolvedSession: current.sessionId });
-        if (!stillSelected()) return;
-        const message = (result?.unchanged ? current.sessionMessages : result?.messages)?.find(m => m.id === row.messageId);
-        if (!result?.ok || result.sessionId !== target.sessionId || result.worktreeRoot !== current.worktreeRoot || !message || !historyHitStillMatches(message, row) ||
-            !this.openHistoryChats(source).some(chat => chat.key === target.key)) throw new Error();
-        if (source === target.address) {
-          this.finishProjectHistoryJump(result.sessionId, cx);
-          return;
-        }
-        jump.focusRequested = true;
-        run("pane.focus", { pane: target.paneId });
-        cx.timer.after(2500, cx => {
-          if (stillSelected()) {
-            this.pendingHistoryJump = null;
-            this.history.projectError = "The selected pane could not be focused.";
-            cx.notify();
-          }
-        });
-      } catch {
-        if (stillSelected()) {
-          this.pendingHistoryJump = null;
-          this.history.projectError = "That chat changed or is no longer available.";
-          cx.notify();
-        }
-      } finally {
-        if (!jump.focusRequested && this.pendingHistoryJump === jump) this.pendingHistoryJump = null;
-      }
-    });
-  }
 
-  finishProjectHistoryJump(sessionId, cx) {
-    const jump = this.pendingHistoryJump;
-    this.pendingHistoryJump = null;
-    if (!jump || this.currentAddress !== jump.target.address) return;
-    const addr = this.currentAddress;
-    const entry = this.entryOf(addr);
-    const owner = this.openHistoryChats(addr).find(chat => chat.key === jump.target.key);
-    const message = owner?.messages.find(m => m.id === jump.row.messageId);
-    this.historyOpen = true;
-    this.history.open(this.historyScope(addr, entry?.sessionId));
-    this.history.input.set_value(jump.query);
-    if (sessionId !== jump.target.sessionId || !message || !historyHitStillMatches(message, jump.row)) {
-      this.history.projectError = "That match is no longer in the selected chat.";
-      cx.notify();
-      return;
-    }
-    this.history.openedHit = jump.row;
-    const current = () => this.currentAddress === addr && this.entryOf(addr)?.sessionId === sessionId &&
-      this.entryOf(addr)?.processId === entry.processId ? this.entryOf(addr) : null;
-    this.jumpToMessage(addr, message.id, jump.row, cx, current, true);
-  }
 
-  historyScope(addr, sessionId) {
-    const conv = this.conversation(addr);
-    return JSON.stringify([addr, conv?.identity, conv?.epoch, sessionId]);
-  }
 
-  toggleHistory(cx) {
-    const { active } = this.resolveActiveTarget();
-    if (!this.isConversationTarget(active) || this.entryOf(active.address)?.termParsed?.meta.sideChat) return;
-    this.launching = false;
-    this.review.close();
-    this.historyOpen = !this.historyOpen;
-    if (this.historyOpen) {
-      const addr = this.currentAddress;
-      this.history.open(this.historyScope(addr, this.entryOf(addr)?.sessionId));
-    } else {
-      this.closeHistory();
-      this.focusEditor();
-    }
-    cx.notify();
-  }
 
-  jumpToMessage(addr, messageId, hit, cx, currentEntry, keepOpen = false) {
-    const entry = currentEntry();
-    if (!entry || !this.historyOpen) return;
-    const live = entry.messages.find(m => m.id === messageId);
-    const archive = this.archiveFor(addr, entry);
-    const message = live || archive?.messages.find(m => m.id === messageId);
-    if (!message || !historyHitStillMatches(message, hit)) return;
-    if (archive) archive.preview = live ? null : message;
-    this.historyOpen = keepOpen;
-    this.restorePosition = null;
-    this.stickToBottom = false;
-    this.pendingScrollBottom = false;
-    this.scrollLockUntil = Date.now() + 650;
-    const rowKey = messageViewKey(addr, entry.sessionId, messageId);
-    const blockKey = rowKey + "-b" + hit?.blockIndex;
-    const block = message.blocks?.[hit?.blockIndex];
-    this.findHit = hit?.range ? {
-      key: historyHitKey(rowKey, hit), rowKey, range: hit.range,
-      hit, literal: literalMatch(hit),
-    } : null;
-    if (hit?.activityIndex != null) {
-      const detailKey = blockKey + ":i" + hit.activityIndex;
-      this.expandedActivities.add(blockKey);
-      this.expandedDetails.add(detailKey);
-      if (hit.field === "steps") this.openPlan(detailKey + "-steps", block?.items?.[hit.activityIndex]?.steps);
-    } else if (block?.kind === "plan") {
-      this.openPlan(blockKey, block.steps);
-    } else if (block?.kind === "proposal") {
-      this.expandedDetails.add(blockKey);
-    }
-    const generation = ++this.scrollSettleGen;
-    if (live) cx.timer.after(60, (cx) => {
-      if (generation !== this.scrollSettleGen) return;
-      const latest = currentEntry();
-      const index = latest?.messages.findIndex(m => m.id === messageId) ?? -1;
-      if (index < 0) return;
-      this.scroll.scroll_to_item(index + (latest.hasEarlier ? 1 : 0));
-      cx.notify();
-    });
-    if (keepOpen) this.history.input.focus();
-    else (this.answer?.editor ?? this.composer).focus();
-    cx.notify();
-  }
 
-  archiveFor(addr, entry) {
-    const archive = this.historyArchive;
-    return archive && entry && archive.addr === addr && archive.pid === entry.processId && archive.session === entry.sessionId &&
-      archive.revision === entry.historyRev && archive.query === this.history.input.value().trim() ? archive : null;
-  }
 
-  searchEarlier(active, currentEntry, cx) {
-    const entry = currentEntry();
-    const query = this.history.input.value().trim();
-    if (!this.historyOpen || this.history.project || !this.isChatShown() || !entry?.sessionLookup || !entry.hasEarlier || !query || query.length > 256) return;
-    const addr = active.address;
-    const archive = this.archiveFor(addr, entry) ?? {
-      addr, query, pid: entry.processId, session: entry.sessionId, revision: entry.historyRev, messages: [], context: {}, more: true,
-    };
-    if (archive.busy || !archive.more) return;
-    if (this.archiveRead) {
-      const scope = this.historySearchScope;
-      this.pendingHistorySearch = scope;
-      this.nextArchiveRead = cx => {
-        if (scope && this.historySearchScope === scope) {
-          this.pendingHistorySearch = null;
-          this.searchEarlier(active, currentEntry, cx);
-        }
-      };
-      return;
-    }
-    const before = archive.messages[0]?.id ?? entry.sessionMessages[0]?.id;
-    if (!before) return;
-    this.archiveRead = archive;
-    archive.busy = true;
-    archive.error = null;
-    this.historyArchive = archive;
-    cx.notify();
-    cx.spawn(async cx => {
-      try {
-        const result = await fetchAgentSession(active, { ...entry.sessionLookup, prevRev: null, searchHistory: { query, before } });
-        if (!this.historyOpen || this.historyArchive !== archive || this.archiveFor(addr, currentEntry()) !== archive) return;
-        if (!result.ok || result.sessionId !== archive.session || result.searchChanged ||
-            (result.historyRev ?? result.rev) !== archive.revision || !Array.isArray(result.messages)) {
-          archive.error = "Earlier history could not be read.";
-        } else {
-          archive.messages = [...result.messages, ...archive.messages];
-          Object.assign(archive.context, result.matchContext);
-          archive.more = Boolean(result.hasEarlierMatches && result.messages.length);
-        }
-      } catch {
-        archive.error = "Earlier history could not be read.";
-      } finally {
-        archive.busy = false;
-        this.archiveRead = null;
-        const next = this.nextArchiveRead;
-        this.nextArchiveRead = null;
-        next?.(cx);
-        cx.notify();
-      }
-    });
-  }
 
-  renderArchivedMatch(t, active, archive) {
-    const msg = archive.preview;
-    const adjacent = archive.context[msg.id];
-    const exchange = adjacent ? (msg.role === "user" ? [msg, adjacent] : [adjacent, msg]) : [msg];
-    return v_flex().flex_1().min_h(0).w_full()
-      .child(h_flex().items_center().justify_center().gap(8).py(5)
-        .child(div().text_size(12).text_color(t.muted).child("Earlier in this conversation"))
-        .child(chatButton(t, "history-return-live", "Back to live chat", false, (_e, cx) => this.toggleHistory(cx))))
-      .child(v_flex().id("archive-preview-" + msg.id).flex_1().min_h(0).w_full().py(10).gap(18).overflow_y_scrollbar()
-        .children(exchange.map(row => row.role === "user" ? this.renderUserBubble(t, active.address, row) : this.renderAssistantTurn(t, active, row))));
-  }
 
-  renderTurnIndex(t, active, entry, cx) {
-    const addr = active.address;
-    const token = this.conversation(addr)?.capture();
-    const harness = token ? JSON.stringify([token.conv.identity, token.epoch]) : null;
-    const messages = entry?.messages;
-    const currentEntry = () => {
-      const latest = this.entryOf(addr);
-      if (!entry || !latest || this.currentAddress !== addr || !this.conversation(addr)?.owns(token) ||
-          latest.sessionId !== entry.sessionId) return null;
-      // PTY-only IDs are positions in a bounded screen snapshot and can be reused.
-      return entry.sessionId || latest.messages === messages ? latest : null;
-    };
-    const query = this.history.input?.value().trim();
-    const archive = this.history.project ? null : this.archiveFor(addr, entry);
-    // A single deferred lookup handles typing, IME updates and a transcript
-    // which finishes loading after find opens. Keep navigation responsive.
-    const scope = !this.history.project && query && query.length <= 256 && entry?.hasEarlier && entry.sessionLookup ?
-      JSON.stringify([addr, harness, entry.sessionId, entry.sessionMessages[0]?.id, query]) : null;
-    if (this.historySearchScope !== scope) {
-      this.historySearchScope = scope;
-      this.pendingHistorySearch = scope;
-      if (scope && !archive && cx) cx.timer.after(450, cx => {
-        if (this.historyOpen && this.historySearchScope === scope) {
-          this.pendingHistorySearch = null;
-          this.searchEarlier(active, currentEntry, cx);
-          cx.notify();
-        }
-      });
-    }
-    return this.history.render(t, {
-      address: active.address, entry, archive, searchingSoon: Boolean(scope && this.pendingHistorySearch === scope && !archive), loading: Boolean(this.conversation(addr)?.loadingOlder),
-      openChats: this.openHistoryChats(addr),
-      onProjectJump: (row, cx) => this.projectHistoryJump(row, cx),
-      onClose: cx => { if (this.historyOpen && this.currentAddress === addr) this.toggleHistory(cx); },
-      onQueryChange: () => { this.historyArchive = null; this.findHit = null; this.scrollSettleGen++; },
-      onSearchEarlier: cx => this.searchEarlier(active, currentEntry, cx),
-      onJump: (id, cx, hit, keepOpen) => this.jumpToMessage(addr, id, hit, cx, currentEntry, keepOpen),
-      onLoadEarlier: cx => { if (this.historyOpen && currentEntry()) this.loadEarlier(addr, cx); },
-    }, cx);
-  }
 
   loadEarlier(addr, cx) {
     const conv = this.conversation(addr);
@@ -1966,10 +1339,8 @@ export default class AgentChat extends View {
   }
 
   renderHeader(t, active, entry, tabPanes, activeTabId) {
-    const landing = this.showLauncher(active);
-    const review = active && this.review.isOpenFor(active, this.reviewFolder(active));
     const liveTitle = targetDisplayName(active);
-    const title = landing ? "Agent Chat" : active.pane_name || (active.tab_named && active.tab_name) ||
+    const title = active.pane_name || (active.tab_named && active.tab_name) ||
       (liveTitle !== active.space_name && liveTitle !== active.program?.name ? liveTitle : entry?.sessionTitle || liveTitle);
     const button = (id, glyph, label, action, selected = false, drawLabel = false) =>
       Button.new(id).tab_stop(true).focus(s => s.bg(t.selected)).accessibility_label(label).tooltip(label)
@@ -1983,17 +1354,13 @@ export default class AgentChat extends View {
       .child(h_flex().h(props()?.stack ? 64 : 52).w_full().pl(compact ? 12 : 16).pr(props()?.stack ? 130 : (compact ? 10 : 14))
         .gap(8).items_center()
         .child(h_flex().size(30).flex_none().items_center().justify_center().rounded(8).bg(t.surface)
-          .child(landing ? icon("spark", 17, t.accent) : programIcon(active.program, 17, t.foreground)))
+          .child(programIcon(active.program, 17, t.foreground)))
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(div().truncate().text_size(14).font_semibold().text_color(t.foreground).tooltip(title).child(title))
           .when(Boolean(scope), el => el.child(div().truncate().text_size(11).text_color(t.dim).tooltip(scope).child(scope))))
         .child(h_flex().flex_none().gap(6).items_center()
-          .when(!landing && !review && Boolean(entry?.model), el => el.child(this.renderModelLabel(t, entry, compact)))
-          .when(!landing && Boolean(active.status) && !compact, el => el.child(this.renderStatusPill(t, active)))
-          .when(!landing && !review && Boolean(entry?.sessionId), el => el.child(button("chat-history", "search", "Search this conversation", cx => this.toggleHistory(cx), this.historyOpen)))
-          .when(!landing && Boolean(active.cwd), el => el.child(button("chat-review", "diff", review ? "Back to conversation" : "Review workspace changes",
-            cx => review ? this.review.close(cx) : this.openReview(active, cx), review)))
-          .when(!landing && !review, el => el.child(button("chat-new", "plus", "New chat in this project", cx => this.offerHandoff(active, entry, cx))))
+          .when(Boolean(entry?.model), el => el.child(this.renderModelLabel(t, entry, compact)))
+          .when(Boolean(active.status) && !compact, el => el.child(this.renderStatusPill(t, active)))
           .when(Boolean(active && !props()?.stack), el => el.child(button("chat-open-terminal", "terminal", "Open terminal", () => this.openUnderlyingTerminal(active))))
           .when(Boolean(props()?.overlay), el => el.child(button("chat-close", "close", "Close", () => closeOverlay(props().overlay))))))
       .when(tabPanes.length > 1, el => el.child(h_flex().id("chat-splits").px(12).h(30).gap(4).items_center().overflow_x_scroll()
@@ -2024,7 +1391,7 @@ export default class AgentChat extends View {
 
   renderUserBubble(t, addr, msg) {
     const key = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
-    const content = cachedUserMarkdown(msg, this.findHit?.key === key ? this.findHit.range : null);
+    const content = cachedUserMarkdown(msg, null);
     const files = Array.isArray(msg.attachments) ? msg.attachments : [];
     const count = Array.isArray(msg.attachments) ? files.length : msg.attachments || 0;
     return h_flex()
@@ -2054,12 +1421,10 @@ export default class AgentChat extends View {
               .text_size(14)
               .line_height("21px")
               .text_color(t.foreground)
-              .when(this.findHit?.rowKey === key && this.findHit.literal && historyHitStillMatches(msg, this.findHit.hit),
-                el => el.child(this.renderMatchExcerpt(t)))
               .when(count > 0, el => el.child(h_flex().gap(4).text_size(11).text_color(t.dim)
-                .child("📎").child(this.matchLiteral(t, key + ":files", count + (count === 1 ? " attachment" : " attachments")))))
+                .child("📎").child(count + (count === 1 ? " attachment" : " attachments"))))
               .children(files.map((file, i) => div().text_size(11).text_color(t.dim).child(
-                this.matchLiteral(t, key + ":files:" + i, typeof file === "string" ? file : file?.name || file?.path || "Attachment"))))
+                typeof file === "string" ? file : file?.name || file?.path || "Attachment")))
               .child(
                 this.renderSelectableMarkdown(t, addr, key, content.text, content)
               )
@@ -2100,40 +1465,14 @@ export default class AgentChat extends View {
           .child(div().w(13).flex_none().text_size(12).text_color(color).child(marks[s.status] || "·"))
           .child(div().flex_1().min_w(0).text_size(13)
             .text_color(s.status === "completed" ? t.muted : t.foreground)
-            .child(this.matchLiteral(t, key + ":step" + i, s.label, nested ? s.label :
-              [s.label, s.status?.replace(/_/g, " ")].filter(Boolean).join(" · "))));
+            .child(s.label));
       }))));
   }
 
-  renderMatchExcerpt(t) {
-    const cue = this.findHit.literal;
-    return v_flex().w_full().min_w(0).gap(2).px(8).py(5).border_l(2).border_color(t.accent)
-      .child(div().text_size(10).text_color(t.muted).child(cue.location))
-      .child(h_flex().items_start().flex_wrap().text_size(12).text_color(t.foreground)
-        .when(Boolean(cue.before), row => row.child(div().child(cue.before)))
-        .child(div().bg(t.selected).font_semibold().child(cue.match))
-        .when(Boolean(cue.after), row => row.child(div().child(cue.after))));
-  }
 
-  matchLiteral(t, key, text, source = text) {
-    const hit = this.findHit;
-    if (key !== hit?.key || !hit.literal || source !== hit.hit.source) return text;
-    const { first, last } = hit.literal;
-    // The displayed status chip or plan label may be shorter than its
-    // searchable form. The excerpt keeps the native status visible.
-    if (text !== source || (!first && last === text.length)) return div().bg(t.selected).child(text);
-    return v_flex().w_full().min_w(0)
-      .when(first > 0, box => box.child(div().child(text.slice(0, first - 1))))
-      .child(div().bg(t.selected).child(text.slice(first, last)))
-      .when(last < text.length, box => box.child(div().child(text.slice(last + 1))));
-  }
 
-  markdownView(t, key, markdown, range = this.findHit?.key === key ? this.findHit.range : null) {
-    const view = TextView.markdown(key, markdown).selectable(true).raw_html(false);
-    if (range && range.end <= markdown.length) {
-      view.highlight_range(range.start, range.end, t.selected);
-    }
-    return view;
+  markdownView(t, key, markdown) {
+    return TextView.markdown(key, markdown).selectable(true).raw_html(false);
   }
 
   renderSelectableMarkdown(t, addr, key, markdown, userContent) {
@@ -2205,12 +1544,7 @@ export default class AgentChat extends View {
     if (this.currentAddress !== target.addr || active?.address !== target.addr || !entry?.sessionLookup ||
         entry.sessionId !== target.sessionId || entry.processId !== target.pid || entry.sessionLookup.agent !== target.agent ||
         (active.processId != null && active.processId !== target.pid)) return null;
-    let msg = entry.messages.find(row => row.id === target.messageId);
-    if (!msg && this.historyOpen) {
-      const archive = this.archiveFor(target.addr, entry);
-      const preview = archive?.preview;
-      msg = preview?.id === target.messageId ? preview : archive?.context?.[preview?.id];
-    }
+    const msg = entry.messages.find(row => row.id === target.messageId);
     const result = msg?.id === target.messageId && msg.blocks?.[target.block]?.items?.[target.item]?.result;
     return result?.ref === target.ref ? { active, entry } : null;
   }
@@ -2220,7 +1554,7 @@ export default class AgentChat extends View {
     if (!owner) return;
     const previous = this.outputReader?.key === target.key ? this.outputReader : null;
     if (previous?.pending && previous.offset === offset) return;
-    const request = { key: target.key, offset, pending: true, page: previous?.page, jump: previous?.jump, findHit: this.findHit };
+    const request = { key: target.key, offset, pending: true, page: previous?.page, jump: previous?.jump };
     this.outputReader = request;
     cx.notify();
     cx.spawn(async cx => {
@@ -2270,8 +1604,7 @@ export default class AgentChat extends View {
       ref: result.ref, length: result.length, key };
     const available = Boolean(entry?.sessionLookup && target.sessionId && result.ref);
     const current = this.outputReader;
-    const newSearchHit = this.findHit?.key === detailKey + ":result" && this.findHit !== current?.findHit;
-    const reader = available && current?.key === key && !newSearchHit ? current : null;
+    const reader = available && current?.key === key ? current : null;
     const page = reader?.page;
     const control = (suffix, label, disabled, action) => actionButton(t, `${detailKey}-output-${suffix}`, label)
       .disabled(disabled).px(6).py(3).rounded(4).text_size(11).text_color(disabled ? t.dim : t.accent)
@@ -2301,7 +1634,7 @@ export default class AgentChat extends View {
         .child(div().text_size(11).text_color(t.blocked).child(reader.error))
         .child(control("retry", "Retry", false, cx => this.readSavedOutput(target, reader.offset, cx)))))
       .child(div().font_family("monospace").text_size(11.5).line_height("17px").text_color(t.foreground)
-        .child(page ? page.text : this.matchLiteral(t, detailKey + ":result", result.text)));
+        .child(page ? page.text : result.text));
   }
 
   renderActivityGroup(t, addr, msgId, blockIdx, items, key) {
@@ -2379,7 +1712,7 @@ export default class AgentChat extends View {
                           .truncate()
                           .text_size(12)
                           .text_color(act.kind === "notice" ? t.blocked : t.muted)
-                          .child(this.matchLiteral(t, detailKey + ":title", act.title))
+                          .child(act.title)
                       )
                       .when(Boolean(act.patch), (row) => row
                         .child(div().text_size(11).text_color(t.ansi2).child(`+${act.patch.added}`))
@@ -2387,9 +1720,8 @@ export default class AgentChat extends View {
                       )
                       .when(Boolean(act.result), (row) => row.child(
                         div().text_size(11).text_color(act.result.status === "failed" ? t.ansi1 : t.dim)
-                          .child(this.matchLiteral(t, detailKey + ":status",
-                            ({ failed: "Failed", interrupted: "Interrupted", rejected: "Rejected", completed: "Done", returned: "Returned" })[act.result.status] ||
-                            act.result.status, act.result.status))
+                          .child(({ failed: "Failed", interrupted: "Interrupted", rejected: "Rejected", completed: "Done", returned: "Returned" })[act.result.status] ||
+                            act.result.status)
                       ))
                       .when(hasDetail, (row) =>
                         row.child(
@@ -2405,11 +1737,11 @@ export default class AgentChat extends View {
                     v_flex().ml(13).p(8).rounded(7).bg(t.background).border_1().border_color(t.border)
                       .child(div().pb(4).text_size(11).text_color(t.muted).child("Requested edit"))
                       .when(Boolean(act.patch.file), box => box.child(div().text_size(11).text_color(t.foreground)
-                        .child(this.matchLiteral(t, detailKey + ":file", act.patch.file))))
+                        .child(act.patch.file)))
                       .children(act.patch.lines.map((line, i) => {
                         const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : t.muted;
                         return div().font_family("monospace").text_size(11.5).line_height("17px")
-                          .text_color(color).child(this.matchLiteral(t, detailKey + ":patch" + i, line));
+                          .text_color(color).child(line);
                       }))
                       .when(act.patch.hidden > 0, (box) => box.child(
                         div().pt(4).text_size(11).text_color(t.dim).child(`… ${act.patch.hidden} more lines`)
@@ -2428,7 +1760,7 @@ export default class AgentChat extends View {
                         .text_size(11.5)
                         .line_height("17px")
                         .text_color(t.dim)
-                        .child(this.matchLiteral(t, detailKey + ":detail", act.detail))
+                        .child(act.detail)
                     )
                   )
                   .when(detailOpen && Boolean(act.result?.text), (el) => el.child(
@@ -2493,8 +1825,6 @@ export default class AgentChat extends View {
                 )
               )
           )
-          .when(this.findHit?.rowKey === rowKey && this.findHit.literal && historyHitStillMatches(msg, this.findHit.hit),
-            row => row.child(this.renderMatchExcerpt(t)))
           .children(
             blocks.map((block, bIdx) => {
               const key = rowKey + "-b" + bIdx;
@@ -2596,7 +1926,7 @@ export default class AgentChat extends View {
                   .text_color(t.blocked)
                   .child(title)
               )
-              .when(busy && !search?.error, row => row.child(div().text_size(11).text_color(t.muted).child(filtering ? "Searching…" : "Applying…")))
+              .when(busy, row => row.child(div().text_size(11).text_color(t.muted).child("Applying…")))
           )
           .when(approvalLines.length > 0, (el) =>
             el.child(
@@ -2641,27 +1971,27 @@ export default class AgentChat extends View {
       );
   }
 
-  renderSlashPalette(t, draft, items, loading, error) {
+  renderSuggestions(t, draft, items, loading, error) {
     const target = this.messageTarget;
     const selected = items.find((item) => item.id === this.highlightedCommand) ?? items[0];
     const list = v_flex()
-      .id("slash-palette")
+      .id("file-suggestions")
       .role("list_box")
       .absolute().bottom("100%").left(0).right(0).mb(4)
       .p(4).rounded(12).bg(t.surface).border_1().border_color(t.border).shadow_md()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
     if (!items.length) {
       return list.child(div().px(10).py(8).text_size(12).text_color(t.muted)
-        .child(draft.prefix === "@" ? (error || (loading ? "Finding project files…" : "No matching files")) : loading ? "Loading commands…" : draft.skillsOnly ? "No matching skill" : "No matching command"));
+        .child(error || (loading ? "Finding project files…" : "No matching files")));
     }
-    return list.child(v_flex().id("slash-results")
-      .h(Math.min(SLASH_LIST_H, items.length * SLASH_ROW_H))
-      .overflow_y_scrollbar().track_scroll(this.slashList)
+    return list.child(v_flex().id("file-results")
+      .h(Math.min(SUGGEST_LIST_H, items.length * SUGGEST_ROW_H))
+      .overflow_y_scrollbar().track_scroll(this.suggestList)
       .children(items.map((item) => {
         const on = item === selected;
-        return h_flex().id(`slash-${item.id}`).role("list_box_option").aria_selected(on)
+        return h_flex().id(`file-${item.id}`).role("list_box_option").aria_selected(on)
           .when(on, el => el.aria_active_descendant())
-          .h(SLASH_ROW_H).flex_none().items_center().gap(8).px(8).rounded(6)
+          .h(SUGGEST_ROW_H).flex_none().items_center().gap(8).px(8).rounded(6)
           .when(on, (el) => el.bg(t.selected)).cursor_pointer()
           .on_mouse_move((_e, cx) => {
             if (this.highlightedCommand === item.id) return;
@@ -2670,162 +2000,17 @@ export default class AgentChat extends View {
           })
           .on_click((_e, cx) => {
             if (!this.isActionTarget(target)) return;
-            const current = this.slashTrigger();
+            const current = this.mentionTrigger();
             if (current?.prefix === draft.prefix && current.start === draft.start && current.end === draft.end && current.query === draft.query) {
               this.activateCommand(item, current, cx);
             }
           })
-          .child(icon(item.category === "file" ? "file" : item.category === "skill" ? "spark" : "slash", 13, t.muted))
+          .child(icon("file", 13, t.muted))
           .child(div().min_w(0).truncate().text_size(13).font_semibold().child(item.name || item.dispatch))
           .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted)
             .child(item.description || ""))
           .tooltip([item.dispatch, item.argHint, item.description].filter(Boolean).join(" "));
       })));
-  }
-
-  renderSlashFeedbackCard(t, active) {
-    const fb = this.slashFeedback.get(active?.address);
-    if (!fb || fb.addr !== active?.address || !this.slashOwnerMatches(fb.owner, active)) return null;
-    return v_flex()
-      .id(`slash-fb-${active.address}`)
-      .w_full()
-      .px(12)
-      .py(9)
-      .gap(6)
-      .rounded(12)
-      .bg(t.surface)
-      .border_1()
-      .border_color(t.border)
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(icon("slash", 13, t.accent))
-              .child(
-                div()
-                  .text_size(12)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child(fb.command)
-              )
-          )
-          .child(
-            Button.new("slash-fb-close").tab_stop(true).accessibility_label("Dismiss command result")
-              .tooltip("Dismiss command result").focus(s => s.bg(t.selected))
-              .size(22)
-              .items_center()
-              .justify_center()
-              .rounded(6)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => {
-                if (this.slashFeedback.get(active.address) !== fb) return;
-                this.slashFeedback.delete(active.address);
-                if (this.pendingSlashTrack.get(active.address)?.owner === fb.owner) this.pendingSlashTrack.delete(active.address);
-                cx.notify();
-              })
-              .child(icon("close", 12, t.dim))
-          )
-      )
-      .child(
-        div().id("slash-result-" + active.address).max_h(180).overflow_y_scrollbar()
-          .p(8)
-          .rounded(8)
-          .bg(t.background)
-          .border_1()
-          .border_color(t.border)
-          .text_size(12)
-          .line_height("18px")
-          .text_color(t.muted)
-          .child(fb.text)
-      );
-  }
-
-  syncModelSearch(active, picker, cx) {
-    if (!active || typeof picker?.searchQuery !== "string") {
-      this.modelSearch = null;
-      return;
-    }
-    const request = this.actionSnapshot(active, { picker });
-    const key = JSON.stringify([active.address, request.pid, request.sessionId, request.createdMs, picker.kind]);
-    let field = this.modelSearch;
-    if (field?.key !== key) {
-      const input = this.modelFilterInput;
-      field = this.modelSearch = { key, input, request, query: picker.searchQuery, observed: picker.searchQuery,
-        wanted: picker.searchQuery, busy: false, edited: false, revision: 0, error: null };
-      this.syncModelFilterValue(field, cx);
-    }
-    field.request = request;
-    if (field.observed !== picker.searchQuery) {
-      field.observed = picker.searchQuery;
-      if (!field.busy && !field.edited) {
-        field.wanted = field.query = picker.searchQuery;
-        this.syncModelFilterValue(field, cx);
-      }
-    }
-    if (!field.busy && field.wanted === picker.searchQuery) {
-      field.edited = false;
-      field.query = picker.searchQuery;
-      field.error = null;
-    }
-  }
-
-  syncModelFilterValue(field, cx) {
-    if (field.input.value() === field.wanted) return;
-    const revision = field.revision;
-    cx.timer.after(0, () => {
-      if (this.modelSearch === field && field.revision === revision) field.input.set_value(field.wanted);
-    });
-  }
-
-  queueModelSearch(field, value, cx) {
-    const wanted = value.trim();
-    if (field.wanted === wanted) return;
-    field.wanted = wanted;
-    field.edited = true;
-    field.error = null;
-    const revision = ++field.revision;
-    cx.timer.after(150, cx => {
-      if (field.revision === revision) this.applyModelSearch(field, cx);
-    });
-    cx.notify();
-  }
-
-  applyModelSearch(field, cx) {
-    if (this.modelSearch !== field || field.busy || !field.edited || !this.isActionTarget(field.request)) return;
-    const addr = field.request.address;
-    if (this.sendingTo.has(addr)) {
-      cx.timer.after(150, cx => this.applyModelSearch(field, cx));
-      return;
-    }
-    const query = field.wanted;
-    const request = { ...field.request, prompt: { picker: { ...field.request.prompt.picker, searchQuery: field.query } } };
-    field.busy = true;
-    this.sendingTo.add(addr);
-    cx.spawn(async cx => {
-      try {
-        const res = await this.verifiedAction(request, { kind: "model-search", query }, cx, () => this.modelSearch === field);
-        if (res.code !== 0) throw new Error(res.stderr || "Could not search models.");
-        field.query = query;
-      } catch (e) {
-        field.error = String(e?.message ?? e);
-        field.query = field.observed;
-      } finally {
-        field.busy = false;
-        this.sendingTo.delete(addr);
-        if (this.modelSearch === field) {
-          this.refresh(cx, true);
-          if (query !== field.wanted) this.applyModelSearch(field, cx);
-          cx.notify();
-        }
-      }
-    });
   }
 
   dismissPicker(active, cx) {
@@ -2840,10 +2025,8 @@ export default class AgentChat extends View {
 
   renderPickerCard(t, active, picker) {
     const request = this.actionSnapshot(active, { picker });
-    const search = typeof picker.searchQuery === "string" ? this.modelSearch : null;
     const levels = picker.kind === "pi-thinking";
-    const filtering = Boolean(search && (search.busy || search.wanted !== picker.searchQuery));
-    const busy = (this.sendingTo.has(active.address) && !this.activeInteractiveSlash.get(active.address)?.opening) || filtering;
+    const busy = this.sendingTo.has(active.address);
     const btn = (id, label, primary, onClick) => chatButton(t, id, label, primary, onClick)
       .when(busy && !["pk-term", "model-sign-in-terminal", "pk-esc"].includes(id), el => el.disabled(true).opacity(0.55));
 
@@ -2899,25 +2082,14 @@ export default class AgentChat extends View {
                   )
               )
               .child(h_flex().gap(5).items_center().flex_wrap()
-                .when(busy && !search?.error, row => row.child(div().text_size(11).text_color(t.muted).child(filtering ? "Searching…" : "Applying…")))
+                .when(busy, row => row.child(div().text_size(11).text_color(t.muted).child("Applying…")))
                 .when(pickerPageSteps(picker, "up") > 0, row => row.child(btn("picker-prev-page", "Previous page", false,
                   (_e, cx) => this.runUserAction(cx, request, { kind: "page", key: "up" })).tooltip("Previous page")))
                 .child(div().text_size(11).text_color(t.dim).child(picker.total ? `${picker.position} of ${picker.total}` :
-                  this.activeInteractiveSlash.get(active.address)?.command ?? (picker.kind ? "" : "interactive")))
+                  picker.kind ? "" : "interactive"))
                 .when(pickerPageSteps(picker, "down") > 0, row => row.child(btn("picker-next-page", "Next page", false,
                   (_e, cx) => this.runUserAction(cx, request, { kind: "page", key: "down" })).tooltip("Next page"))))
           )
-          .when(Boolean(search), col => col.child(h_flex().w_full().gap(6).items_center()
-            .child(Input.new(search.input).id("chat-model-search").accessibility_label(levels ? "Search thinking levels" : "Search models")
-              .flex_1().min_w(0).h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground))
-            .when(Boolean(search.wanted), row => row.child(chatButton(t, "clear-model-search", "Clear", false, (_e, cx) => {
-              if (this.modelSearch !== search || !this.isActionTarget(search.request)) return;
-              this.queueModelSearch(search, "", cx);
-              search.input.set_value("");
-              search.input.focus();
-              cx.notify();
-            }).accessibility_label(levels ? "Clear thinking level search" : "Clear model search")))))
-          .when(Boolean(search?.error), col => col.child(div().text_size(12).text_color(t.blocked).child(search.error)))
           .when(typeof picker.searchQuery === "string" && !picker.options.length, col =>
             col.child(div().text_size(12).text_color(t.muted).child(levels ? "No matching levels" : "No matching models")))
           .when(Boolean(picker.notice), row => row.child(div().text_size(12).text_color(t.muted).child(picker.notice)))
@@ -3002,7 +2174,7 @@ export default class AgentChat extends View {
               .when(pickerRowAvailable(picker, picker.selectedOptionIdx) && (picker.kind === "antigravity" || picker.adjustment), row =>
                 row.child(btn("pk-enter", "Apply selection", true, (_e, cx) =>
                   this.sendQuickApproval(cx, request, "enter"))))
-              .when(Boolean(picker.cancelLabel) && !(search && picker.cancelLabel === "Clear search"), row => row.child(btn("pk-esc", picker.cancelLabel, false,
+              .when(Boolean(picker.cancelLabel) && picker.cancelLabel !== "Clear search", row => row.child(btn("pk-esc", picker.cancelLabel, false,
                 (_e, cx) => this.sendQuickApproval(cx, request, "escape"))))
               .child(div().flex_1())
               .child(
@@ -3034,7 +2206,6 @@ export default class AgentChat extends View {
     const approvalKind = termMeta?.approvalKind ?? null;
     const picker = termMeta?.picker ?? null;
     const rows = [];
-
 
     if (entry?.hasEarlier) {
       const loading = Boolean(this.conversation(active.address)?.loadingOlder);
@@ -3176,64 +2347,44 @@ export default class AgentChat extends View {
     };
     const controls = this.composerControls();
     this.renderedComposerControls = controls;
-    const { hasText, draft, command, pickerText } = controls;
+    const { hasText, draft } = controls;
     const isSending = this.sendingTo.has(active?.address);
     const waitingForChoice = this.waitingForChoice(active);
     const attaching = this.attachingTo.has(active?.address);
-    const canSend = !this.outbox.edit && !attaching && !isSending && !waitingForChoice && hasText;
+    const canSend = !attaching && !isSending && !waitingForChoice && hasText;
     const isWorking = active?.status === "working";
-    const target = this.messageTarget = this.actionSnapshot(active);
+    this.messageTarget = this.actionSnapshot(active);
     const stopRequest = isWorking ? this.messageTarget : null;
     const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
     // A native picker replaces the agent's editor, so the draft box stays usable beside it.
-    const inputShown = !waitingForChoice || Boolean(prompt?.picker) || Boolean(this.outbox.edit);
+    const inputShown = !waitingForChoice || Boolean(prompt?.picker);
     const pickerCard = prompt && !prompt.approvalLines?.length ? prompt.picker : null;
     this.blockedReply = prompt && (active?.status === "blocked" || hasAnswerField(prompt))
       ? { ...this.messageTarget, prompt } : null;
-    const queuePanel = active && !entry?.termParsed?.meta.sideChat ? this.outbox.render(t, active) : null;
-    const catalog = this.getCommandCatalog(active);
-    const exact = pickerText && matchArmedCommand(pickerText, catalog.items);
-    const nativeText = exact && terminalCommandText(exact, pickerText);
-    const liveControl = exact?.category === "builtin" && piLiveControl(catalog.agent, nativeText);
-    const willQueue = !liveControl && !this.blockedReply && (isWorking || Boolean(queuePanel));
-    const opensMenu = exact?.category === "builtin" && (exact.mode === "interactive" || (catalog.agent === "grok" && nativeText === "/effort"));
-    const choose = !willQueue && opensMenu && pickerCommands.has(nativeText) ?
-      (["/model", "/models"].includes(nativeText) ? "Choose model" : "Choose level") : null;
     const errText =
       this.sendErrors.get(active?.address) ||
       entry?.error ||
       (entry?.sessionError && entry.source === "session" ? "Showing saved history · " + entry.sessionError : entry?.sessionError);
     const contextBadge = entry?.context;
     const shortcut = window()?.platform === "macos" ? "⌘ Enter" : "Ctrl+Enter";
-    const sendLabel = this.answer ? "Submit answer" : choose || (liveControl ? "Set thinking level" : willQueue ? "Queue follow-up" : "Send message");
-    let hint = `${catalog.disabled ? "" : "/ commands · "}@ files · ${shortcut} send`;
+    const sendLabel = this.answer ? "Submit answer" : "Send message";
+    let hint = `/ commands · @ files · ${shortcut} send`;
     if (props()?.overlay) hint += " · Esc close";
-    if (choose || liveControl) hint = shortcut + " · " + sendLabel;
-    if (willQueue) hint = `${shortcut} queues a follow-up`;
     if (hasAnswerField(prompt)) hint = `${shortcut} answers this question`;
     if (waitingForChoice) hint = ["auth", "permission", "opencode-permission", "pi-input"].includes(prompt?.approvalKind) ||
       ["sign-in", "terminal-only"].includes(prompt?.picker?.kind) ? "Continue in the terminal" : "Choose an option above to continue";
-    if (isSending) hint = ["/model", "/models"].includes(this.activeInteractiveSlash.get(active?.address)?.command) &&
-      this.activeInteractiveSlash.get(active.address)?.opening ? "Opening model list…" : "Sending…";
+    if (isSending) hint = "Sending…";
     if (attaching) hint = "Adding files…";
-    const canSuggest = Boolean(draft) && !this.outbox.edit && !waitingForChoice && !this.blockedReply;
+    const canSuggest = Boolean(draft) && !waitingForChoice && !this.blockedReply;
     const { items, loading, error } = canSuggest ? this.suggestions(active, draft, cx) : { items: [] };
-    const paletteVisible = canSuggest && (!catalog.disabled || draft.prefix === "@" || items.length > 0);
-    const armed = command ? matchArmedCommand(command, catalog.items) : null;
-    const fbCard = active ? this.renderSlashFeedbackCard(t, active) : null;
+    const paletteVisible = canSuggest;
     const progress = active ? this.renderProgress(t, active, entry) : null;
 
     return h_flex()
       .id("chat-composer-wrap")
       .key_context("AgentChatComposer")
       .on_action("agent-chat-send", (_e, cx) => {
-        if (this.outbox.edit) {
-          this.outbox.edit = null;
-          this.composer.focus();
-          cx.notify();
-        } else {
-          send(cx);
-        }
+        send(cx);
         cx.stop_propagation();
       })
       .flex_none()
@@ -3268,13 +2419,11 @@ export default class AgentChat extends View {
                     .on_click((_e, cx) => this.refresh(cx, true)).child("Retry")))
             )
           )
-          .when(Boolean(fbCard), (el) => el.child(fbCard))
-          .when(Boolean(queuePanel), (el) => el.child(queuePanel))
           .when(Boolean(progress), el => el.child(progress))
           .when(Boolean(pickerCard), col => col.child(this.renderPickerCard(t, active, pickerCard)))
           .when(inputShown, col => col.child(
             v_flex().relative()
-              .when(Boolean(active) && !this.blockedReply && !waitingForChoice && !this.outbox.edit,
+              .when(Boolean(active) && !this.blockedReply && !waitingForChoice,
                 el => el.on_drop((event, cx) => this.attachFiles(active, cx, event.paths)))
               .when(items.length > 0, (el) => {
                 el = el.key_context("AgentChatMenu");
@@ -3304,69 +2453,6 @@ export default class AgentChat extends View {
                 editor.focus();
                 cx.stop_propagation();
               })
-              .when(Boolean(armed), (el) =>
-                el.child(
-                  h_flex()
-                    .w_full()
-                    .px(8)
-                    .py(4)
-                    .gap(7)
-                    .items_center()
-                    .rounded(8)
-                    .bg(t.background)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(icon("slash", 12, t.accent))
-                    .child(
-                      div()
-                        .flex_none()
-                        .text_size(11.5)
-                        .font_semibold()
-                        .text_color(t.accent)
-                        .child(armed.name)
-                    )
-                    .when(Boolean(armed.badge), (bEl) =>
-                      bEl.child(
-                        div()
-                          .flex_none()
-                          .text_size(11)
-                          .text_color(t.dim)
-                          .child(armed.badge)
-                      )
-                    )
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .truncate()
-                        .text_size(11)
-                        .text_color(t.dim)
-                        .child(armed.description || "")
-                    )
-                    .when(Boolean(choose), row => row.child(chatButton(t, "armed-open-picker", choose, false, (_e, cx) => {
-                      if (this.isActionTarget(target) && this.composer.value().trim() === pickerText) send(cx);
-                    }).disabled(!canSend)))
-                    .child(
-                      actionButton(t, "armed-cmd-clear", "Clear command")
-                        .size(18)
-                        .items_center()
-                        .justify_center()
-                        .rounded(4)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(t.hover))
-                        .on_click((_e, cx) => {
-                          if (!this.isActionTarget(target)) return;
-                          const head = /^(\s*)(\S+)[ \t]?/u.exec(this.composer.value());
-                          if (head?.[2] !== armed.dispatch) return;
-                          this.composer.set_selected_range({ start: head[1].length, end: head[0].length });
-                          this.composer.replace("");
-                          this.composer.focus();
-                          cx.notify();
-                        })
-                        .child(icon("close", 11, t.dim))
-                    )
-                )
-              )
               .child(
                 Textarea.new(editor).accessibility_label(this.answer ? "Answer the current question" : "Message to agent")
                   .w_full()
@@ -3395,23 +2481,23 @@ export default class AgentChat extends View {
                               .when(!attaching, b => b.cursor_pointer().hover(s => s.bg(t.hover))
                                 .on_click((_e, cx) => this.attachFiles(active, cx)))
                               .child(icon("file", 14, attaching ? t.dim : t.muted))))
-                          .when(!this.answer && !catalog.disabled, row => row.child(
-                            Button.new("chat-slash-btn").tab_stop(true).accessibility_label("Slash commands")
+                          .when(!this.answer && !waitingForChoice, row => row.child(
+                            Button.new("chat-slash-btn").tab_stop(true).accessibility_label("Agent commands")
                               .focus(s => s.border_color(t.accent))
                               .size(24)
                               .flex_none()
                               .items_center()
                               .justify_center()
                               .rounded(7)
-                              .bg(paletteVisible ? t.selected : t.raised)
+                              .bg(t.raised)
                               .border_1()
-                              .border_color(paletteVisible ? t.accent : t.border)
+                              .border_color(t.border)
                               .cursor_pointer()
-                              .tooltip("Slash commands (/)")
+                              .tooltip("Agent commands, skills and settings (/)")
                               .hover((s) => s.bg(t.hover))
                               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                              .on_click((_e, cx) => this.toggleSlashPalette(active, cx))
-                              .child(icon("slash", 13, paletteVisible ? t.accent : t.muted))
+                              .on_click(() => this.openCommands(active, "/"))
+                              .child(icon("slash", 13, t.muted))
                           ))
                       )
                       .when(Boolean(contextBadge), (el) =>
@@ -3476,7 +2562,7 @@ export default class AgentChat extends View {
                           })
                           .child(
                             icon(
-                              willQueue ? "turns" : "send",
+                              "send",
                               15,
                               canSend ? t.solid_foreground : t.dim
                             )
@@ -3485,7 +2571,7 @@ export default class AgentChat extends View {
                   )
               )
               .when(paletteVisible, (el) => el.child(
-                this.renderSlashPalette(t, draft, items, loading, error)
+                this.renderSuggestions(t, draft, items, loading, error)
               ))
           ))
       );
@@ -3493,6 +2579,7 @@ export default class AgentChat extends View {
 
   render(cx) {
     const t = theme();
+    if (this.drawer) return this.drawer.render(t);
     if (this.isTogglePart) {
       const stackId = props()?.stack ?? "main-stack";
       const stack = findNode(layout(), stackId);
@@ -3535,23 +2622,20 @@ export default class AgentChat extends View {
         this.switchTarget(nextAddr, cx);
         if (nextAddr && !checking()) {
           if (this.entryOf(nextAddr)) this.scheduleScrollSettle(cx, nextAddr);
-          this.refresh(cx, false);
+          this.refreshAfterRender(cx);
         }
       }
 
-      if (!this.isConversationTarget(active) && !this.launching) {
+      if (!this.isConversationTarget(active)) {
         const p = props();
         if (p?.overlay && !checking() && !this.closingForShell) {
           this.closingForShell = true;
           cx.timer.after(0, () => {
             this.closingForShell = false;
-            if (!this.launching && !this.isConversationTarget(this.resolveActiveTarget().active)) closeOverlay(p.overlay);
+            if (!this.isConversationTarget(this.resolveActiveTarget().active)) closeOverlay(p.overlay);
           });
         }
         return div();
-      }
-      if (active && !this.showLauncher(active)) {
-        this.maybeMarkSeen(active, cx);
       }
 
       if (this.isChatShown()) {
@@ -3560,9 +2644,7 @@ export default class AgentChat extends View {
         this.lastSeenSeq = active.seq;
         if (this.paused || statusChanged) {
           this.paused = false;
-          this.refresh(cx, false);
-          const conv = this.conversation(active.address);
-          if (conv) this.sync.resume(conv, cx);
+          this.refreshAfterRender(cx, true);
         }
         this.schedulePoll(cx);
       }
@@ -3570,25 +2652,10 @@ export default class AgentChat extends View {
       const entry = active ? this.entryOf(active.address) ?? null : null;
       this.syncAnswer(active, entry);
       const overlay = props()?.overlay;
-      const landing = this.showLauncher(active);
-      if (this.review.context && !this.review.context.available()) this.review.close();
-      const reviewing = !landing && this.review.isOpenFor(active, this.reviewFolder(active));
-      const archive = this.historyOpen && active && this.archiveFor(active.address, entry);
-      this.syncTimelineVisibility(!landing && !reviewing && !archive?.preview);
       const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
-      const picker = prompt?.picker;
-      const livePicker = picker && !prompt.approvalLines?.length ? picker : null;
-      this.syncModelSearch(active, !landing && !reviewing && !archive?.preview ? livePicker : null, cx);
-      this.syncControlFocus(active, this.isChatShown() && !landing && !reviewing && !this.historyOpen && !this.outbox.edit, cx);
+      this.syncControlFocus(active, this.isChatShown(), cx);
       const dismissKey = promptDismissKey(prompt, active?.status);
       const dismissRequest = dismissKey ? this.actionSnapshot(active, prompt) : null;
-      const closeLauncher = cx => {
-        this.launcher.leaveHandoff();
-        this.launching = false;
-        if (overlay && (this.launcherOverlay || !this.isConversationTarget(active))) closeOverlay(overlay);
-        else this.focusEditor();
-        cx.notify();
-      };
 
       return v_flex()
         .id("agent-chat-root")
@@ -3604,24 +2671,6 @@ export default class AgentChat extends View {
           if ((before < 550) !== (size.width < 550)) cx.notify();
         })
         .on_key_down((e, cx) => {
-          if (landing) {
-            if (e.key === "escape" && this.launching) { closeLauncher(cx); cx.stop_propagation(); }
-            return;
-          }
-          if (this.historyOpen) return;
-          if (reviewing) {
-            if (e.key === "escape") { this.review.close(cx); cx.stop_propagation(); }
-            return;
-          }
-          if (this.outbox.edit) {
-            if (e.key === "escape") {
-              this.outbox.edit = null;
-              this.composer.focus();
-              cx.stop_propagation();
-              cx.notify();
-            }
-            return;
-          }
           if (MENU_KEYS[e.keystroke] && this.handleMenuAction(MENU_KEYS[e.keystroke], active, cx)) {
             cx.stop_propagation();
             return;
@@ -3636,27 +2685,18 @@ export default class AgentChat extends View {
           }
         })
         .child(this.renderHeader(t, active, entry, tabPanes, activeTabId))
-        .when(landing, el => el.child(this.launcher.render(t, active, cx, {
-          onStart: closeLauncher,
-          onCancel: this.launching ? closeLauncher : null,
-        })))
-        .when(reviewing, el => el.child(this.review.render(t, (text, cx) => this.appendContext(text, cx))))
-        .when(!landing && !reviewing, (el) =>
-          el
-            .when(this.historyOpen, (row) => row.child(this.renderTurnIndex(t, active, entry, cx)))
-            .child(archive?.preview ? this.renderArchivedMatch(t, active, archive) : this.renderMessages(t, active, entry))
-            .when(!archive?.preview && !this.stickToBottom, (row) => row.child(
-              h_flex().w_full().flex_none().justify_center().child(
-                Button.new("chat-latest").tab_stop(true).focus(s => s.border_color(t.accent)).accessibility_label("Go to latest message").items_center().gap(5).px(10).py(4)
-                  .rounded_full().bg(t.raised).border_1().border_color(t.border)
-                  .cursor_pointer().hover((style) => style.bg(t.hover))
-                  .on_click((_e, cx) => this.followLatest(cx))
-                  .child(icon("chevron-down", 12, t.muted))
-                  .child(div().text_size(12).text_color(t.foreground).child("Latest"))
-              )
+        .child(this.renderMessages(t, active, entry))
+        .when(!this.stickToBottom, (row) => row.child(
+          h_flex().w_full().flex_none().justify_center().child(
+            Button.new("chat-latest").tab_stop(true).focus(s => s.border_color(t.accent)).accessibility_label("Go to latest message").items_center().gap(5).px(10).py(4)
+              .rounded_full().bg(t.raised).border_1().border_color(t.border)
+              .cursor_pointer().hover((style) => style.bg(t.hover))
+              .on_click((_e, cx) => this.followLatest(cx))
+              .child(icon("chevron-down", 12, t.muted))
+              .child(div().text_size(12).text_color(t.foreground).child("Latest"))
+          )
             ))
-            .when(!archive?.preview, col => col.child(this.renderComposer(t, active, entry, cx)))
-        );
+        .child(this.renderComposer(t, active, entry, cx));
     } finally {
       this.frameSnapshot = null;
     }

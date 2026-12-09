@@ -16,94 +16,6 @@ const Chat = await loadNativeView(`
     knownAgents, theme, closeOverlay, nextCommand;
   export const window = () => globalThis.fixture.window ?? { active: true };
 `);
-const { ChatLauncher } = await import("../mods/agent-chat/launch/launcher-view.js");
-
-test("the launcher prefers the project's selected agent and resumes without sending or clearing its new-chat draft", () => {
-  const actions = [];
-  const pi = { key: "pi", name: "Pi", run: ["pi"] }, codex = { key: "codex", name: "Codex", run: ["codex"] };
-  const active = { address: "work/t1", program: { key: "codex" } };
-  const project = { key: JSON.stringify(["work", "work/sp", "/my repo"]), machine: "work", space: "work/sp", folder: "/my repo" };
-  const store = new ComposerState(null);
-  const prompt = "A separate first task.";
-  store.saveDraft(`launch/${project.key}`, prompt, null);
-  const launcher = Object.assign(Object.create(ChatLauncher.prototype), {
-    resolveTarget: () => active, isConversationTarget: () => true, active, project, store,
-    catalogs: new Map([["work", { agents: [pi, codex] }]]),
-    starter: { value: () => prompt, selected_range: () => null, set_value() { assert.fail("resume changed the fresh-chat draft"); } },
-  });
-  globalThis.fixture = { spaces: [{ id: "work/sp", machine: "work", tabs: [{ id: "work/tb" }] }],
-    panes: [{ terminal: active.address, tab: "work/tb", cwd: project.folder }], run: (...args) => actions.push(args) };
-  store.write("launcher-agent", JSON.stringify("work"), "pi");
-  assert.equal(launcher.selected(project), codex);
-  globalThis.testSharedState = new Map([[`agent-chat.launcher.agent.${project.key}`, "pi"]]);
-  assert.equal(launcher.selected(project), pi);
-  assert.equal(launcher.selected({ ...project, key: "another-worktree" }), codex);
-  launcher.isConversationTarget = () => false;
-  assert.equal(launcher.selected({ ...project, key: "another-worktree" }), pi);
-  const cx = { notify() {}, timer: { after() {} } };
-  launcher.start(cx, true);
-  launcher.start(cx, true);
-  assert.deepEqual(actions, [["tab.new", { argv: ["pi", "--continue"], folder: project.folder, space: project.space }]]);
-  assert.equal(store.draft(`launch/${project.key}`).value, prompt);
-  launcher.pending = null;
-  fixture.panes[0].cwd = "/another-checkout";
-  launcher.start(cx, true);
-  assert.equal(actions.length, 1);
-  delete globalThis.testSharedState;
-});
-
-test("launch errors retain the editor and an accepted launch keeps a recoverable message in its project", t => {
-  globalThis.testSharedState = new Map();
-  t.after(() => delete globalThis.testSharedState);
-  const active = { address: "t1" };
-  const project = { key: JSON.stringify([null, "work", "/repo"]), space: "work", machine: null, folder: "/repo" };
-  const agent = { key: "opencode", name: "OpenCode", run: ["opencode"] };
-  const cx = { notify() {}, timer: { after() {} } };
-  function editor() {
-    let value = "";
-    return { value: () => value, set_value: text => { value = text; }, selected_range: () => null, set_selected_range() {}, focus() {} };
-  }
-  function launcher() {
-    return Object.assign(Object.create(ChatLauncher.prototype), {
-      active, project, resolveTarget: () => active, isConversationTarget: () => false,
-      catalogs: new Map([[null, { agents: [agent] }]]), store: new ComposerState(null),
-      starter: editor(), transfer: editor(),
-    });
-  }
-  globalThis.fixture = { spaces: [{ id: "work", tabs: [{ id: "tab" }] }],
-    panes: [{ terminal: active.address, tab: "tab", cwd: "/repo" }],
-    run() { throw new Error("Machine offline"); } };
-  const view = launcher();
-  view.starter.set_value("Fix the startup bug.");
-  view.start(cx);
-  assert.equal(view.failure, "Machine offline");
-  assert.equal(view.starter.value(), "Fix the startup bug.");
-  let dispatches = 0;
-  fixture.run = () => { dispatches++; return null; }; // No receipt for the launched process.
-  view.start(cx);
-  assert.equal(view.starter.value(), "");
-  const reopen = launcher();
-  reopen.restorePrevious({ ...project, key: "another checkout" }, cx);
-  assert.equal(reopen.starter.value(), "");
-  reopen.starter.set_value("A newer draft");
-  reopen.restorePrevious(project, cx);
-  assert.equal(reopen.starter.value(), "A newer draft");
-  reopen.starter.set_value("");
-  reopen.restorePrevious(project, cx);
-  assert.equal(reopen.starter.value(), "Fix the startup bug.");
-  assert.equal(reopen.store.draft(`launch/${project.key}`).value, "Fix the startup bug.");
-
-  view.pending = null;
-  view.starter.set_value("A separate opening draft");
-  view.handoff = { address: "t1", sourceKeys: [] };
-  view.transfer.set_value("Edited handoff context");
-  view.start(cx);
-  assert.equal(view.starter.value(), "A separate opening draft");
-  const recoverHandoff = launcher();
-  recoverHandoff.restorePrevious(project, cx);
-  assert.equal(recoverHandoff.starter.value(), "Edited handoff context");
-  assert.equal(dispatches, 2);
-});
 
 test("native shells and TUIs keep their pane, including after an agent leaves or the selected split changes", () => {
   const chat = new Chat();
@@ -118,7 +30,6 @@ test("native shells and TUIs keep their pane, including after an agent leaves or
   const calls = [];
   assert.equal(chat.resolveActiveTarget().active.address, "t2");
   assert.equal(chat.preferredChild(chat.resolveActiveTarget().active), "main");
-  assert.equal(chat.showLauncher(chat.resolveActiveTarget().active), false);
   chat.selectSplitPane("previous-tab", "t1");
   chat.selectSplitPane("tb", "t1");
   assert.deepEqual(calls, [["pane.focus", { terminal: "t1" }]]);
@@ -185,15 +96,14 @@ test("the stack controller rechecks deferred selection, keeps explicit terminal 
   assert.equal(view.preferredChild(agent), "chat");
 });
 
-test("palette commands go to the open chat dialog and preserve the native terminal underneath", (t) => {
+test("palette commands go to the open chat dialog, and a command reaches the shown terminal's own editor", (t) => {
   const active = { address: "r/t1", app: "codex", processId: 34, program: { agent: true } };
   const stack = { id: "main-stack", active: "main" };
   const calls = [], timers = [];
-  const cx = { notify() {}, spawn() {}, timer: { after: (_delay, callback) => timers.push(callback) } };
+  const spawned = [];
+  const cx = { notify() {}, spawn: fn => spawned.push(fn), timer: { after: (_delay, callback) => timers.push(callback) } };
   const makeChat = () => Object.assign(new Chat(), {
-    currentAddress: active.address, resolveActiveTarget: () => ({ active }),
-    review: { close() {} },
-    history: { open() {} }, focusEditor() {}, launcher: { focus() {}, leaveHandoff() {} }, outbox: { pause() {}, close() {} },
+    currentAddress: active.address, resolveActiveTarget: () => ({ active }), focusEditor() {},
   });
   const controller = Object.assign(makeChat(), { isTogglePart: true, rawChoices: new ComposerState(null) });
   controller.rawChoices.write("terminal-view", active.address, controller.rawOwner(active));
@@ -209,7 +119,7 @@ test("palette commands go to the open chat dialog and preserve the native termin
   globalThis.fixture = { layout: stack, run(name, args) {
     calls.push(name);
     if (name === "layout.select") stack.active = args.child;
-  } };
+  }, hc: async args => { calls.push(args.join(" ")); return { code: 0, stdout: "" }; } };
   select(dialog);
   dialog.listenForCommands(cx);
   t.after(() => dialog.close());
@@ -217,15 +127,16 @@ test("palette commands go to the open chat dialog and preserve the native termin
     deliver(cmd, [controller, dialog]);
     broadcast(cmd);
   }
-  assert.ok(!dialog.launching && !dialog.historyOpen);
   assert.equal(stack.active, "main");
   assert.deepEqual(calls, []);
   assert.deepEqual(timers, []);
   dialog.close();
+  // The shown terminal's own editor takes the command; the stack stays put.
   broadcast("slash");
-  assert.equal(stack.active, "chat");
-  timers.shift()(cx);
-  assert.deepEqual(calls, ["layout.select", "agent-chat.slash"]);
+  spawned.pop()(cx);
+  assert.equal(stack.active, "main");
+  assert.deepEqual(calls, ["pane.focus", "keys r/t1 /"]);
+  calls.length = 0;
   select(dialog);
   dialog.listenForCommands(cx);
   deliver("terminal", [dialog, controller, background]);
@@ -240,7 +151,7 @@ test("a delayed history reader cannot hide a live request, acknowledge delivery,
   const view = Object.assign(new Chat(), {
     resolveActiveTarget: () => ({ active }), isChatShown: () => true, currentAddress: addr,
     liveTargetOf: conv => conv.alive && active.processId === 41 ? active : null,
-    ensureCommandsLoaded() {}, outbox: { advance: () => assert.fail("unconfirmed history advanced the queue") },
+    ensureCommandsLoaded() {},
   });
   const conv = seed(view, active);
   conv.session = { id: "thread-a", rev: "revision-a", messages: oldRows, raw: {}, processId: 41 };
@@ -269,87 +180,11 @@ test("a delayed history reader cannot hide a live request, acknowledge delivery,
   assert.equal(view.entryOf(addr), null);
 });
 
-test("the project opening draft moves between a dialog and stack with its selection", t => {
-  globalThis.testSharedState = new Map();
-  t.after(() => delete globalThis.testSharedState);
-  const project = { key: "worktree A" };
-  const cx = { timer: { after: (_delay, fn) => fn() } };
-  const fresh = () => {
-    let value = "", range = { start: 0, end: 0 };
-    return Object.assign(Object.create(ChatLauncher.prototype), {
-      store: new ComposerState(null), starter: {
-        selected_range: () => range, value: () => value,
-        set_value(text) { value = text; }, set_selected_range(next) { range = next; },
-      },
-    });
-  };
-  const dialog = fresh(), stack = fresh();
-  dialog.selectProject(project, cx);
-  stack.selectProject(project, cx);
-  dialog.starter.set_value("A saved opening prompt");
-  dialog.starter.set_selected_range({ start: 2, end: 7 });
-  dialog.saveTask();
-  dialog.leaveHandoff();
-  stack.selectProject(project, cx);
-  assert.equal(stack.starter.value(), "A saved opening prompt");
-  assert.deepEqual(stack.starter.selected_range(), { start: 2, end: 7 });
-  stack.starter.set_value("");
-  stack.starter.set_selected_range({ start: 0, end: 0 });
-  stack.saveTask();
-  stack.publishTask();
-  dialog.selectProject(project, cx);
-  assert.equal(dialog.starter.value(), "");
-  dialog.selectProject({ key: "worktree B" }, cx);
-  assert.equal(dialog.starter.value(), "");
-});
-
-test("workspace review delegates once to the stock Changes panel or its overlay", () => {
-  const calls = [], stack = { id: "main-stack", active: "chat" };
-  const view = new Chat(), toggle = Object.assign(new Chat(), { isTogglePart: true });
-  globalThis.fixture = { props: { stack: "main-stack" }, run: (...args) => calls.push(args),
-    layout: { id: "root", children: [stack, { id: "panel", children: [{ id: "panel-body",
-      children: [{ id: "changes", content: { mod: "changes" } }] }] }] } };
-  const show = () => { toggle.handleCommand("review", {}); view.handleCommand("review", {}); };
-  show();
-  const panel = [["layout.select", { stack: "panel-body", child: "changes" }], ["layout.show", { id: "panel" }]];
-  assert.deepEqual(calls.splice(0), panel);
-  stack.active = "main";
-  show();
-  assert.deepEqual(calls.splice(0), panel);
-  fixture.layout.children.pop();
-  show();
-  assert.deepEqual(calls.splice(0), [["mod.open", { name: "changes" }]]);
-});
-
-test("a diff citation remains tied to the draft that opened the selector", () => {
-  let active = { address: "box/t1", app: "codex", processId: 10, cwd: "/repo" };
-  const entry = { sessionId: "one" };
-  const view = Object.assign(new Chat(), { currentAddress: active.address,
-    outbox: {}, isChatShown: () => true, waitingForChoice: () => false,
-    resolveActiveTarget: () => ({ active }) });
-  const conv = seed(view, active, entry);
-  const available = view.draftContextOwner(active);
-  assert.ok(available());
-  entry.sessionId = "two";
-  assert.equal(available(), false);
-  entry.sessionId = "one";
-  active = { ...active, processId: 11 };
-  assert.equal(available(), false);
-  active.processId = 10;
-  entry.termParsed = { meta: { sideChat: true } };
-  assert.equal(available(), false);
-  delete entry.termParsed;
-  assert.ok(available());
-  conv.clear({ clearedSessions: new Set() });
-  conv.entry = entry;
-  assert.equal(available(), false);
-});
-
 test("quoting an excerpt replaces the selected draft text in one native edit", () => {
   const active = { address: "t1" }, saved = [], edits = [];
   let value = "前📝\n差し替え\n\n後", range = { start: 4, end: 8 };
   const view = Object.assign(new Chat(), { currentAddress: "t1", resolveActiveTarget: () => ({ active }),
-    isConversationTarget: () => true, review: { close() {} }, closeHistory() {}, saveCurrentDraft: () => saved.push(value),
+    isConversationTarget: () => true, saveCurrentDraft: () => saved.push(value),
     composer: { value: () => value, selected_range: () => range, focus() {}, replace: text => {
       edits.push(text);
       value = value.slice(0, range.start) + text + value.slice(range.end);
@@ -377,9 +212,9 @@ test("attachments use the returned destination on the target, retain partial suc
   const request = active;
   const added = [], calls = [], tasks = [];
   const view = Object.assign(new Chat(), {
-    currentAddress: active.address, outbox: {},
+    currentAddress: active.address,
     attachingTo: new Map(), sendErrors: new Map(), isChatShown: () => true,
-    showLauncher: () => false, resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
+    resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
     appendContext: path => added.push(path),
   });
   seed(view, active);
@@ -416,9 +251,9 @@ test("a desktop drop stages each reachable WSL file and reports only the files t
   const active = { address: "remote/t5", app: "pi", processId: 1 }, address = active.address;
   const added = [], sources = [], copies = [], tasks = [];
   const view = Object.assign(new Chat(), {
-    currentAddress: address, outbox: {},
+    currentAddress: address,
     attachingTo: new Map(), sendErrors: new Map(), isChatShown: () => true,
-    showLauncher: () => false, resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
+    resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
     appendContext: ref => added.push(ref),
   });
   const conv = seed(view, active);
@@ -448,10 +283,9 @@ test("a desktop drop stages each reachable WSL file and reports only the files t
     "Attached file: /staged/second-drop"]);
   assert.equal(view.sendErrors.get(address), "bad: out of space\nunsafe: Invalid attachment path.");
   for (const changeDestination of [
-    () => conv.clear({ clearedSessions: new Set() }), () => { view.outbox.edit = {}; },
+    () => conv.clear({ clearedSessions: new Set() }),
     () => setEntry(view, address, { termParsed: { meta: { sideChat: true } } }),
   ]) {
-    view.outbox.edit = null;
     setEntry(view, address, null);
     fixture.hc = () => {
       changeDestination();
@@ -488,11 +322,11 @@ test("adding a reference during editing keeps the user's current selection and r
 
 test("only the completed turn still visible at the end of the live timeline is marked seen", async () => {
   const active = { address: "work/t1", app: "pi", status: "done", processId: 10, turn: 2, seq: 7 };
-  let selected = active, reviewing = false, response;
+  let selected = active, response;
   const calls = [], tasks = [];
   const view = Object.assign(new Chat(), {
     currentAddress: active.address, lastRowCount: 2, stickToBottom: true, isChatShown: () => true, isNearBottom: () => true,
-    scroll: { viewport_size: () => ({ height: 400 }) }, review: { isOpenFor: () => reviewing }, reviewFolder() {},
+    scroll: { viewport_size: () => ({ height: 400 }) },
     resolveActiveTarget: () => ({ active: selected }),
   });
   seed(view, active, { messages: [{}] });
@@ -504,69 +338,66 @@ test("only the completed turn still visible at the end of the live timeline is m
   const cx = { spawn(fn) { tasks.push(fn()); } };
   view.stickToBottom = false;
   view.maybeMarkSeen(active, cx);
-  view.stickToBottom = true;
-  reviewing = true;
-  view.maybeMarkSeen(active, cx);
   assert.equal(tasks.length, 0);
-  reviewing = false;
-  for (const state of ["switch", "search", "new turn", "visible"]) {
+  view.stickToBottom = true;
+  for (const state of ["switch", "new turn", "visible"]) {
     response = Promise.withResolvers();
     selected = active;
     view.maybeMarkSeen(active, cx);
     assert.equal(tasks.length, 1);
     if (state === "switch") selected = { ...active, address: "work/t2" };
-    if (state === "search") view.historyOpen = true;
     response.resolve({ code: 0, stdout: JSON.stringify({ turn: state === "new turn" ? 3 : 2, pid: 10 }) });
     await tasks.shift();
     if (state !== "visible") assert.equal(calls.length, 0);
-    view.historyOpen = false;
   }
   assert.deepEqual(calls, [["label", active.address, "herdr.seen=2"]]);
 });
 
 test("a slow file refresh keeps the last project matches available while replacing expired folder indexes", async () => {
-  const view = Object.assign(new Chat(), { fileIndexes: new Map(), reviewFolder: t => t.cwd });
+  const view = Object.assign(new Chat(), { fileIndexes: new Map() });
   const target = { address: "r/t1", cwd: "/repo" };
   view.fileIndexes.set(JSON.stringify(["r", "/repo"]), { paths: ["a-old"], expires: 0 });
   view.fileIndexes.set(JSON.stringify(["r", "/other"]), { paths: ["a-other"], expires: 0 });
   const draft = { prefix: "@", query: "a-" };
   let finish;
   const pending = Promise.withResolvers();
-  const cx = { spawn(fn) { finish = fn(cx); }, notify() {} };
+  const timers = [];
+  const cx = { spawn(fn) { finish = fn(cx); }, notify() {}, timer: { after: (_ms, fn) => timers.push(fn) } };
   globalThis.fixture = { exec: () => pending.promise };
   assert.deepEqual(view.suggestions(target, draft, cx).items.map(i => i.name), ["a-old"]);
   assert.equal(view.fileIndexes.size, 1);
+  // Suggestions are drawn during render; the read starts once it is over.
+  assert.equal(finish, undefined);
+  timers.shift()(cx);
   pending.resolve({ code: 0, stdout: "a-new\0" });
   await finish;
   assert.deepEqual(view.suggestions(target, draft, cx).items.map(i => i.name), ["a-new"]);
 });
 
-test("a terminal action rejects a write once the desktop status, turn or process moved on", async () => {
+test("a terminal action verifies against Herdr's in-process record and rejects a write once its status, turn or process moved on", async () => {
   const foreground = { name: "agy", argv: ["agy"], pid: 123 };
   const active = { address: "t6", app: "antigravity", processId: 123, status: "idle", reportedAt: 100, turn: 20 };
-  const terminal = { address: active.address, foreground, turn: 20, status_ms: 100 };
-  const core = { foreground, turn: 20, status_ms: 999, created_ms: 1, status: { app: "antigravity", state: "idle" } };
-  const sent = [];
+  const terminal = { address: active.address, foreground, turn: 20, status_ms: 100, created_ms: 1,
+    report: { app: "antigravity", state: "idle" } };
+  const calls = [];
   globalThis.fixture = { terminals: [terminal], hc: async args => {
-    if (args[0] === "get") return { code: 0, stdout: JSON.stringify(core) };
-    if (args[0] === "read") return { code: 0, stdout: '{"text":"Ready"}' };
-    sent.push(args);
-    return { code: 0, stdout: "" };
+    calls.push(args);
+    return args[0] === "read" ? { code: 0, stdout: '{"text":"Ready"}' } : { code: 0, stdout: "" };
   } };
   const view = Object.assign(new Chat(), { currentAddress: active.address,
-    resolveActiveTarget: () => ({ active }), showLauncher: () => false, isChatShown: () => true });
+    resolveActiveTarget: () => ({ active }), isChatShown: () => true });
   seed(view, active);
   const snapshot = view.actionSnapshot(active);
   const send = () => view.verifiedAction(snapshot, { kind: "message", text: "/model" }, null);
   await send();
-  assert.deepEqual(sent, [["send", "--if", "idle", "--", "t6", "/model"]]);
+  assert.deepEqual(calls.filter(args => args[0] !== "read"), [["send", "--if", "idle", "--", "t6", "/model"]]);
   terminal.status_ms++;
   await assert.rejects(send, /changed/i);
   terminal.status_ms--;
-  core.turn++;
+  terminal.turn++;
   await assert.rejects(send, /changed/i);
-  core.turn--;
-  core.foreground = { ...foreground, pid: 124 };
+  terminal.turn--;
+  terminal.foreground = { ...foreground, pid: 124 };
   await assert.rejects(send, /changed/i);
-  assert.equal(sent.length, 1);
+  assert.equal(calls.filter(args => args[0] === "send").length, 1);
 });

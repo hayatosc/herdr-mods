@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractSlashOutputDelta, parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
 
 const rule = "─".repeat(86);
@@ -120,13 +120,4 @@ test("Pi command screens claim the composer even when the CLI still reports done
   assert.equal(auth.meta.picker.kind, "sign-in");
   assert.equal(auth.meta.approvalKind, null);
   assert.ok(!JSON.stringify(auth).includes("test-input-marker"));
-});
-
-test("Pi command feedback excludes its fixed editor and preserves the heading of a long result", () => {
-  const frame = rows => [" Startup notice", ...rows, "", rule, "", rule, "/case/project",
-    "0.0%/128k (auto)                      (localtest) herdr-test", "RTK disabled: rtk binary not found in PATH"].join("\n");
-  const rows = [" Usage summary", ...Array.from({ length: 30 }, (_, i) => " Count for group " + (i + 1))];
-  assert.equal(extractSlashOutputDelta(frame([]), frame(rows), "/tok", "pi"),
-    rows.map(row => row.trim()).join("\n"));
-  assert.equal(extractSlashOutputDelta(frame([]), frame([]), "/fast", "pi"), null);
 });

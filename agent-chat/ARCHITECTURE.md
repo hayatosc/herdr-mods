@@ -25,28 +25,23 @@ logic out of `main.js`:
   `chatButton`); `ui/format.js` — pure display formatting (model names,
   elapsed time, turn durations).
 
-Subviews that already own their own state live in `history/history-view.js`,
-`launch/launcher-view.js`, and `review/review-view.js`.
-
 ## Naming rules
 
 - Use kebab-case file names and name the concept, not the layer.
 - `*-view.js` — a GPUI `View` subclass.
 - `*-state.js` — UI-free state (no `gpui-kit` / `gpui-base` imports).
 - `*-data.js` — pure parsing and formatting of external data.
-- `*-index.js` — indexes and paginated search over already-parsed data.
 - `terminal-*.js` — live terminal-screen parsing and action verification.
 - `controls-<harness>.js` — harness-specific screen controls (Claude Code,
   Codex, Grok, Pi, ...).
-- `slash-*.js` — slash command catalog, native command names, and discovery.
 - Keep feature folders aligned with those roles: `core/`, `agents/`, `chat/`,
-  `screen/`, `slash/`, `history/`, `launch/`, `review/`, `ui/`. Only `main.js`,
+  `screen/`, `ui/`. Only `main.js`,
   `ui.js`, `mod.json`, and `icons/` live at the mod root.
 - Avoid generic `util.js` / `helpers.js`. If a helper is UI-free but only the
   View uses it, `chat/chat-helpers.js` is the owner. If it renders GPUI nodes,
   `ui.js` is the owner.
 
-One concept has one owner. Do not add a second queue, picker parser, icon
+One concept has one owner. Do not add a second picker parser, icon
 helper, or Markdown cache in a neighboring module.
 
 ## Conversations own their state
@@ -56,7 +51,7 @@ the harness identity (`core/target.js` `harnessIdentity`: app, process, launch
 time). `core/conversation.js` keeps one `Conversation` object per address in a
 `ConversationStore`. When another harness or process takes the pane, the store
 retires the old object and creates a new one, so everything scoped to the
-conversation (transcript, screen, receipts, errors, slash tracking, reading
+conversation (transcript, screen, receipts, errors, view trust, reading
 position) disappears with it. An in-place reset (`/clear`) advances its
 `epoch` instead.
 
@@ -78,6 +73,7 @@ the last screen, the last transcript read and the optimistic receipts.
 | `chat/chat-helpers.js` | UI-free View helpers (status labels, activity summary, Markdown/copy caches) |
 | `ui.js` | Shared icon and button constructors |
 | `ui/format.js` | Model labels, elapsed time and turn durations |
+| `ui/command-drawer.js` | The harness's own editor in a dialog for slash commands, skills and menus |
 
 ### Core
 
@@ -85,8 +81,9 @@ the last screen, the last transcript read and the optimistic receipts.
 | --- | --- |
 | `core/target.js` | Live target records, active-pane resolution, harness identity, conversation filter |
 | `core/conversation.js` | `Conversation`, `ConversationStore`, `composeEntry`, delta merge |
-| `core/screen.js` | `hc read` screen text and the `terminalRows()` change fingerprint |
-| `core/sync.js` | `ConversationSync`: screen polling and the transcript lane (long-poll watch) |
+| `core/screen.js` | Screen text from the attached view (`terminalRows()`) or `hc read`, and `ViewTrust` |
+| `core/sync.js` | `ConversationSync`: screen polling and the transcript lane (feed, long-poll watch) |
+| `core/transcript-cache.js` | Last transcript per conversation in `localStorage`, shown before the first read |
 | `chat/transcript-state.js` | Session-vs-live transcript selection, scroll anchoring, user Markdown |
 
 ### Sessions and the target machine
@@ -105,75 +102,92 @@ the last screen, the last transcript read and the optimistic receipts.
 | `screen/terminal-parser.js` | Pure terminal-text to chat/prompt parser and live-control reconciliation |
 | `screen/model-picker.js` | Model, thinking, provider, and picker detection on the screen |
 | `screen/terminal-request.js` | Plain-text request, approval, and question-card detection |
-| `screen/terminal-action.js` | Verified picker/approval actions and keyboard dismissal |
+| `screen/terminal-action.js` | Verified picker/approval actions (in-process checks, `hc keys` / `hc send` writes) |
 | `screen/controls-claude-codex.js` | Claude Code / Codex native control panels |
 | `screen/controls-grok.js` | Grok CLI framed menus and footer state |
 | `screen/controls-pi.js` | Pi command dialog |
 
-### Slash commands
-
-| File | Responsibility |
-| --- | --- |
-| `slash/slash-catalog.js` | Static catalog, agent labels, draft parsing, filtering |
-| `slash/slash-discovery.js` | Embedded Python that discovers project/extension commands |
-| `slash/slash-native.js` | Terminal-native command names and slash draft head |
-
-### Composer, queue, attachments
+### Composer and attachments
 
 | File | Responsibility |
 | --- | --- |
 | `chat/composer-state.js` | Draft persistence (`ComposerState`) |
-| `chat/queue-delivery.js` | UI-free follow-up queue state (`QueueDelivery`) |
-| `chat/follow-up-queue.js` | GPUI queue view (`FollowUpQueue`) |
 | `chat/prompt-receipts.js` | Optimistic prompt receipts before the transcript catches up |
 | `chat/files.js` | Attachment validation and `@file` completion |
 
-### History, review, launch, handoff
+### Session options and progress
 
 | File | Responsibility |
 | --- | --- |
-| `history/history-view.js` | History navigator UI |
-| `history/history-index.js` | Literal search, pagination, visited-project history |
-| `review/review-view.js` | Workspace review UI |
-| `review/review-data.js` | Git status/log/diff parsing |
-| `launch/launcher-view.js` | New-chat launcher UI |
-| `launch/launch-target.js` | Source pane to project resolution |
 | `agents/launch-options.js` | Agent argv to session options |
-| `chat/handoff.js` | Bounded transcript handoff text |
 | `chat/conversation-progress.js` | Conversation progress indicator state |
 
 ## Data flow
 
 1. Each frame resolves the active pane (`core/target.js`) and binds it to its
    `Conversation` (`ConversationStore.sync`).
-2. One View timer calls `ConversationSync.pollScreen` every 250 ms while the
-   agent works, waits for input or runs a command, else every 1.5 s, and only
-   while the chat is shown. While the agent is not working, an unchanged
-   `terminalRows()` fingerprint skips the `hc read` process. The core grid is
-   the only screen text the parser sees: an attached view can wrap at another
-   width.
+2. One View timer calls `ConversationSync.pollScreen` every 100 ms while the
+   agent works or waits for input (and briefly after a send), else every
+   500 ms, and only while the chat is shown. Each `hc` process costs a
+   herdr-core round trip (over 100 ms under WSL), so the screen comes from the
+   attached view in-process: `readView` joins `terminalRows()` wrapped rows
+   into the same logical lines `hc read` returns, and an unchanged view is not
+   parsed again. `ViewTrust` compares the view with `hc read` every 3 s; after
+   two conclusive mismatches (a hidden view can go stale) the conversation
+   reads through `hc` for 30 s. Action verification reads the same view and
+   `terminals()` record; key and text writes still go through `hc keys` /
+   `hc send`, which report failure, unlike `terminal.send_key`.
 3. The transcript lane reads the harness transcript through
-   `agents/session.js`. After the first read it long-polls: the Python helper
-   sleeps until the session file's stat signature changes (`watch` in
-   `SESSION_EXTRACTOR_PY`), waits for the writes to settle, then extracts. A
-   status change or a forced read runs beside a waiting watch; a watch result
-   older than an applied read is discarded.
+   `agents/session.js`. Every process the app starts costs 150–250 ms, so
+   after the first read a shown conversation follows a feed instead: one
+   long-lived Python helper (`feed` in `SESSION_EXTRACTOR_PY`) blocks on
+   inotify (a stat-signature poll where inotify is unavailable), extracts
+   each change in-process and appends it to
+   `~/.herdr-agent-chat-state/feed-<key>.log`, then rewrites the small
+   `.head` file, which also carries the log while it is small. The lane reads
+   `.head` with `readTextFile` every 8 ms while the agent works (in practice
+   the 16 ms Windows timer tick; 150 ms otherwise) and the log only when its
+   sequence advances and the head does not carry it. The feed keeps its
+   checkpoints in memory (`marshal`, about 20 ms less per update on a long
+   session than JSON) and writes them back when it idles or ends. A delta
+   resends only the changed tail of the running turn (`keepBlocks`), so an
+   update stays a few kilobytes however long the turn grows. Each entry names the revision it applies to; a gap or a broken
+   chain restarts the feed, and a new feed for the same key replaces the old
+   one. Where the feed cannot run (no state directory, or it ends without a
+   result) the lane long-polls one helper per change (`watch`) instead. The
+   readers skip a partly written last line. A status change or a forced read
+   runs beside a waiting read; a result older than an applied read is
+   discarded.
+   `core/transcript-cache.js` keeps the last transcript of the twelve most
+   recent conversations in `localStorage`, so a reload or restart renders it
+   in the first frame; the first read replaces it.
+   The other agents' conversations are loaded in the background, one at a
+   time, and again after each of their status reports
+   (`ConversationSync.prefetch`), so switching to one shows its transcript in
+   the first frame and its lane only reads the delta.
 4. `composeEntry` merges the screen (live controls, pickers, requests), the
    transcript and the optimistic prompts from `chat/prompt-receipts.js` into
    `conv.entry`.
-5. The composer owns drafts (`chat/composer-state.js`); follow-ups move through
-   `chat/queue-delivery.js` / `chat/follow-up-queue.js`.
-6. `main.js` renders the entry. The header opens the history search, the
-   workspace review and the new-chat launcher, each a View of its own.
+5. The composer owns drafts (`chat/composer-state.js`). A prompt shows as a
+   receipt and clears the composer before the write; a failed write withdraws
+   the receipt and restores the text. A message sent while the agent works
+   goes straight to the harness, which queues or steers it itself.
+6. `main.js` renders the entry under a header with the model, the status and
+   the terminal switch.
+7. Slash commands, skills and settings menus belong to the harness. Typing `/`
+   into an empty composer, the command button and the palette command open
+   `ui/command-drawer.js`: a dialog holding the live terminal, whose own editor
+   receives the keys. The drawer closes when the command starts a turn, asks
+   for approval or the process changes. A `/command` sent from the composer is
+   typed into the harness as text; `/clear`, `/new` and `/reset` also reset
+   the conversation's epoch.
 
 ## Embedded Python
 
-Three modules embed standard-library Python:
+Two modules embed standard-library Python:
 
 - `agents/session-extractor.js` — `SESSION_EXTRACTOR_PY`, read by
   `tests/test_sessions.py`.
-- `slash/slash-discovery.js` — `DISCOVERY_PY`, read by
-  `tests/test_command_discovery.py`.
 - `agents/python-helper.js` — `CACHE_PY`, `INSTALL_PY`, `RUN_PY`, read by
   `tests/test_python_helper.py`.
 
@@ -205,6 +219,4 @@ the Windows app home before running `herdr-app.exe check`.
    `screen/model-picker.js` / `screen/terminal-request.js`.
 3. If the harness has a transcript, extend `agents/session-extractor.js` and its
    Python test.
-4. Add the command catalog entries in `slash/slash-catalog.js` or the discovery
-   adapter in `slash/slash-discovery.js`.
-5. Cover the new screen shapes with a `tests/*.test.mjs` fixture.
+4. Cover the new screen shapes with a `tests/*.test.mjs` fixture.

@@ -2,6 +2,7 @@ import { harnessIdentity, agentKeyOf } from "./target.js";
 import { withOptimisticPrompts, promptsForSession } from "../chat/prompt-receipts.js";
 import { terminalView } from "../chat/transcript-state.js";
 import { sessionTelemetry } from "../screen/model-picker.js";
+import { ViewTrust } from "./screen.js";
 
 /**
  * Everything the chat knows about one conversation: a terminal address
@@ -27,11 +28,11 @@ export class Conversation {
     this.turnLimit = 40;
     this.lastResolvedSession = null;
     this.watch = { paths: null, sig: null };
+    this.stateDir = null;
     this.lane = { running: false, issued: 0, applied: 0, again: false, force: false };
-    this.screenRead = { busy: false, at: 0, fingerprint: null, key: null };
-    this.slashTrack = null;
-    this.slashFeedback = null;
-    this.slashMenu = null;
+    this.screenRead = { busy: false, at: 0, view: null, key: null };
+    this.prefetchedSeq = null;
+    this.viewTrust = new ViewTrust();
     this.sending = false;
     this.attaching = null;
     this.error = null;
@@ -67,9 +68,6 @@ export class Conversation {
     this.receipts = [];
     this.turnLimit = 40;
     this.watch = { paths: null, sig: null };
-    this.slashTrack = null;
-    this.slashFeedback = null;
-    this.slashMenu = null;
     this.readingPosition = null;
   }
 
@@ -96,6 +94,7 @@ export class ConversationStore {
     existing?.retire();
     const conv = new Conversation(target);
     this.byAddress.set(target.address, conv);
+    this.onCreate?.(conv, target);
     if (this.byAddress.size > 64) {
       const [oldest, stale] = this.byAddress.entries().next().value;
       if (oldest !== target.address) {
@@ -123,14 +122,23 @@ export function terminalMessagesToBlocks(parsed) {
   });
 }
 
-/** Merges a delta transcript page into the rows it was computed against. */
+/**
+ * Merges a delta transcript page into the rows it was computed against, or
+ * returns null when those rows are not the ones this view holds.
+ */
 export function mergeSessionMessages(previous, result, prevRev) {
-  if (result.delta === true && previous && previous.id === result.sessionId && previous.rev === prevRev &&
+  if (result.delta !== true) return result.messages ?? [];
+  if (!(previous && previous.id === result.sessionId && previous.rev === prevRev &&
       Array.isArray(previous.messages) && Number.isInteger(result.dropHead) && Number.isInteger(result.keepCount) &&
-      result.dropHead >= 0 && result.keepCount >= 0 && result.dropHead + result.keepCount <= previous.messages.length) {
-    return previous.messages.slice(result.dropHead, result.dropHead + result.keepCount).concat(result.messages ?? []);
-  }
-  return result.messages ?? [];
+      result.dropHead >= 0 && result.keepCount >= 0 && result.dropHead + result.keepCount <= previous.messages.length)) return null;
+  const end = result.dropHead + result.keepCount;
+  const rest = result.messages ?? [];
+  if (result.keepBlocks === undefined) return previous.messages.slice(result.dropHead, end).concat(rest);
+  const base = previous.messages[end], head = rest[0];
+  if (!Number.isInteger(result.keepBlocks) || result.keepBlocks < 1 || !base || !head || base.id !== head.id ||
+      !Array.isArray(base.blocks) || !Array.isArray(head.blocks) || base.blocks.length < result.keepBlocks) return null;
+  const joined = { ...head, blocks: base.blocks.slice(0, result.keepBlocks).concat(head.blocks) };
+  return previous.messages.slice(result.dropHead, end).concat([joined], rest.slice(1));
 }
 
 /**
@@ -144,7 +152,7 @@ export function composeEntry(conv, target, now = Date.now()) {
   const meta = parsed?.meta ?? null;
   const status = target?.status ?? screen?.status ?? null;
   const base = {
-    rawText: screen?.rawText ?? "", status, termParsed: parsed, expectPicker: Boolean(screen?.expectPicker),
+    rawText: screen?.rawText ?? "", status, termParsed: parsed,
     error: screen?.error ?? null, epoch: conv.epoch,
   };
 

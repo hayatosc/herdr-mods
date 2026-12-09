@@ -17,7 +17,7 @@ export class ComposerState {
     }
   }
 
-  write(kind, address, value, { requirePersistence = false } = {}) {
+  write(kind, address, value) {
     if (!address) return;
     const key = `composer.v1.${kind}.${address}`;
     if (this.storage) {
@@ -26,8 +26,8 @@ export class ComposerState {
         else this.storage.setItem(key, JSON.stringify(value));
         this.memory.delete(key);
         return;
-      } catch (error) {
-        if (requirePersistence) throw error;
+      } catch {
+        // Storage full or unavailable: keep the value for this session.
       }
     }
     this.memory.set(key, value);
@@ -81,16 +81,5 @@ export class ComposerState {
     const recovered = { value, range: draft?.range || { start: value.length, end: value.length } };
     this.writeDraft(address, recovered, answers.filter(answer => !abandoned.includes(answer)));
     return recovered;
-  }
-
-  queue(address) {
-    const data = this.read("outbox", address);
-    return Array.isArray(data)
-      ? data.filter(item => typeof item?.id === "string" && typeof item.text === "string")
-      : [];
-  }
-
-  saveQueue(address, items, options) {
-    this.write("outbox", address, items.length ? items : null, options);
   }
 }

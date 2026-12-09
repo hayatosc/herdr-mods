@@ -5,6 +5,8 @@ const moduleUrl = source => "data:text/javascript," + encodeURIComponent(source)
 export async function loadNativeView(host) {
   if (!/\bterminalRows\b/.test(host)) host += "\nexport const terminalRows = (...args) => globalThis.fixture?.terminalRows?.(...args) ?? null;";
   host += "\nexport const Button = { new: id => { globalThis.testNativeButtons?.add(id); return h_flex().id(id); } };";
+  if (!/\bopenOverlay\b/.test(host)) host += "\nexport const openOverlay = spec => globalThis.fixture?.openOverlay?.(spec) ?? \"o1\";";
+  if (!/\breadTextFile\b/.test(host)) host += "\nexport const readTextFile = async (...args) => globalThis.fixture?.readTextFile?.(...args) ?? null;";
   host += "\nexport const shared = key => globalThis.testSharedState?.get(key) ?? null, setShared = (key, value) => globalThis.testSharedState?.set(key, value);";
   register(moduleUrl(`
     export function resolve(name, context, next) {

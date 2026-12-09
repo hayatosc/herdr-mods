@@ -99,57 +99,6 @@ test("saved output paging keeps its focused controls and copies only the verifie
   assert.equal(copied, "an error on the last page");
 });
 
-test("review file, commit and quote rows support native keyboard activation and range selection", async t => {
-  const { WorkspaceReview } = await import("../mods/agent-chat/review/review-view.js");
-  const { parsePatch } = await import("../mods/agent-chat/review/review-data.js");
-  const review = Object.create(WorkspaceReview.prototype);
-  review.filter = { value: () => "" };
-  const file = { path: "a.txt", scopes: ["Working tree"] };
-  const commit = { sha: "a".repeat(40), subject: "Initial text" };
-  const context = { files: [file], commits: [commit], mode: "worktree" };
-  const cx = { notify() {}, stop_propagation() {} };
-  globalThis.drawn = new Map();
-  globalThis.testNativeButtons = new Set();
-  t.after(() => { delete globalThis.testNativeButtons; delete globalThis.drawn; });
-  const activate = (id, label) => {
-    const row = drawn.get(id);
-    assert.ok(testNativeButtons.has(id), `${id} needs native keyboard activation`);
-    assert.equal(row.tabStop, true);
-    assert.equal(row.label, label);
-    row.click({}, cx);
-  };
-  let picked;
-  review.select = selected => { picked = selected; };
-  review.renderIndex({}, context);
-  activate("review-file-0", file.path);
-  assert.equal(picked, file);
-  review.source = (_mode, selected) => { picked = selected; };
-  review.renderIndex({}, { ...context, mode: "history" });
-  activate(`review-commit-${commit.sha}`, commit.subject);
-  assert.equal(picked, commit);
-  const selection = { file, scope: "Working tree", hunkIndex: 0, patch: parsePatch("@@ -1 +1 @@\n-old\n+new\n") };
-  let quote;
-  const draw = () => review.renderDiff({}, selection, text => { quote = text; });
-  draw();
-  const prefix = "review-lines-a.txt-Working tree-0-";
-  activate(prefix + "0", "Removed line 1, -old");
-  draw();
-  assert.ok(testNativeButtons.has(prefix + "1"));
-  drawn.get(prefix + "1").keyDown({ keystroke: "shift-enter" }, cx);
-  assert.deepEqual(selection.range, [0, 1]);
-  draw();
-  activate("review-quote", "Add 2 lines to chat");
-  assert.match(quote, /    -old\n    \+new$/);
-});
-
-test("OpenCode and Antigravity advertise their native command names", async () => {
-  const { getStaticCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
-  const names = agent => getStaticCommands(agent).map(item => item.dispatch);
-  assert.ok(names("opencode").includes("/agents") && names("opencode").includes("/skills"));
-  for (const stale of ["/agent", "/share"]) assert.ok(!names("opencode").includes(stale));
-  assert.ok(names("antigravity").includes("/usage") && !names("antigravity").includes("/status"));
-});
-
 test("Copilot help offers a verified Close and the underlying terminal", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}) });
@@ -180,41 +129,6 @@ test("a Node-hosted Grok tab snapshots both its native executable identity and i
   assert.ok(request.foregroundProgram.includes("/node_modules/@xai-official/grok/bin/grok"));
   terminal.foreground = { pid: 43, name: "node", argv: ["node", "server.js"] };
   assert.equal(view.actionSnapshot(active).agentKey, null);
-});
-
-test("Copilot lists its session model command and its permission buttons announce consequences", async () => {
-  const { discoverAgentCommands } = await import("../mods/agent-chat/slash/slash-discovery.js");
-  const active = { address: "t1", app: "copilot", status: "idle", program: { key: "copilot", agent: true } };
-  const { items } = await discoverAgentCommands(active, { agent: "copilot" });
-  assert.deepEqual(items.filter(i => i.mode !== "passthrough").map(i => [i.name, i.mode]), [["/model", "interactive"], ["/permissions", "interactive"],
-    ["/context", "immediate"], ["/usage", "immediate"], ["/help", "interactive"]]);
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  globalThis.drawn = new Map();
-  const opt = { text: "Manual Approval", description: "Require approval for each request", current: true, selected: true, lineIndex: 0 };
-  view.renderPickerCard({}, active, { kind: "copilot-permissions", lines: [opt.text], selectedOptionIdx: 0, options: [opt] });
-  assert.equal(drawn.get("pk-opt-0").label, "Manual Approval · Require approval for each request · Current mode");
-});
-
-test("the header reports the active model and typed /model arguments reach the native command", () => {
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  const label = view.renderModelLabel({}, { model: "test-model", modelProvider: "another-provider" }, false);
-  assert.equal(label.hint, "another-provider · test-model");
-  assert.equal(label.click, null);
-  assert.notEqual(label.tabStop, true);
-  for (const [app, text] of [["pi", "/model openai-codex/gpt-6.2-astra"], ["antigravity", "/model Gemini 4 Neon"]]) {
-    const active = { address: "work/t1", app, status: "idle", processId: 42 };
-    view.currentAddress = active.address;
-    view.resolveActiveTarget = () => ({ active });
-    view.isChatShown = () => true;
-    view.composer = { value: () => text };
-    view.messageTarget = view.actionSnapshot(active);
-    let dispatched;
-    view.dispatchSlashCommand = (item, submitted) => { dispatched = [item.dispatch, submitted]; };
-    view.sendMessage({ notify() {} });
-    assert.deepEqual(dispatched, ["/model", text]);
-  }
 });
 
 test("interaction cards expose named choices and open the terminal for an unreadable selection", () => {
@@ -277,7 +191,7 @@ test("Escape dispatches the visible safe cancellation before closing an overlay 
   t.after(() => { delete globalThis.drawn; delete globalThis.closedChat; delete globalThis.testPlacement; });
   Object.assign(view, {
     currentAddress: active.address, resolveActiveTarget: () => ({ active }), syncHarness: () => false,
-    isConversationTarget: () => true, showLauncher: () => false, isChatShown: () => false,
+    isConversationTarget: () => true, isChatShown: () => false,
     maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, handleMenuAction: () => false,
     renderHeader() {}, renderMessages() {}, renderComposer() {}, renderTurnIndex() {},
     sendQuickApproval: (_cx, request, key) => sent.push([request.address, key]),
@@ -313,10 +227,9 @@ test("a new control surface transfers a visible editor or its original stack ter
   const cx = { timer: { after(_ms, task) { tasks.push(task); } } };
   let choices = true, shown = true;
   Object.assign(view, {
-    outbox: {}, handle: { focus: () => calls.push("root"), is_focused: () => false },
+    handle: { focus: () => calls.push("root"), is_focused: () => false },
     composer: { focus: () => calls.push("editor") }, resolveActiveTarget: () => ({ active }),
     waitingForChoice: () => choices, isConversationTarget: () => true, isChatShown: () => shown,
-    showLauncher: () => false, reviewFolder() {}, review: { isOpenFor: () => false },
   });
   globalThis.testPlacement = { stack:"chat", terminal:"t1", active:true };
   t.after(() => { delete globalThis.testPlacement; });
@@ -361,81 +274,7 @@ test("a new control surface transfers a visible editor or its original stack ter
   assert.deepEqual(calls, ["root", "root", "root"]);
 });
 
-test("the queue exposes keyboard recovery for exactly the reviewed item and conversation", t => {
-  const active = { address: "work/t4", app: "pi", processId: 12, status: "error" };
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  view.currentAddress = active.address;
-  view.resolveActiveTarget = () => ({ active });
-  view.waitingForChoice = () => false;
-  const queue = view.outbox;
-  queue.open = true;
-  setEntry(view, active.address, { sessionId: "thread-a" });
-  const items = [{ id:"one", text:"try this" }, { id:"two", text:"next task" }];
-  view.draftStore.saveQueue(active.address, items);
-  globalThis.drawn = new Map();
-  t.after(() => { delete globalThis.drawn; });
-  const sends = [];
-  queue.advance = (target, _cx, manual, session) => sends.push([target.address, manual, session]);
-  const cx = { notify() {} };
-  queue.render({}, active);
-  const next = drawn.get("queue-control");
-  assert.equal(next.label, "Send next");
-  for (const id of ["queue-expand", "queue-control", "queue-edit-one", "queue-remove-two", "queue-first-two"]) {
-    assert.equal(drawn.get(id).tabStop, true, id);
-  }
-  next.click({}, cx);
-  view.entryOf(active.address).sessionId = "thread-b";
-  next.click({}, cx);
-  view.entryOf(active.address).sessionId = "thread-a";
-  view.draftStore.saveQueue(active.address, [{ ...items[0], deliveryUnconfirmed: true }, items[1]]);
-  next.click({}, cx);
-  queue.render({}, active);
-  assert.equal(drawn.get("queue-control").label, "Resend next");
-  view.draftStore.saveQueue(active.address, items.slice().reverse());
-  next.click({}, cx);
-  assert.deepEqual(sends, [[active.address, true, "thread-a"]]);
-  view.waitingForChoice = () => true;
-  queue.render({}, active);
-  assert.equal(drawn.get("queue-control").disabled, true);
-});
-
-test("a reclassified queue item needs the button for the exact visible command and destination", t => {
-  const active = { address: "lab/t9", app: "pi", processId: 13, status: "idle" };
-  const view = new Chat(); view.init({}, { focus_handle: () => ({}) });
-  view.currentAddress = active.address;
-  view.resolveActiveTarget = () => ({ active });
-  view.waitingForChoice = () => false;
-  view.isActionTarget = () => true;
-  view.getCommandCatalog = () => ({ items: [{ dispatch: "/subagents", mode: "interactive", category: "extension" }] });
-  view.actionSnapshot = () => ({ address: active.address, pid: 13 });
-  setEntry(view, active.address, { sessionId: "first" });
-  const head = { id: "one", text: "/subagents example" };
-  view.draftStore.saveQueue(active.address, [head]);
-  const calls = [];
-  view.dispatchSlashCommand = (...args) => { calls.push(args.slice(0, 4)); args[6].finish(true); };
-  globalThis.drawn = new Map();
-  t.after(() => { delete globalThis.drawn; });
-  view.outbox.render({}, active);
-  assert.equal(drawn.has("queue-control"), false);
-  const run = drawn.get("queue-run-command");
-  assert.match(run.label, /\/subagents.*pi.*lab\/t9/);
-  assert.equal(run.tabStop, true);
-  const cx = { notify() {} };
-  setEntry(view, active.address, { sessionId: "next" });
-  run.click({}, cx);
-  setEntry(view, active.address, { sessionId: "first" });
-  view.draftStore.saveQueue(active.address, [{ ...head, text: "/subagents someone else" }]);
-  run.click({}, cx);
-  assert.equal(calls.length, 0);
-  view.draftStore.saveQueue(active.address, [head]);
-  run.click({}, cx);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0][1], head.text);
-  assert.deepEqual(view.draftStore.queue(active.address), []);
-});
-
-test("the composer exposes keyboard actions, the platform send shortcut and the current queue action", t => {
+test("the composer exposes keyboard actions and the platform send shortcut", t => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}) });
   const active = { address: "t7", app: "pi", status: "idle", program: { key: "pi", agent: true } };
@@ -452,7 +291,7 @@ test("the composer exposes keyboard actions, the platform send shortcut and the 
     globalThis.testWindow = { platform };
     view.renderComposer({}, active, null, {});
     assert.equal(drawn.get("chat-send-btn").hint, `Send message (${shortcut})`);
-    for (const [id, label] of [["attach-files", "Add file references"], ["chat-slash-btn", "Slash commands"], ["chat-send-btn", "Send message"]]) {
+    for (const [id, label] of [["attach-files", "Add file references"], ["chat-slash-btn", "Agent commands"], ["chat-send-btn", "Send message"]]) {
       assert.equal(drawn.get(id).label, label);
       assert.equal(drawn.get(id).tabStop, true);
     }
@@ -467,7 +306,7 @@ test("the composer exposes keyboard actions, the platform send shortcut and the 
   hasText = false;
   view.renderComposer({}, { ...active, status: "working" }, null, {});
   assert.equal(drawn.get("chat-send-btn").disabled, true);
-  assert.equal(drawn.get("chat-send-btn").label, "Queue follow-up");
+  assert.equal(drawn.get("chat-send-btn").label, "Send message");
   assert.equal(drawn.get("chat-stop-btn").label, "Interrupt agent");
   assert.equal(drawn.get("chat-stop-btn").tabStop, true);
   drawn.get("chat-send-btn").click({}, {});
@@ -481,125 +320,10 @@ test("a pending write cannot follow a different session resumed in the same CLI 
   view.currentAddress = target.address;
   view.resolveActiveTarget = () => ({ active: target });
   view.isChatShown = () => true;
-  view.showLauncher = () => false;
   setEntry(view, target.address, { sessionId: "first" });
   const snapshot = view.actionSnapshot(target);
   setEntry(view, target.address, { sessionId: "second" });
   await assert.rejects(view.verifiedAction(snapshot, {kind: "message", text:"draft for first session"}, null), /changed/);
-});
-
-test("direct native slash commands are recognized only in their own CLI and at the command head", async () => {
-  const { getStaticCommands, matchArmedCommand, filterCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
-  for (const [name, head] of [["grok", "/rewind"], ["copilot", "/fleet"], ["pi", "/share"], ["codex", "/archive"]]) {
-    const items = getStaticCommands(name);
-    assert.equal(filterCommands(items, { query: head.slice(1) })[0].dispatch, head);
-    assert.equal(matchArmedCommand(head + " sample", items)?.dispatch, head);
-    for (const text of ["Describe " + head, head + "/file", head + "-unknown"]) assert.equal(matchArmedCommand(text, items), null);
-    assert.equal(matchArmedCommand(head, getStaticCommands("generic")), null);
-  }
-  assert.equal(matchArmedCommand("/tmp", getStaticCommands("codex")), null);
-});
-
-test("a stale slash suggestion cannot replace the draft of another chat or a resumed session", () => {
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  const active = { address: "t1", app: "pi", processId: 37, status: "idle" };
-  Object.assign(view, { currentAddress: "t1", resolveActiveTarget: () => ({ active }),
-    showLauncher: () => false, isChatShown: () => true });
-  setEntry(view, "t1", { sessionId: "first" });
-  view.messageTarget = view.actionSnapshot(active);
-  const draft = { prefix: "/", start: 0, end: 3, query: "mo" };
-  const completed = [];
-  view.slashTrigger = () => draft;
-  view.completeCommand = item => completed.push(item.dispatch);
-  globalThis.drawn = new Map();
-  view.renderSlashPalette({}, draft, [{ id: "model", dispatch: "/model" }]);
-  const click = () => drawn.get("slash-model").click({}, {});
-  active.address = view.currentAddress = "t2";
-  click();
-  active.address = view.currentAddress = "t1";
-  setEntry(view, "t1", { sessionId: "resumed" });
-  click();
-  assert.deepEqual(completed, []);
-  setEntry(view, "t1", { sessionId: "first" });
-  click();
-  assert.deepEqual(completed, ["/model"]);
-});
-
-test("Claude launched with slash commands disabled keeps /model literal and offers no model button", async () => {
-  const { discoverAgentCommands } = await import("../mods/agent-chat/slash/slash-discovery.js");
-  const { slashCommandsDisabled } = await import("../mods/agent-chat/slash/slash-catalog.js");
-  const argv = ["claude", "--strict-mcp-config", "--disable-slash-commands"];
-  const target = { address: "t1", processId: 31, app: "claude", status: "idle", foregroundArgv: argv };
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  assert.deepEqual(view.getCommandCatalog(target), { agent: "claude", items: [], disabled: true, loading: false });
-  assert.deepEqual((await discoverAgentCommands(target, { agent: "claude", argv })).items, []);
-  globalThis.drawn = new Map();
-  view.renderModelLabel({}, { model: "Sonnet" }, false);
-  assert.equal(drawn.get("chat-model").click, null);
-  assert.equal(slashCommandsDisabled("claude", ["claude", "--system-prompt", "--disable-slash-commands"]), false);
-  assert.equal(slashCommandsDisabled("claude", ["claude", "--", "--disable-slash-commands"]), false);
-});
-
-test("an agent without a verified command catalog uses its own terminal for typed commands", t => {
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  const active = { address: "box/t7", app: "custom-agent", processId: 128, status: "idle", program: { key: "agent", agent: true } };
-  const cx = { notify() {} };
-  view.currentAddress = active.address;
-  seed(view, active);
-  view.resolveActiveTarget = () => ({ active });
-  view.isChatShown = () => true;
-  view.composer = { value: () => "/native", selected_range: () => ({ start: 7, end: 7 }) };
-  globalThis.drawn = new Map();
-  t.after(() => { delete globalThis.drawn; });
-  view.renderComposer({}, active, null, cx);
-  assert.equal(drawn.has("chat-slash-btn"), false);
-  assert.equal(drawn.has("slash-palette"), false);
-  assert.ok(drawn.has("attach-files"));
-  let dispatched;
-  view.dispatchSlashCommand = (item, text) => { dispatched = [item.dispatch, text]; };
-  view.sendMessage(cx);
-  assert.deepEqual(dispatched, ["/native", "/native"]);
-  active.status = "working";
-  dispatched = null;
-  view.sendMessage(cx);
-  assert.equal(dispatched, null);
-  assert.deepEqual(view.draftStore.queue(active.address), []);
-  assert.match(view.sendErrors.get(active.address), /after the current turn/);
-  assert.equal(view.outbox.commandFor(active, "/native").dispatch, "/native");
-  assert.equal(view.outbox.commandFor(active, "/src/file"), null);
-  active.status = "idle";
-  view.composer = { value: () => "/model", selected_range: () => ({ start: 6, end: 6 }) };
-  view.renderComposer({}, active, null, cx);
-  assert.ok(drawn.has("slash-native:/model"));
-  assert.equal(view.suggestions({ ...active, foregroundName: "zsh" }, view.slashTrigger(), cx).items.length, 0);
-});
-
-test("removing a slash command keeps its arguments and cannot edit a replaced agent's draft", t => {
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  const active = { address: "t1", app: "pi", processId: 41, status: "idle" };
-  view.currentAddress = active.address;
-  view.resolveActiveTarget = () => ({ active });
-  view.isChatShown = () => true;
-  let value = "/model 日本語の下書き";
-  let selection;
-  view.composer = { value: () => value, selected_range: () => ({ start: value.length, end: value.length }),
-    set_selected_range(range) { selection = range; }, replace(text) { value = value.slice(0, selection.start) + text + value.slice(selection.end); },
-    focus() {} };
-  globalThis.drawn = new Map();
-  t.after(() => { delete globalThis.drawn; });
-  view.renderComposer({}, active, null, {});
-  const clear = drawn.get("armed-cmd-clear");
-  assert.equal(clear.tabStop, true);
-  active.processId++;
-  clear.click({}, { notify() {} });
-  assert.equal(value, "/model 日本語の下書き");
-  view.renderComposer({}, active, null, {});
-  drawn.get("armed-cmd-clear").click({}, { notify() {} });
-  assert.equal(value, "日本語の下書き");
 });
 
 test("every picker harness hands its menu to the composer", () => {
@@ -609,7 +333,7 @@ test("every picker harness hands its menu to the composer", () => {
   let shown;
   Object.assign(view, {
     currentAddress: active.address, stickToBottom: false, resolveActiveTarget: () => ({ active }),
-    syncHarness: () => false, isConversationTarget: () => true, showLauncher: () => false, isChatShown: () => false,
+    syncHarness: () => false, isConversationTarget: () => true, isChatShown: () => false,
     maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, renderHeader() {}, renderMessages() {},
     renderComposer(_t, _active, entry) { shown = entry?.termParsed?.meta?.picker ?? null; },
   });
@@ -646,59 +370,6 @@ test("the composer stays visible while a native picker is open", t => {
   drawn.clear();
   view.renderComposer({}, active, blockedEntry, cx);
   assert.equal(drawn.has("attach-files"), false);
-});
-
-test("clearing through the model card updates the native search even when set_value emits no change", async t => {
-  const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
-  const active = { address: "remote/t1", app: "pi", status: "idle" };
-  const picker = { kind: "pi", title: "Select model", searchQuery: "opus", options: [], lines: [], selectedOptionIdx: -1 };
-  const timers = [], tasks = [], calls = [];
-  let value = "opus", release;
-  view.modelFilterInput = { value: () => value, set_value: next => { value = next; }, focus() {} };
-  view.isActionTarget = () => true;
-  view.refresh = () => {};
-  view.verifiedAction = async (request, action) => {
-    calls.push([request.prompt.picker.searchQuery, action.query]);
-    if (calls.length === 1) await new Promise(resolve => { release = resolve; });
-    return { code: 0 };
-  };
-  const cx = { notify() {}, timer: { after: (_ms, fn) => timers.push(fn) }, spawn: fn => tasks.push(fn(cx)) };
-  globalThis.drawn = new Map();
-  t.after(() => { delete globalThis.drawn; });
-  view.syncModelSearch(active, picker, cx);
-  view.renderPickerCard({}, active, picker);
-  drawn.get("clear-model-search").click({}, cx);
-  assert.equal(value, "");
-  timers.shift()(cx);
-  const field = view.modelSearch;
-  view.queueModelSearch(field, "so", cx);
-  view.queueModelSearch(field, "sonnet", cx);
-  timers.splice(0).forEach(fn => fn(cx));
-  assert.deepEqual(calls, [["opus", ""]]);
-  release();
-  await tasks[0];
-  await tasks[1];
-  assert.deepEqual(calls, [["opus", ""], ["", "sonnet"]]);
-  view.queueModelSearch(field, "other", cx);
-  view.syncModelSearch(null, null, cx);
-  timers.shift()(cx);
-  assert.equal(calls.length, 2);
-});
-
-test("the native reasoning command wins over compatibility spellings and unrelated visibility toggles", async () => {
-  const { getStaticCommands, matchArmedCommand, filterCommands } = await import("../mods/agent-chat/slash/slash-catalog.js");
-  for (const [agent, alias, native] of [["pi", "/effort", "/thinking"], ["claude", "/thinking", "/effort"]]) {
-    const items = getStaticCommands(agent);
-    assert.equal(matchArmedCommand(alias + " high", items).nativeCommand, native);
-    assert.equal(filterCommands(items, { query: alias.slice(1) })[0].name, native);
-    const projectCommand = { dispatch: alias, name: alias, description: "Project command" };
-    assert.equal(matchArmedCommand(alias, [...items, projectCommand]), projectCommand);
-  }
-  assert.match(matchArmedCommand("/thinking", getStaticCommands("antigravity")).description, /streaming/);
-  for (const head of ["/thinking", "/effort", "/variants"]) {
-    assert.equal(matchArmedCommand(head, getStaticCommands("opencode")).mode, "interactive");
-  }
 });
 
 test("escape reaches the picker card while its search field holds focus", async () => {

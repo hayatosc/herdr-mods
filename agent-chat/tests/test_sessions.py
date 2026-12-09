@@ -17,6 +17,17 @@ SOURCE = (Path(__file__).resolve().parents[1] / "mods/agent-chat/agents/session-
 EXTRACTOR = SOURCE.split("const SESSION_EXTRACTOR_PY = String.raw`", 1)[1].split("\n`;", 1)[0]
 
 
+
+def merge_delta(previous, delta):
+    """Mirrors mergeSessionMessages in core/conversation.js."""
+    end = delta["dropHead"] + delta["keepCount"]
+    rest = delta["messages"]
+    if "keepBlocks" in delta:
+        base = previous[end]
+        assert base["id"] == rest[0]["id"]
+        rest = [{**rest[0], "blocks": base["blocks"][:delta["keepBlocks"]] + rest[0]["blocks"]}] + rest[1:]
+    return previous[delta["dropHead"]:end] + rest
+
 class SessionTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -91,6 +102,66 @@ class SessionTests(unittest.TestCase):
         patch = result["messages"][0]["blocks"][0]["items"][0]["patch"]
         self.assertEqual((patch["file"], patch["added"], patch["removed"]), ("status.md", 1, 1))
         self.assertEqual(patch["lines"][-2:], ["-Status: pending", "+Status: ready"])
+
+    def test_feed_publishes_each_change_once_and_yields_to_a_successor(self):
+        uid = str(uuid4())
+        sessions = self.home / ".claude/sessions"
+        sessions.mkdir(parents=True)
+        pid = self.target_process()
+        (sessions / f"{pid}.json").write_text(json.dumps({"sessionId": uid, "pid": pid}))
+        folder = self.home / ".claude/projects/-repo"
+        folder.mkdir(parents=True)
+        log = folder / f"{uid}.jsonl"
+        say = lambda role, text: json.dumps({"type": role, "message": {"content": text} if role == "user" else
+                                            {"model": "m", "content": [{"type": "text", "text": text}]}}) + "\n"
+        log.write_text(say("user", "First") + say("assistant", "One."))
+        first = self.extract("claude", pid=pid, watch={"paths": [str(log)], "sig": None, "timeoutMs": 0})
+        state = Path(first["stateDir"])
+        self.assertEqual(state, self.home / ".herdr-agent-chat-state")
+        req = {"agent": "claude", "cwd": "/repo", "pid": pid, "prevRev": first["rev"], "prevSessionId": uid,
+               "prevSessionPath": str(log), "allowDelta": True,
+               "watch": {"paths": first["watchPaths"], "sig": first["watchSig"], "timeoutMs": 0},
+               "feed": {"key": "0123abcd", "id": "one", "seconds": 20}}
+        feed = subprocess.Popen([sys.executable, str(self.helper), json.dumps(req)], stdout=subprocess.PIPE,
+                                env={**os.environ, "HOME": str(self.home), "PYTHONUTF8": "1"}, encoding="utf-8")
+        self.addCleanup(feed.wait)
+        self.addCleanup(lambda: feed.poll() is None and feed.kill())
+        base = state / "feed-0123abcd"
+
+        def head():
+            try:
+                return json.loads((base.parent / (base.name + ".head")).read_text())
+            except (OSError, ValueError):
+                return None
+
+        deadline = time.monotonic() + 10
+        while (base.parent / (base.name + ".owner")).exists() is False and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        self.assertIsNone(head(), "an unchanged transcript publishes nothing")
+        with log.open("a") as stream:
+            stream.write(say("user", "Second") + say("assistant", "Two."))
+        second_size = log.stat().st_size
+        while not head() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        published = head()
+        entries = json.loads((base.parent / (base.name + ".log")).read_text())["entries"]
+        self.assertEqual((published["id"], published["seq"]), ("one", 1))
+        self.assertEqual(published["entries"], entries, "a small log rides in the head")
+        self.assertEqual([e["seq"] for e in entries], [1])
+        self.assertEqual(entries[0]["prevRev"], first["rev"])
+        self.assertEqual([m["text"] for m in entries[0]["result"]["messages"] if m["role"] == "user"][-1:], ["Second"])
+
+        # A successor takes the files over; this feed exits without writing or deleting them.
+        (base.parent / (base.name + ".owner")).write_text("two")
+        with log.open("a") as stream:
+            stream.write(say("user", "Third"))
+        self.assertIn('"feedEnded": true', feed.communicate(timeout=10)[0])
+        self.assertEqual(head(), published)
+        self.assertEqual((base.parent / (base.name + ".owner")).read_text(), "two")
+        # The feed keeps checkpoints in memory and writes them back when it ends.
+        offsets = [json.loads(p.read_text()).get("offset", 0) for p in state.glob("chk-*.json")]
+        self.assertGreaterEqual(max(offsets, default=0), second_size)
 
     def copilot_log(self, sid, events, cwd="/repo", profile=None):
         root = (profile or self.home / ".copilot") / "session-state" / sid
@@ -1371,14 +1442,18 @@ class SessionTests(unittest.TestCase):
 
         # Append to current assistant turn -> delta updates only the tail message
         with cpath.open("a", encoding="utf8") as f:
-            f.write(json.dumps({"type": "assistant", "uuid": "a2b", "message": {"content": [{"type": "text", "text": "More detail."}]}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "uuid": "a2b", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/repo/a.txt"}},
+                {"type": "text", "text": "More detail."}]}}) + "\n")
         d1 = self.extract("claude", selectedSessionId=cid, maxTurns=3, allowDelta=True,
                           prevRev=base["rev"], prevSessionId=base["sessionId"], prevSessionPath=base["sessionPath"])
         self.assertTrue(d1.get("delta"))
         self.assertEqual(d1["dropHead"], 0)
         self.assertEqual(d1["keepCount"], 2)
         self.assertEqual(len(d1["messages"]), 1)
-        merged1 = base["messages"][d1["dropHead"]:d1["dropHead"] + d1["keepCount"]] + d1["messages"]
+        self.assertEqual(d1.get("keepBlocks"), 1, "the running turn resends only its new block")
+        self.assertEqual([b["kind"] for b in d1["messages"][0]["blocks"]], ["activities", "markdown"])
+        merged1 = merge_delta(base["messages"], d1)
         self._assert_cold_parity("claude", {**d1, "messages": merged1, "firstUser": d1.get("firstUser", base["firstUser"])},
                                  selectedSessionId=cid, maxTurns=3)
 
@@ -1391,7 +1466,7 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(d2.get("delta"))
         self.assertGreater(d2["dropHead"], 0)
         self.assertGreater(d2["keepCount"], 0)
-        merged2 = merged1[d2["dropHead"]:d2["dropHead"] + d2["keepCount"]] + d2["messages"]
+        merged2 = merge_delta(merged1, d2)
         self._assert_cold_parity("claude", {**d2, "messages": merged2, "firstUser": d2.get("firstUser", base["firstUser"])},
                                  selectedSessionId=cid, maxTurns=3)
 
@@ -1657,7 +1732,8 @@ class WatchTests(unittest.TestCase):
         with open(self.log, "a", encoding="utf-8") as handle:
             handle.write("{}\n")
         out, _ = process.communicate(timeout=10)
-        self.assertLess(time.monotonic() - started, 5)
+        # inotify wakes on the write; the extraction itself is the rest.
+        self.assertLess(time.monotonic() - started, 1.5)
         self.assertNotIn("idle", json.loads(out))
 
     def test_a_stale_signature_reads_immediately(self):

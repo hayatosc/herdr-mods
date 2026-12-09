@@ -641,28 +641,7 @@ export function piFooterRule(lines, end = lines.length) {
   return -1;
 }
 
-export function piModelForCommand(screen, submitted) {
-  const requested = /^\/model\s+(\S+)$/u.exec(submitted.trim())?.[1];
-  if (!requested) return null;
-  const lines = screen.split("\n");
-  const closing = piFooterRule(lines);
-  if (closing < 0) return null;
-  const active = lines.slice(closing + 1, closing + 5).map(piFooterModel).find(Boolean);
-  if (!active) return null;
-  const id = active.model.split(" • ")[0];
-  const name = active.provider ? active.provider + "/" + id : id;
-  return requested === name || requested === id ? name : null;
-}
 
-export function piThinkingForCommand(screen, submitted) {
-  const level = /^\/thinking\s+(off|minimal|low|medium|high|xhigh|max)$/u.exec(submitted.trim())?.[1];
-  if (!level) return null;
-  const lines = screen.split("\n");
-  const closing = piFooterRule(lines);
-  if (closing < 0) return null;
-  const active = lines.slice(closing + 1, closing + 5).map(piFooterModel).find(Boolean);
-  return active?.model.split(" • ").at(1) === level ? level : null;
-}
 
 export function piDialogEnd(lines, end = lines.length) {
   while (end && !lines[end - 1].trim()) end--;

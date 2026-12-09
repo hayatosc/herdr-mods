@@ -329,39 +329,6 @@ test("Pi recognizes a live model menu above a collapsed subagent fleet, but neve
   }
 });
 
-test("Pi searches the live provider catalog without submitting and can edit an empty result", async () => {
-  const empty = ["──────────────────", "Only showing models from configured providers.", "", "> opusx", "",
-    "  No matching models", "", "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel",
-    "──────────────────", "~/project", "30.2%/272k (auto)     (example) previous"];
-  const p = parse(empty, "pi").picker;
-  assert.deepEqual([p.searchQuery, p.selectedOptionIdx, p.options.length], ["opusx", -1, 0]);
-  assert.equal(promptDismissKey({ picker: p }, "done"), "escape");
-  assert.deepEqual(await dispatch(empty, empty, "pi", { kind: "model-search", query: "opus 5" }),
-    ["fixture/t2", "end", "backspace", "space", "5"]);
-  const fresh = pi.map(l => l === ">" ? "> other" : l);
-  await assert.rejects(dispatch(pi, fresh, "pi", { kind: "model-search", query: "opus" }), /changed/);
-  await assert.rejects(dispatch(pi, fresh, "pi", 0), /changed/);
-  await assert.rejects(dispatch(pi, pi, "pi", { kind: "model-search", query: "opus\n" }), /single-line/);
-  await assert.rejects(dispatch(empty, ["regular chat"], "pi", { kind: "model-search", query: "" }), /changed/);
-});
-
-test("model filter results stay searchable in Antigravity and identifiable OpenCode dialogs", async () => {
-  const noAgy = ["Switch Model", "  Search: none", "       ─────────────────", "",
-    '  No models match "none"', "", "Keyboard: esc Clear search", "", " READY │  Orchestrator"];
-  assert.deepEqual([parse(noAgy,"agy").picker.searchQuery, parse(noAgy,"agy").picker.cancelLabel], ["none","Clear search"]);
-  const header = text => "     " + text.padEnd(37) + "esc";
-  const open = [header("opus"), " ┃   Claude Opus", "     Another Opus", "", "     favorite ctrl+f"];
-  assert.equal(parse(open, "opencode").picker.searchQuery, "opus");
-  assert.equal(parse(open, "opencode").picker.options.length, 2);
-  const empty = [header("zzz"), "", "     No results found", "", "     connect integration ctrl+a"];
-  assert.equal(parse(empty, "opencode").picker.options.length, 0);
-  assert.equal(parse(empty, "opencode").picker.searchQuery, "zzz");
-  assert.equal(parse(empty.slice(0, 3), "opencode").picker.kind, "terminal-only");
-  assert.deepEqual(await dispatch(empty, empty, "opencode", { kind: "model-search", query: "z" }),
-    ["fixture/t2", "end", "backspace", "backspace"]);
-  await assert.rejects(dispatch(empty, empty.slice(0, 3), "opencode", { kind: "model-search", query: "" }), /changed/);
-});
-
 test("effort sliders move horizontally and only confirm the verified level with the native scope", async () => {
   const claudeScreen = [
     "▔".repeat(65), " Effort", " Faster                              Smarter",
@@ -391,29 +358,4 @@ test("OpenCode effort aliases select the current model's actual variants over a 
   assert.deepEqual(parse(before, "opencode").picker.options.map(o => o.text), ["Default", "low", "deep"]);
   assert.deepEqual(await dispatch(before, before, "opencode", 2, moved), ["down", "down", "enter"]);
   await assert.rejects(dispatch(before, before, "opencode", 2, moved.map(l => l.replace("deep", "minimal"))), /changed/);
-});
-
-test("Pi's filtered thinking menu keeps its native search editable with zero matches", async () => {
-  const frame = ["────────────────────", "Thinking Level", "Shift+Tab cycles thinking levels in-session", "> zzz",
-    "", "  No matching commands", "", "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel",
-    "────────────────────", "~/project", "33.9%/272k (auto)    (openai-codex) model • high"];
-  const picker = parse(frame, "pi").picker;
-  assert.equal(picker.kind, "pi-thinking");
-  assert.equal(picker.searchQuery, "zzz");
-  assert.equal(picker.options.length, 0);
-  assert.deepEqual(await dispatch(frame, frame, "pi", { kind: "model-search", query: "hi" }),
-    ["fixture/t2", "end", "backspace", "backspace", "backspace", "h", "i"]);
-  await assert.rejects(dispatch(frame, pi, "pi", { kind: "model-search", query: "high" }), /changed/);
-});
-
-test("a fixed-budget Antigravity model reports its refusal separately even for a repeated /effort", async () => {
-  const { extractSlashOutputDelta } = await import("../mods/agent-chat/screen/terminal-parser.js");
-  const result = "Effort isn't adjustable for Orchestrator (Neon).";
-  const receipt = ["> /effort", "  ⎿  " + result, ""];
-  const chrome = ["────────────────", ">", "────────────────", " READY │  Orchestrator"];
-  const before = [...receipt, ...chrome].join("\n"), after = [...receipt, ...receipt, ...chrome].join("\n");
-  const { messages } = parseTerminalOutput(after, { agentKey: "antigravity", status: "idle" });
-  assert.deepEqual(messages.filter(m => m.role === "user").map(m => m.text), ["/effort", "/effort"]);
-  assert.equal(extractSlashOutputDelta(before, after, "/effort", "antigravity"), result);
-  assert.equal(extractSlashOutputDelta(after, after, "/effort", "antigravity"), null);
 });
