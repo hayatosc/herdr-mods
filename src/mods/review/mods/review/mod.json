@@ -1,0 +1,38 @@
+{
+  "place": "none",
+  "title": "Review",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "width": 0.92,
+    "height": 0.9
+  },
+  "palette": [
+    {
+      "title": "Review: Open in a new tab",
+      "command": "tab.new",
+      "args": {
+        "name": "Review",
+        "mod": "review"
+      },
+      "words": "review diff comment reviewr code"
+    },
+    {
+      "title": "Review: Open beside this pane",
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "review"
+      },
+      "words": "review diff comment reviewr code split"
+    },
+    {
+      "title": "Review: Open as a dialog",
+      "command": "mod.open",
+      "args": {
+        "name": "review"
+      },
+      "words": "review diff comment reviewr code overlay"
+    }
+  ]
+}
