@@ -14,6 +14,8 @@ import { fetchImage, highlightFile, inspectFile, readHead } from "./remote.js";
 // Optional handoff to the Agent Chat mod, which owns these keys (agent-chat chat/files.js).
 const CHAT_KEY = "agent-chat.chat";
 const MENTION_KEY = "agent-chat.mention";
+// The folder a mod pane shows, by pane id ({ [pane]: { cwd, on } }), e.g. the review mod's repository.
+const PANE_FOLDERS = "pane.folders";
 const HIDE_KEY = "files-plus.hideIgnored";
 const ASSET = "mods/files-plus";
 
@@ -65,6 +67,8 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
 function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  const shown = pane?.mod ? shared(PANE_FOLDERS)?.[pane.pane] : null;
+  if (shown?.cwd) return { cwd: shown.cwd, on: shown.on ?? null, space: space?.id };
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }

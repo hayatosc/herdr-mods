@@ -17,7 +17,10 @@ uses it already. For another layout, clone it (`herdr-app do layout.clone
 `"mod": "files"` to `"mod": "files-plus"`. `"props": { "bare": true }` works as
 in Herdr's panel.
 
-- **Browse.** The tree follows the focused pane's folder. Click a folder to
+- **Browse.** The tree follows the focused pane's folder; for a mod pane,
+  the folder it publishes under the shared key `pane.folders`
+  (`{ [pane]: { cwd, on } }`, e.g. the Review mod's repository), else the
+  space's folder. Click a folder to
   expand it and a file to preview it read-only. The preview opens below the
   tree, or beside it when the panel is at least 640 px wide; its × closes it.
 - **Previews.** Every file shows something:
