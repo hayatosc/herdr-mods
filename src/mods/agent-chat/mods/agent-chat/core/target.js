@@ -77,7 +77,11 @@ export function resolveActive(live, explicitTerminal = null) {
     if (f?.terminal && tabPanes.some(p => p.terminal === f.terminal)) chosen = f.terminal;
     else chosen = (live.panes.find(p => p.tab === activeTabId && p.focused) ?? tabPanes[0]).terminal;
   } else if (activeTabId && f?.tab === activeTabId) {
-    chosen = f.terminal ?? f.agent ?? null;
+    // focused().tab is the shown tab, but its terminal can still be the last one focused
+    // in another tab (a tab of mod panes only, such as Review, has none to take focus).
+    const candidate = f.terminal ?? f.agent ?? null;
+    const owner = candidate ? live.panes.find(p => p.terminal === candidate) : null;
+    chosen = owner && owner.tab !== activeTabId ? null : candidate;
   }
   return {
     active: targetRecord(live, chosen),

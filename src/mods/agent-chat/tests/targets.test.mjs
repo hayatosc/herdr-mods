@@ -52,6 +52,22 @@ test("native shells and TUIs keep their pane, including after an agent leaves or
   assert.equal(chat.resolveActiveTarget().active, null);
 });
 
+test("a tab of mod panes only shows no chat, though focus still names another tab's agent", () => {
+  const chat = new Chat();
+  const pi = { key: "pi", agent: true };
+  globalThis.fixture = {
+    spaces: [{ id: "sp", active: true, tabs: [{ id: "tb", active: false }, { id: "review", active: true }] }],
+    panes: [{ pane: "p1", tab: "tb", terminal: "t1", program: pi, status: "working" }, { pane: "p2", tab: "review", terminal: null, mod: "review", focused: true }],
+    terminals: [{ address: "t1", foreground: { name: "node", pid: 1 } }],
+    focus: { tab: "review", pane: "p1", terminal: "t1" },
+  };
+  assert.equal(chat.resolveActiveTarget().active, null);
+  assert.equal(chat.preferredChild(chat.resolveActiveTarget().active), "main");
+  fixture.focus = { tab: "review", pane: null, terminal: "t9" };
+  fixture.terminals.push({ address: "t9", foreground: { name: "node", pid: 9 } });
+  assert.equal(chat.resolveActiveTarget().active.address, "t9");
+});
+
 test("the stack controller rechecks deferred selection, keeps explicit terminal choices by process, and leaves shells in the terminal", () => {
   const view = new Chat();
   view.rawChoices = new ComposerState(null);
