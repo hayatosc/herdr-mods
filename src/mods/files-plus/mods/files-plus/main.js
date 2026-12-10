@@ -448,12 +448,18 @@ export default class Files extends View {
     const row = (i) => h_flex().h(height).flex_none().gap(12).pl(8)
       .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(String(i + 1)))
       .child(h_flex().flex_none().children(lines[i].map(([color, text]) => div().flex_none().whitespace_nowrap().text_color(t[color] ?? t.foreground).child(text))));
+    // A virtual list fills its parent's width whatever its rows hold, so long lines need the
+    // list itself made wide, inside a scroller with a bar that always shows. The scroller
+    // owns both axes: one that owns only x turns the vertical wheel into sideways scrolling.
+    const wide = this.longest * char + gutter + 40, width = wide > (this.codeWidth ?? Infinity) ? wide : 0;
+    const list = v_virtual_list("files-code", lines.length, height, (i) => String(i),
+      (range) => { const rows = []; for (let i = range.start; i < range.end; i++) rows.push(width ? row(i).w(width) : row(i)); return rows; })
+      .h_full().when(Boolean(width), e => e.w(width).flex_none()).when(!width, e => e.w_full());
     return div().flex_1().min_h(0).relative().font_family(font.font_family ?? "JetBrains Mono").text_size(size)
-      .child(div().id("files-code-x").size_full().overflow_x_scrollbar()
-        .child(div().w_full().min_w(this.longest * char + gutter + 40).h_full()
-          .child(v_virtual_list("files-code", lines.length, height, (i) => String(i),
-            (range) => { const rows = []; for (let i = range.start; i < range.end; i++) rows.push(row(i)); return rows; }).size_full())))
-      .child(Scrollbar.vertical("files-code").viewport_from_layout().absolute().inset_0());
+      .on_size_change((size, cx) => { const w = size.width / (settings().zoom || 1); if (w !== this.codeWidth) { this.codeWidth = w; cx.notify(); } })
+      .child(width ? div().id("files-code-x").absolute().inset_0().overflow_scroll().child(list) : div().absolute().inset_0().child(list))
+      .child(Scrollbar.vertical("files-code").viewport_from_layout().absolute().inset_0())
+      .when(Boolean(width), e => e.child(Scrollbar.horizontal("files-code-x").mode("always").scroll_size(width, lines.length * height).absolute().inset_0()));
   }
 
   copyPath(path, cx) {

@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import {
-  v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input, TextareaState, Textarea, TextView,
+  v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, InputState, Input, TextareaState, Textarea, TextView,
 } from "gpui-base";
 import {
   agents, checking, focused, hc, nextCommand, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder, window,
@@ -117,6 +117,7 @@ export default class Review extends View {
     this.space = f?.space ?? null;
     this.handle = cx.focus_handle();
     this.list = VirtualListScrollHandle.new();
+    this.listX = ScrollHandle.new();
     this.navList = VirtualListScrollHandle.new();
 
     this.composer = this.text(TextareaState.new({ placeholder: "Comment… (Ctrl+Enter to save, Esc to cancel)", rows: 3 }), "composer");
@@ -1226,7 +1227,10 @@ export default class Review extends View {
     const pair = this.pairs[item.pair];
     if (!pair) return null;
     if (pair.hunk) return { index: pair.hunk.index, side: null };
-    const left = x < this.diffWidth / 2;
+    // The halves share the scrolled width, which can be wider than the pane.
+    const zoom = settings().zoom ?? 1;
+    const width = Math.max(this.diffWidth, this.scrollWidth || 0);
+    const left = x + this.listX.offset().x / zoom < width / 2;
     const row = left ? pair.left ?? pair.right : pair.right ?? pair.left;
     return { index: row.index, side: this.sideFor(row, left ? "old" : "new") };
   }
@@ -1449,12 +1453,18 @@ export default class Review extends View {
     const found = new Set(this.find?.matches ?? []);
     const ctx = { t, m, lo, hi, marked, found, lang: languageOf(this.open), cols: built.cols, mode: built.mode };
     const font = settings().font_family ?? "JetBrains Mono";
-    const scrollX = built.mode !== "split" && !this.wrap;
-    const gutters = built.mode === "content" ? m.gutter : m.gutter * 2 + 16;
-    const minWidth = scrollX ? Math.max(300, this.longest * m.char + gutters + 40) : 0;
+    const scrollX = !this.wrap;
+    const text = this.longest * m.char;
+    const minWidth = !scrollX ? 0 : built.mode === "split" ? 2 * (text + m.gutter + 3 + 24)
+      : Math.max(300, text + (built.mode === "content" ? m.gutter + 8 : m.gutter * 2 + 16) + 3 + 40);
+    // A virtual list fills its parent's width whatever its rows hold, so long lines need the
+    // list itself made wide, inside a scroller with a bar that always shows. The scroller
+    // owns both axes: one that owns only x turns the vertical wheel into sideways scrolling.
+    const width = scrollX && minWidth > this.diffWidth ? minWidth : 0;
+    this.scrollWidth = width;
     const list = v_virtual_list("review-diff", built.items.length, built.heights, (i) => built.items[i].key,
-      (range) => built.items.slice(range.start, range.end).map((it) => this.renderItem(it, ctx)))
-      .track_scroll(this.list).on_item_click((key, cx) => this.onItemClick(key, cx)).size_full();
+      (range) => built.items.slice(range.start, range.end).map((it) => width ? div().w(width).flex_none().child(this.renderItem(it, ctx)) : this.renderItem(it, ctx)))
+      .track_scroll(this.list).on_item_click((key, cx) => this.onItemClick(key, cx)).h_full().when(Boolean(width), (e) => e.w(width).flex_none()).when(!width, (e) => e.w_full());
     const placeholder = this.error && this.tab !== "pr" && (this.files.length || this.all) ? this.error
       : !this.open ? (this.tab === "files" ? "Pick a file, or press / to search" : this.files.length ? "Select a file" : null) : this.fileNote;
     return div().id("review-diff-area").flex_1().min_h(0).relative().font_family(font).text_size(m.size)
@@ -1465,10 +1475,12 @@ export default class Review extends View {
         this.dragMoved = false;
       })
       .on_mouse_move((e, cx) => this.onDrag(e, cx))
-      .child(scrollX
-        ? div().id("review-diff-x").absolute().inset_0().overflow_x_scrollbar().child(div().min_w(minWidth).w_full().h_full().child(list))
+      .child(width
+        ? div().id("review-diff-x").absolute().inset_0().overflow_scroll().track_scroll(this.listX).child(list)
         : div().absolute().inset_0().child(list))
       .child(Scrollbar.vertical("review-diff").viewport_from_layout().absolute().inset_0())
+      .when(Boolean(width), (e) => e.child(Scrollbar.horizontal("review-diff-x").mode("always")
+        .scroll_size(width, this.list.viewport_size().height || 0).absolute().inset_0()))
       .when(Boolean(placeholder), (e) => e.child(div().absolute().top(10).left(14).text_size(12).text_color(this.error ? t.ansi1 : t.dim)
         .font_family(settings().ui_font_family ?? "Geist").child(placeholder)));
   }

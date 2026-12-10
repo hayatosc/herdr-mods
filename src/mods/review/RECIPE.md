@@ -56,7 +56,9 @@ palette:
     by line. It falls back to unified when the pane is under two 60-column
     halves.
   - All files: one gutter and the file's text.
-  - Long lines scroll sideways, or wrap with `w`.
+  - Long lines scroll sideways under a scrollbar, or wrap with `w`. In
+    split view both halves widen to the longest line and scroll together;
+    a click picks its side from the scrolled position.
   - A markdown file can show rendered (`m`).
   - The cursor line has a 3 px bar; the selection uses `selection`; commented
     lines get an accent bar. Each comment is a card after its last line.
