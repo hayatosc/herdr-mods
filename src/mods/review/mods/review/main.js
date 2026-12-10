@@ -71,6 +71,8 @@ const HELP = [
 // A mod pane has no folder of its own, so Files panels (files-plus) read the one it shows
 // here, by pane id: { [pane]: { cwd, on } }.
 const PANE_FOLDERS = "pane.folders";
+// A request for one review pane to show a file ({ id, pane, root, on, path }), e.g. from changes-plus.
+const OPEN_KEY = "review.open";
 
 // Shared state, not localStorage: localStorage is per props, and a dialog's props change each time.
 const STATE = "review.state";
@@ -148,6 +150,7 @@ export default class Review extends View {
     this.comments = []; this.composing = null; this.showComments = false;
     this.find = null; this.goto = false; this.picker = null; this.overlay = null;
     this.target = null; this.sending = false; this.pane = null;
+    this.pendingOpen = props()?.file ?? null; this.openHandled = null;
     this.pr = null;
     this.note = null; this.error = null; this.message = null; this.fileNote = null;
     this.size = { width: 0, height: 0 }; this.diffWidth = 600;
@@ -190,6 +193,27 @@ export default class Review extends View {
     if (!pane || pane === this.pane) return;
     this.pane = pane;
     cx.timer.after(0, () => this.publishFolder(this.repo));
+  }
+
+  takeOpen(cx) {
+    const request = shared(OPEN_KEY);
+    if (!request?.id || request.id === this.openHandled || !this.pane || request.pane !== this.pane) return;
+    this.openHandled = request.id;
+    if (request.root !== this.repo?.root || (request.on ?? null) !== (this.repo?.on ?? null)) return;
+    this.pendingOpen = request.path;
+    cx.timer.after(0, (cx) => {
+      if (shared(OPEN_KEY)?.id === request.id) setShared(OPEN_KEY, null);
+      this.flushOpen(cx);
+    });
+  }
+
+  // Waits for a loaded repository, so the path opens in Changes when it changed.
+  flushOpen(cx) {
+    if (!this.pendingOpen || this.loading || !this.repo) return;
+    const path = this.pendingOpen;
+    this.pendingOpen = null;
+    this.openPath(path, null, cx);
+    this.handle.focus();
   }
 
   publishFolder(repo) {
@@ -310,6 +334,7 @@ export default class Review extends View {
         this.loading = false;
         cx.notify();
         if (this.again) this.load(cx, this.againForce);
+        else this.flushOpen(cx);
       }
     });
   }
@@ -1250,7 +1275,7 @@ export default class Review extends View {
   // --- rendering ------------------------------------------------------------------------
 
   render(cx) {
-    if (!checking()) this.claimPane(cx);
+    if (!checking()) { this.claimPane(cx); this.takeOpen(cx); }
     if (!checking() && !this.loading && JSON.stringify(this.where()) !== this.whereKey) this.load(cx);
     if (this.rows.length && this.pendingJump && this.pendingJump.file === this.open) {
       const row = rowOfComment(this.rows, this.pendingJump);

@@ -10,11 +10,19 @@ Run this command from the repository root to install the chat mod and its compan
 mise run install-layout agent-chat
 ```
 
-In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mods (the chat and the `files-plus` panel its layout uses) and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](src/mods/agent-chat/RECIPE.md) for controls and supported agents, and [the architecture](src/mods/agent-chat/ARCHITECTURE.md) for module ownership.
+In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mods (the chat and the `files-plus` and `changes-plus` panels its layout uses; the Changes panel opens files in `review`, so also run `mise run deploy review`) and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](src/mods/agent-chat/RECIPE.md) for controls and supported agents, and [the architecture](src/mods/agent-chat/ARCHITECTURE.md) for module ownership.
 
 ## Use Files Plus
 
 `files-plus` is Herdr's Files panel with Material Icon Theme icons, previews for images, PDFs, Office files, archives, databases, notebooks, media and fonts beside the tree, dimmed Git-ignored entries and path actions. The Agent Chat layout already uses it. For another layout, clone it and change a block's `"mod": "files"` to `"mod": "files-plus"`. See [the Files Plus recipe](src/mods/files-plus/RECIPE.md).
+
+## Use Review
+
+`review` shows a repository's diffs (uncommitted, branch, last agent turn or commits) in a tab, beside a pane or as a dialog, takes line comments and sends them to an agent. Open it from the command palette (**Review: …**). See [the Review recipe](src/mods/review/RECIPE.md).
+
+## Use Changes Plus
+
+`changes-plus` is Herdr's Changes panel without the diff: it lists the uncommitted files with a commit box, and a click opens the file in Review. The Agent Chat layout already uses it. See [the Changes Plus recipe](src/mods/changes-plus/RECIPE.md).
 
 ## Requirements
 

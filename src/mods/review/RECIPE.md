@@ -147,7 +147,11 @@ palette:
   where it was opened. Until a pane knows its id it has no tab of its own.
 - **Files panel.** It publishes its repository under the shared key
   `pane.folders` (`{ [pane]: { cwd, on } }`, dropped on close). Files Plus
-  shows that folder while the pane is focused.
+  and Changes Plus show that folder while the pane is focused.
+- **Opening a file from elsewhere.** `props.file` opens a file once the
+  repository loads. The shared request `review.open`
+  (`{ id, pane, root, on, path }`) does the same in the pane it names when
+  that pane shows `root`; the pane clears it. Changes Plus sends both.
 - **Settings (`,`).** A review prefix (text above every send and copy) and
   the editor template, kept in shared state.
 - **Sending.** The message is built like this:
@@ -186,8 +190,9 @@ palette:
 ## Built from
 
 - `main.js`: the view.
-  - `focused()` at `init` gives its tab and space. `panes()`, `spaces()` and
-    `agents()` find the repo and the agents.
+  - Its own pane (see "Its own pane") gives its tab and space; a dialog uses
+    `focused()` at `init`. `panes()`, `spaces()` and `agents()` find the repo
+    and the agents.
   - Also: `watchFolder`, `cx.timer.every(1000)`, `cx.timer.after` (search
     debounce), and `shared`/`setShared` (`review.state`).
   - Also: `hc(["send", …])`, `run("terminal.open", …)`, `cx.open_url`,

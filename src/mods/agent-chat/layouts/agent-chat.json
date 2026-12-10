@@ -428,7 +428,7 @@
                           "id": "changes",
                           "type": "block",
                           "content": {
-                            "mod": "changes",
+                            "mod": "changes-plus",
                             "props": {
                               "bare": true
                             }
