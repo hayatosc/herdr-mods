@@ -8,6 +8,10 @@ Before writing or editing any mod, read the live guide and type definitions gene
 1. Run `mise run status` to find the active `app home` path (`~/.config/herdr-app` on Linux/macOS, `/mnt/c/Users/<user>/.config/herdr-app` under WSL).
 2. Read `<app home>/AGENTS.md`, `<app home>/herdr.d.ts`, and `<app home>/gpui-kit.d.ts`.
 3. Inspect shipped mods under `<app home>/mods/` (such as `spaces`, `tabs`, `agents`, `worktree`) as reference examples and to avoid name collisions.
+4. Read `.agents/skills/create-herdr-mod/references/pitfalls.md`: runtime errors, silent failures and WSL quirks found so far.
+5. For anything the installed files leave open, follow `.agents/skills/create-herdr-mod/references/sources.md`. It maps where each topic lives: sections of the installed guide, `herdr-app --skill` / `hc --skill`, and the upstream material `mise run docs` caches locally. That material includes [herdr-app `docs/`](https://github.com/herdrdev/herdr-app/blob/master/docs/mods.md) and `defaults/`, the gpui-kit.com `/shell` pages, and the devhints Herdr cheat sheets.
+
+The installed files in `<app home>` match the running app version; upstream `master` and the other cached sources can be ahead of it or out of date. When they disagree, code against the installed `herdr.d.ts` and `AGENTS.md`, and treat anything found only elsewhere as unavailable until the installed app has it. When you learn a new pitfall while building a mod, add it to `pitfalls.md` with its evidence.
 
 ## Repository Layout
 

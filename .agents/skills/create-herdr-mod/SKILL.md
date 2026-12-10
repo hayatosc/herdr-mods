@@ -13,6 +13,8 @@ Before writing mod code:
 - Read `<app home>/AGENTS.md` (mod lifecycle, `herdr` module, UI builders, overlays, link handlers).
 - Check `<app home>/herdr.d.ts` and `<app home>/gpui-kit.d.ts` for exact signatures.
 - List `<app home>/mods/` to ensure `<name>` does not collide with a shipped mod, and read relevant shipped mods (e.g. `agents`, `spaces`, `tabs`, `worktree`) for idioms.
+- Read [references/pitfalls.md](references/pitfalls.md) before writing code, and again when `check` fails or the UI misbehaves.
+- When the installed files leave a question open (app command arguments, agent labels, an idiom no installed mod shows, why the runtime refuses something), find the source in [references/sources.md](references/sources.md). Run `mise run docs` first if `~/.cache/herdr-mods/docs/` is missing. Confirm any API found there in the installed `.d.ts` files before using it.
 
 ## 2. Scaffold
 

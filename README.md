@@ -67,6 +67,7 @@ Only individual mod folders are managed: Herdr writes its shipped mods into the 
 | `mise run check [name...]` | deploy, then run `herdr-app check` (or `herdr-app.exe check` under WSL) |
 | `mise run sync` | `git pull --ff-only`, then deploy |
 | `mise run lint` | shellcheck the task scripts |
+| `mise run docs` | cache upstream Herdr docs and shipped mods, gpui-shell docs and devhints sheets in `~/.cache/herdr-mods/docs/` for agents |
 
 ## New machine
 

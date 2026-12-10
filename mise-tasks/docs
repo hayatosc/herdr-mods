@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+#MISE description="Download upstream Herdr docs, shipped mods, devhints sheets and gpui-shell docs into a local cache"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+
+out="${XDG_CACHE_HOME:-$HOME/.cache}/herdr-mods/docs"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+new="$tmp/docs"
+mkdir -p "$new/devhints" "$new/gpui-shell"
+
+echo "herdr-app: docs/ and defaults/ from master"
+git clone -q --depth 1 --filter=blob:none --sparse https://github.com/herdrdev/herdr-app.git "$new/herdr-app"
+git -C "$new/herdr-app" sparse-checkout set --no-cone \
+  '/docs/' '/defaults/*.md' '/defaults/*.ts' '/defaults/*.json' '/defaults/layouts/' \
+  '/defaults/mods/**/*.js' '/defaults/mods/**/*.json' '/defaults/mods/**/*.md' \
+  '/defaults/frame/**/*.js' '/defaults/frame/**/*.json'
+git -C "$new/herdr-app" log -1 --format='%H %cs' >"$new/herdr-app/COMMIT"
+rm -rf "$new/herdr-app/.git"
+
+echo "devhints: herdr-* cheat sheets"
+sheets=(herdr-mods herdr-write-mod herdr-app herdr-custom-layout herdr-keys herdr-change-keys
+  herdr-theme herdr-agents herdr-agent-status herdr-run-agent herdr-start-agent-cli herdr-add-machine herdr-tui)
+for sheet in "${sheets[@]}"; do
+  curl -fsSL --retry 2 -o "$new/devhints/$sheet.md" "https://raw.githubusercontent.com/rstacruz/cheatsheets/master/$sheet.md"
+done
+
+echo "gpui-shell: /shell pages of gpui-kit.com"
+curl -fsSL --retry 2 -o "$tmp/llms-full.txt" https://gpui-kit.com/llms-full.txt
+# Pages are "# Title", a blank line, then "Source: /path"; keep the English /shell ones, one file each.
+awk -v dir="$new/gpui-shell" '
+  have == 2 && /^Source: \// && p2 ~ /^# / && p1 == "" {
+    if (cur != "") close(cur)
+    cur = ""
+    if ($2 ~ /^\/shell(\/|$)/) {
+      name = substr($2, 7); sub(/^\//, "", name)
+      cur = dir "/" (name == "" ? "index" : name) ".md"
+      print p2 > cur; print p1 > cur; print > cur
+    }
+    have = 0
+    next
+  }
+  {
+    if (have == 2 && cur != "") print p2 > cur
+    if (have == 0) { p1 = $0; have = 1 } else { p2 = p1; p1 = $0; have = 2 }
+  }
+  END { if (cur != "") { if (have == 2) print p2 > cur; if (have >= 1) print p1 > cur } }
+' "$tmp/llms-full.txt"
+[[ -s $new/gpui-shell/state.md ]] || { echo "error: no /shell pages found in gpui-kit.com/llms-full.txt" >&2; exit 1; }
+
+rm -rf "$out"
+mkdir -p "$(dirname "$out")"
+mv "$new" "$out"
+echo "wrote $out"
