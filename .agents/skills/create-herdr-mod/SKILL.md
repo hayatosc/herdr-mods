@@ -21,7 +21,7 @@ mise run new <name>
 ```
 
 - `<name>` must use lowercase letters, digits, and `-` only, and must not match a shipped mod name.
-- This creates `<name>/mods/<name>/` (`main.js`, `mod.json`) and `<name>/RECIPE.md`, then runs `mise run deploy`.
+- This creates `src/mods/<name>/mods/<name>/` (`main.js`, `mod.json`) and `src/mods/<name>/RECIPE.md`, then runs `mise run deploy`.
 - For a link-handler-only mod without a panel, remove `main.js`, add `link.js` exporting `handleLink(click)`, and declare `"place": "none"` and `"link_handlers": [...]` in `mod.json`.
 
 ## 3. Implement Safely
@@ -43,4 +43,4 @@ mise run check <name>
 
 - Fix any load, render, or manifest errors before finishing.
 - For UI mods, start `mise run dev` during active editing (required under WSL for hot reload), and inspect the live window or capture a screenshot with `herdr-app shot` / `herdr-app.exe shot`.
-- If preparing the mod for sharing on herdr.dev, fill in `<name>/RECIPE.md` and save `<name>/preview.png`.
+- If preparing the mod for sharing on herdr.dev, fill in `src/mods/<name>/RECIPE.md` and save `src/mods/<name>/preview.png`.

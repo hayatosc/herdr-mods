@@ -201,7 +201,7 @@ the composer.
 
 ## Tests
 
-Tests live flat in `agent-chat/tests/` and are named after the module they
+Tests live flat in `src/mods/agent-chat/tests/` and are named after the module they
 cover. `native-view.mjs` fakes `gpui-kit`, `gpui-base`, and `herdr` with data
 URLs and imports the real `main.js`, so View-level behavior is testable in
 plain Node. `seed(view, target, entry)` binds a conversation for a test;

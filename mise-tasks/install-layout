@@ -14,7 +14,7 @@ case "$name" in
   main | terminals | win98) echo "error: '$name' is a layout shipped with Herdr" >&2; exit 1 ;;
 esac
 
-src="$REPO_ROOT/$name/layouts/$name.json"
+src="$ITEMS_DIR/$name/layouts/$name.json"
 dest="$APP_HOME/layouts/$name.json"
 if [[ ! -f $src ]]; then
   echo "error: no companion layout at $src" >&2

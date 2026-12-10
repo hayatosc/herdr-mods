@@ -10,7 +10,7 @@ if [[ ! $name =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
   echo "error: use lowercase letters, digits and '-' only" >&2
   exit 1
 fi
-item="$REPO_ROOT/$name"
+item="$ITEMS_DIR/$name"
 if [[ -e $item ]]; then
   echo "error: $item already exists" >&2
   exit 1

@@ -10,7 +10,7 @@ Run this command from the repository root to install the chat mod and its compan
 mise run install-layout agent-chat
 ```
 
-In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mod and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](agent-chat/RECIPE.md) for controls and supported agents, and [the architecture](agent-chat/ARCHITECTURE.md) for module ownership.
+In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mod and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](src/mods/agent-chat/RECIPE.md) for controls and supported agents, and [the architecture](src/mods/agent-chat/ARCHITECTURE.md) for module ownership.
 
 ## Requirements
 
@@ -25,14 +25,14 @@ needs Python 3.14 or newer, or the `zstd` executable.
 Each mod is a folder laid out like the app home, the shape herdr.dev expects when sharing:
 
 ```
-my-panel/
+src/mods/my-panel/
   mods/my-panel/   main.js, mod.json, assets (what gets deployed)
   RECIPE.md          brief to rebuild it from scratch
   preview.png        screenshot (herdr-app shot)
   keys.json          optional keys it expects; merge into your own by hand
 ```
 
-`mise run deploy` installs each `*/mods/<name>/` into `$HERDR_APP_HOME/mods/<name>`:
+`mise run deploy` installs each `src/mods/*/mods/<name>/` into `$HERDR_APP_HOME/mods/<name>`:
 - On Linux/macOS, it creates symlinks into this repo.
 - Under WSL, it copies files into the Windows user's `.config/herdr-app/mods/<name>` with a `.herdr-mods` marker so Windows file watching triggers hot reload.
 

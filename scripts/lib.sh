@@ -2,6 +2,8 @@
 # Shared by mise-tasks/*. Sourced, not executed.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# One folder per mod, each laid out like the app home (mods/<name>/, layouts/).
+ITEMS_DIR="$REPO_ROOT/src/mods"
 MARKER=".herdr-mods"
 # Files herdr-app writes into each loaded mod folder; never copied, never deleted.
 GENERATED=(jsconfig.json gpui-kit.d.ts node_modules)
@@ -37,14 +39,14 @@ case "$DEPLOY_MODE" in
   *) echo "error: HERDR_MODS_MODE must be link or copy, not '$DEPLOY_MODE'" >&2; exit 1 ;;
 esac
 
-# Fills MOD_NAMES / MOD_SRCS from <item>/mods/<name>/ folders.
+# Fills MOD_NAMES / MOD_SRCS from src/mods/<item>/mods/<name>/ folders.
 # Each item folder is laid out like the app home, which is what herdr.dev expects when sharing.
 collect_mods() {
   MOD_NAMES=()
   MOD_SRCS=()
   local dir name i
   shopt -s nullglob
-  for dir in "$REPO_ROOT"/*/mods/*/; do
+  for dir in "$ITEMS_DIR"/*/mods/*/; do
     dir="${dir%/}"
     name="$(basename "$dir")"
     [[ $name == .* || $name == _* ]] && continue
