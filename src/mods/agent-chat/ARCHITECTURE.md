@@ -182,6 +182,17 @@ the last screen, the last transcript read and the optimistic receipts.
    typed into the harness as text; `/clear`, `/new` and `/reset` also reset
    the conversation's epoch.
 
+## The Files panel handoff
+
+The companion layout's Files panel is the separate `files-plus` mod. It and
+the chat talk through two shared keys owned by `chat/files.js`. The layout's
+chat (not a dialog or the toggle) publishes the conversation it shows as
+`agent-chat.chat`, and clears it when the chat hides or closes. The panel's @
+button posts `agent-chat.mention` with an absolute path. The chat inserts it
+at the cursor, relative to the conversation's folder, and clears the request.
+Herdr persists shared state, so `panelMention` ignores requests older than
+five seconds.
+
 ## Embedded Python
 
 Two modules embed standard-library Python:

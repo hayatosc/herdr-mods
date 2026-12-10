@@ -28,7 +28,12 @@ if [[ -e $dest || -L $dest ]]; then
   if [[ ! -f $dest ]] || ! cmp -s "$src" "$dest"; then conflict; fi
 fi
 
-"$REPO_ROOT/mise-tasks/deploy" "$name"
+# Deploy every repository mod the layout places (agent-chat's uses files-plus).
+collect_mods
+mapfile -t used < <(grep -o '"mod": *"[a-z0-9-]*"' "$src" | sed 's/.*"\([a-z0-9-]*\)"$/\1/' | sort -u)
+for mod in "$name" "${used[@]}"; do
+  if [[ " ${MOD_NAMES[*]} " == *" $mod "* ]]; then "$REPO_ROOT/mise-tasks/deploy" "$mod"; fi
+done
 if [[ -f $dest ]] && cmp -s "$src" "$dest"; then
   echo "current    $dest"
   exit 0

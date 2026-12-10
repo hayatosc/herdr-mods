@@ -418,7 +418,7 @@
                           "id": "files",
                           "type": "block",
                           "content": {
-                            "mod": "files",
+                            "mod": "files-plus",
                             "props": {
                               "bare": true
                             }

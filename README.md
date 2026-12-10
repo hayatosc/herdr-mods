@@ -10,7 +10,11 @@ Run this command from the repository root to install the chat mod and its compan
 mise run install-layout agent-chat
 ```
 
-In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mod and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](src/mods/agent-chat/RECIPE.md) for controls and supported agents, and [the architecture](src/mods/agent-chat/ARCHITECTURE.md) for module ownership.
+In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when you're ready to use it. Run the same task after pulling updates. It updates the managed mods (the chat and the `files-plus` panel its layout uses) and skips an identical layout. If your installed layout differs, it prints both paths for comparison and keeps your copy. See [the Agent Chat recipe](src/mods/agent-chat/RECIPE.md) for controls and supported agents, and [the architecture](src/mods/agent-chat/ARCHITECTURE.md) for module ownership.
+
+## Use Files Plus
+
+`files-plus` is Herdr's Files panel with Material Icon Theme icons, previews for images, PDFs, Office files, archives, databases, notebooks, media and fonts beside the tree, dimmed Git-ignored entries and path actions. The Agent Chat layout already uses it. For another layout, clone it and change a block's `"mod": "files"` to `"mod": "files-plus"`. See [the Files Plus recipe](src/mods/files-plus/RECIPE.md).
 
 ## Requirements
 
@@ -27,6 +31,8 @@ Each mod is a folder laid out like the app home, the shape herdr.dev expects whe
 ```
 src/mods/my-panel/
   mods/my-panel/   main.js, mod.json, assets (what gets deployed)
+  layouts/           optional companion layout (my-panel.json)
+  tests/             the mod's tests (mise run test)
   RECIPE.md          brief to rebuild it from scratch
   preview.png        screenshot (herdr-app shot)
   keys.json          optional keys it expects; merge into your own by hand
@@ -44,7 +50,7 @@ Only individual mod folders are managed: Herdr writes its shipped mods into the 
 |---|---|
 | `mise run new <name>` | scaffold a mod from `templates/` and deploy it |
 | `mise run deploy [name]` | install repository mods or just the named mod; a full deploy also removes stale installations |
-| `mise run install-layout <name>` | install one mod and its matching layout, preserving existing custom layouts |
+| `mise run install-layout <name>` | install a layout and the repository mods it places, preserving existing custom layouts |
 | `mise run dev` | watch this repo and run `deploy` on every save (for WSL copy mode) |
 | `mise run undeploy` | remove every mod installed by this repo |
 | `mise run status` | show target app home, mode, and each mod's state |

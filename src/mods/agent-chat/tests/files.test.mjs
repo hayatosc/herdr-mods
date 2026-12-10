@@ -4,7 +4,9 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkedAttachmentPath, localAttachmentPath, matchingFiles, parseFileMention, projectFiles } from "../mods/agent-chat/chat/files.js";
+import {
+  checkedAttachmentPath, localAttachmentPath, matchingFiles, mentionText, panelMention, parseFileMention, projectFiles,
+} from "../mods/agent-chat/chat/files.js";
 
 test("native and guest paths stay literal, and malformed source and destination paths are rejected", async () => {
   const noProcess = () => assert.fail("an already usable path started a converter");
@@ -83,4 +85,20 @@ test("composed and decomposed filenames match while insertion keeps the actual f
   const [match] = matchingFiles([path], "がぞう");
   assert.equal(match.name, path);
   assert.equal(match.dispatch, "@" + path);
+});
+
+test("Files panel requests become @ references relative to the conversation's folder", () => {
+  const now = 1_000_000;
+  const target = { address: "t3", cwd: "/home/me/project/", machine: null };
+  const request = (path, extra = {}) => ({ id: "x", at: now - 100, address: "t3", on: null, path, ...extra });
+  assert.equal(panelMention(request("/home/me/project/src/main.ts"), target, now), "@src/main.ts");
+  assert.equal(panelMention(request("/home/me/project/docs/a b.md"), target, now), '@"docs/a b.md"');
+  assert.equal(panelMention(request("/home/me/project"), target, now), "@.");
+  assert.equal(panelMention(request("/home/me/projectile/x"), target, now), "@/home/me/projectile/x");
+  assert.equal(panelMention(request("/home/me/project/x", { address: "t4" }), target, now), null);
+  assert.equal(panelMention(request("/home/me/project/x", { at: now - 60_000 }), target, now), null);
+  assert.equal(panelMention(request("/home/me/project/x", { on: "vps" }), target, now), null);
+  assert.equal(panelMention(request("/home/me/project/bad\nname"), target, now), null);
+  assert.equal(panelMention({ ...request("/srv/app/x"), on: "vps", address: "vps/t3" }, { address: "vps/t3", machine: "vps", cwd: "/srv/app" }, now), "@x");
+  assert.equal(mentionText('say "hi".md'), '@"say \\"hi\\".md"');
 });

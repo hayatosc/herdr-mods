@@ -20,6 +20,8 @@ import {
   nextCommand,
   terminalRows,
   readTextFile,
+  shared,
+  setShared,
 } from "herdr";
 import { ConversationFilter, harnessIdentity, liveSnapshot, resolveActive, targetRecord } from "./core/target.js";
 import { ConversationStore, composeEntry, conversationField } from "./core/conversation.js";
@@ -30,7 +32,9 @@ import { createPromptReceipt } from "./chat/prompt-receipts.js";
 import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-state.js";
 import { isInfoPanel, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.js";
 import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.js";
-import { checkedAttachmentPath, localAttachmentPath, parseFileMention, matchingFiles, projectFiles } from "./chat/files.js";
+import {
+  CHAT_KEY, MENTION_KEY, checkedAttachmentPath, localAttachmentPath, matchingFiles, panelMention, parseFileMention, projectFiles,
+} from "./chat/files.js";
 import { ComposerState } from "./chat/composer-state.js";
 import { parseTerminalOutput, terminalResetBaseline } from "./screen/terminal-parser.js";
 import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.js";
@@ -234,6 +238,45 @@ export default class AgentChat extends View {
     this.store?.retireAll();
     const index = commandDialogs.indexOf(this);
     if (index >= 0) commandDialogs.splice(index, 1);
+    if (this.publishesToFiles() && shared(CHAT_KEY)) setShared(CHAT_KEY, null);
+  }
+
+  /** Only the layout's chat talks to the Files panel; dialogs and the toggle do not. */
+  publishesToFiles() {
+    return !checking() && !props()?.overlay && !this.isTogglePart && !this.drawer;
+  }
+
+  syncFilesPanel(active, cx) {
+    if (!this.publishesToFiles()) return;
+    const shown = this.isConversationTarget(active) && this.isChatShown();
+    const want = shown ? { address: active.address, cwd: active.cwd ?? null } : null;
+    const have = shared(CHAT_KEY) ?? null;
+    if (want?.address !== have?.address || want?.cwd !== have?.cwd) {
+      // setShared re-renders every mod, so it waits until this frame is drawn.
+      cx.timer.after(0, () => setShared(CHAT_KEY, want));
+    }
+    const request = shown ? shared(MENTION_KEY) : null;
+    if (!request?.id || request.id === this.handledMention) return;
+    this.handledMention = request.id;
+    const target = { address: active.address, cwd: active.cwd ?? null, machine: machineOf(active.address) };
+    cx.timer.after(0, (cx) => {
+      if (shared(MENTION_KEY)?.id === request.id) setShared(MENTION_KEY, null);
+      const text = panelMention(request, target, Date.now());
+      if (text) this.insertMention(text, cx);
+    });
+  }
+
+  insertMention(text, cx) {
+    const { active } = this.resolveActiveTarget();
+    if (!this.isConversationTarget(active) || active.address !== this.currentAddress) return;
+    const draft = this.composer.value();
+    const { start, end } = this.composer.selected_range();
+    const lead = start > 0 && !/\s$/u.test(draft.slice(0, start)) ? " " : "";
+    const tail = /^\s/u.test(draft.slice(end)) ? "" : " ";
+    this.composer.replace(lead + text + tail);
+    this.composer.focus();
+    this.saveCurrentDraft();
+    cx.notify();
   }
 
   handleCommand(cmd, cx) {
@@ -2626,6 +2669,7 @@ export default class AgentChat extends View {
         }
       }
 
+      this.syncFilesPanel(active, cx);
       if (!this.isConversationTarget(active)) {
         const p = props();
         if (p?.overlay && !checking() && !this.closingForShell) {

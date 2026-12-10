@@ -94,6 +94,27 @@ export function matchingFiles(paths, query) {
   }
   return matches.map(({ path }) => ({
     id: `file:${path}`, name: path, category: "file",
-    dispatch: "@" + (/^[^\s"\\]+$/u.test(path) ? path : JSON.stringify(path)),
+    dispatch: mentionText(path),
   }));
+}
+
+export function mentionText(path) {
+  return "@" + (/^[^\s"\\]+$/u.test(path) ? path : JSON.stringify(path));
+}
+
+// The files-plus mod (a separate Files panel) and the layout's chat talk through shared
+// state: the chat publishes the conversation it shows, the panel posts a path.
+// Herdr persists shared state, so a request older than a few seconds is a leftover.
+export const CHAT_KEY = "agent-chat.chat";
+export const MENTION_KEY = "agent-chat.mention";
+const MENTION_FRESH_MS = 5000;
+
+/** The `@` reference for a Files panel request, or null when it is not for `target` now. */
+export function panelMention(request, target, now) {
+  if (typeof request?.path !== "string" || !target?.address || request.address !== target.address) return null;
+  if (!(Math.abs(now - request.at) < MENTION_FRESH_MS) || (request.on ?? null) !== target.machine) return null;
+  const base = target.cwd ? target.cwd.replace(/\/+$/u, "") + "/" : null;
+  const path = request.path + "/" === base ? "." :
+    base && request.path.startsWith(base) ? request.path.slice(base.length) : request.path;
+  return !path || /[\x00-\x1f\x7f-\x9f]/u.test(path) ? null : mentionText(path);
 }
