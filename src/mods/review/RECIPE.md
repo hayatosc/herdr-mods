@@ -38,7 +38,9 @@ palette:
   `vs a1b2c3d..e4f5a6b`, or `vs turn 14:02:11`. For Branch and Commits, a `▾`
   opens the picker. A note explains an empty scope.
 - **File list (left by default, 280 px).** A tree: directories with chevrons,
-  and single-child chains joined (`src/lib`). Each file shows its status
+  and single-child chains joined (`src/lib`). Files and folders carry
+  Material Icon Theme icons, as in Files Plus; the open file's header and
+  search results do too. Each file shows its status
   letter (`A` green, `D`/`U` red, `M` in `blocked`), an accent comment-count
   badge and its `+`/`−` counts. Collapsed directories show their sums.
   - On Changes, directories start open.
@@ -216,6 +218,10 @@ palette:
 - `tree.js`: the file tree and fuzzy scores.
 - `highlight.js`: the line highlighter.
 - `parse.js`: git/gh output parsers, commit ranges and editor templates.
+- `icons.js`, `material-icons.js` and `material/`: the same Material Icon
+  Theme subset as Files Plus (MIT, `material/LICENSE`). `material/` is not in
+  the repository: `scripts/material-icons.py` writes it into both mods at
+  deploy time (see the Files Plus recipe).
 - The pure modules are covered by `tests/*.test.mjs`.
 
 ## Watch out

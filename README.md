@@ -26,6 +26,8 @@ In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when yo
 
 ## Requirements
 
+`mise run deploy` (and `mise run test`) writes the Material icons that Files Plus and Review show. The first run downloads the pinned `material-icon-theme` npm package (about 370 KB) into `~/.cache/herdr-mods/`, so it needs network access once.
+
 Agent Chat runs inside Herdr. Its structured transcript history executes a
 standard-library Python helper on the machine that owns the terminal, so that
 machine needs Python 3.9 or newer. Without it, the chat falls back to the

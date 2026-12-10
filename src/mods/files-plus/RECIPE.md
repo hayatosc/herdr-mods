@@ -64,7 +64,9 @@ shipped PowerShell listing, without ignore information.
 
 Icons are full-color `image()` SVGs from [Material Icon
 Theme](https://github.com/material-extensions/vscode-material-icon-theme)
-(MIT, `mods/files-plus/material/LICENSE`). `icons.js` matches file names
+(MIT, `mods/files-plus/material/LICENSE`). They are not in the repository:
+`mise run deploy` runs `scripts/material-icons.py`, which writes them into
+the Git-ignored `material/` (see "Update the icons"). `icons.js` matches file names
 first, then the longest extension (`test.ts` before `ts`), and swaps light
 variants on light themes. The action icons are from Lucide (ISC).
 
@@ -110,15 +112,17 @@ installed.
 
 ## Update the icons
 
-The full icon set is over 5 MB, so only icons for common names are vendored.
-Edit the lists in `tools/material-icons.py`, then:
+`scripts/material-icons.py` pins material-icon-theme's npm package (version
+and integrity hash), downloads it once into `~/.cache/herdr-mods/`, and
+writes only the icons for common names (the full set is over 5 MB) into
+`material/` of both `mods/files-plus/` and the Review mod's `mods/review/`.
+`mise run deploy` and `mise run test` run it; a stamp skips the work until the
+version or the script changes. It also rewrites `material-icons.js`, which is
+kept in the repository and comes out the same unless the lists changed.
 
-```sh
-mkdir -p /tmp/mit && curl -fsSL https://registry.npmjs.org/material-icon-theme/-/material-icon-theme-5.41.0.tgz | tar -xz -C /tmp/mit
-python src/mods/files-plus/tools/material-icons.py /tmp/mit/package
-```
-
-It rewrites `mods/files-plus/material/` and `mods/files-plus/material-icons.js`.
+To change the names or the version, edit the lists or `VERSION` and
+`INTEGRITY` (the registry's `dist.integrity`) in the script, then run
+`python scripts/material-icons.py` and commit `material-icons.js`.
 
 ## Verify
 
@@ -128,7 +132,7 @@ mise run check files-plus
 ```
 
 `tests/files-plus.test.mjs` runs the listing script against a temporary Git
-repository and checks that every icon the mapping names is vendored.
+repository and checks that every icon the mapping names was written.
 `tests/bat.test.mjs` checks the ANSI parsing and which files go to bat, and
 runs `BAT_SH` on TSX and Vue files when bat is installed.
 `tests/preview.test.mjs` builds real ZIP, Office, SQLite, notebook, CSV, PDF,

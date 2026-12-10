@@ -1,4 +1,4 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import {
   v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, InputState, Input, TextareaState, Textarea, TextView,
 } from "gpui-base";
@@ -13,6 +13,7 @@ import { languageOf, sliceSpans, tokenize } from "./highlight.js";
 import { checksSummary, commitRange, templateArgv } from "./parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.js";
 import { Repo } from "./git.js";
+import { iconFor } from "./icons.js";
 
 const ASSET = "mods/review";
 const TABS = [
@@ -1382,16 +1383,18 @@ export default class Review extends View {
     const title = this.tab === "files"
       ? `${plural(this.all?.files.length ?? 0, "file")}${this.all?.truncated ? " (first 50,000)" : ""}`
       : plural(this.files.length, "changed file");
+    const dark = settings()?.dark !== false;
     const list = v_virtual_list("review-nav", rows.length, NAV_ROW, (i) => rows[i].key, (range) => rows.slice(range.start, range.end).map((r, k) => {
       const i = range.start + k, n = r.path ? counts.get(r.path) ?? 0 : 0;
       const selected = r.path && r.path === this.open, cursor = focused && i === this.navCursor;
       return h_flex().w_full().h(NAV_ROW).flex_none().pl(8 + r.depth * 12).pr(8).gap(6).items_center().text_size(12.5)
         .when(Boolean(selected), (e) => e.bg(t.selected)).when(cursor, (e) => e.border_1().border_color(t.accent))
         .child(r.dir ? svg(`${ASSET}/chevron-${r.open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
-        .when(Boolean(r.change), (e) => e.child(div().w(10).flex_none().text_size(10.5).text_color(color(r.change.status)).child(r.change.status)))
+        .child(image(iconFor(r.name.split("/").pop(), { dir: Boolean(r.dir), open: r.open, dark })).size(15).flex_none())
         .child(div().flex_1().min_w(0).truncate()
           .text_color(r.dir ? t.muted : this.tab === "files" && !r.changed ? t.muted : t.foreground).child(r.name))
         .when(n > 0, (e) => e.child(div().px(5).rounded(8).bg(t.accent).text_color(t.accent_foreground).text_size(10).child(String(n))))
+        .when(Boolean(r.change), (e) => e.child(div().flex_none().text_size(10.5).text_color(color(r.change.status)).child(r.change.status)))
         .when(r.add > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
         .when(r.del > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`−${r.del}`)));
     })).track_scroll(this.navList).on_item_click((key, cx) => {
@@ -1413,6 +1416,7 @@ export default class Review extends View {
     return v_flex().size_full().min_h(0)
       .when(Boolean(this.open) && !this.showComments, (el) => el.child(h_flex().h(28).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .text_size(11.5).text_color(t.muted)
+        .child(image(iconFor(this.open.split("/").pop(), { dark: settings()?.dark !== false })).size(14).flex_none())
         .child(div().min_w(0).truncate().child(this.open))
         .when(stale > 0, (e) => e.child(div().id("stale").px(6).rounded(4).bg(t.blocked + "30").text_color(t.blocked).cursor_pointer()
           .on_click((_e, cx) => { this.showComments = true; cx.notify(); })
@@ -1681,6 +1685,7 @@ export default class Review extends View {
       .on_click((e, cx) => { p.selected = i; p.pick(it, { shift: e.modifiers.shift, query: this.pickerInput.value().trim() }, cx); })
       .when(Boolean(it.status), (e) => e.child(div().w(8).h(8).rounded(4).bg(t[it.status] ?? t.unknown)))
       .when(it.mark || it.current, (e) => e.child(div().w(6).h(6).rounded(3).bg(t.accent)))
+      .when(Boolean(it.path), (e) => e.child(image(iconFor(it.path.split("/").pop(), { dark: settings()?.dark !== false })).size(15).flex_none()))
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(12.5).when(Boolean(it.code), (e) => e.font_family(settings().font_family ?? "JetBrains Mono").text_size(12)).child(it.label))
         .when(Boolean(it.detail), (e) => e.child(div().truncate().text_size(11).text_color(t.dim).child(it.detail)))));

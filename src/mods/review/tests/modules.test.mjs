@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { iconFor } from "../mods/review/icons.js";
 import { wrapPoints } from "../mods/review/diff.js";
 import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.js";
 import {
@@ -135,4 +138,16 @@ test("parsePr builds cards from reviews, comments and threads", () => {
 test("fuzzyScore never scores a match below zero", () => {
   assert.ok(fuzzyScore("tree", "src/mods/review/mods/review/tree.js") >= 0);
   assert.ok(fuzzyScore("tree", "a/tree.js") < fuzzyScore("tree", "tree/a.js"));
+});
+
+test("iconFor points at the review mod's own vendored Material icons", () => {
+  const mod = fileURLToPath(new URL("../mods/review/", import.meta.url));
+  assert.equal(iconFor("main.ts"), "mods/review/material/typescript.svg");
+  assert.equal(iconFor("src", { dir: true, open: true }), "mods/review/material/folder-src-open.svg");
+  for (const [name, options] of [["package.json"], ["x.zzz"], [".github", { dir: true }]]) {
+    for (const dark of [true, false]) {
+      const path = iconFor(name, { ...options, dark });
+      assert.ok(existsSync(mod + path.replace("mods/review/", "")), `${path} is vendored`);
+    }
+  }
 });

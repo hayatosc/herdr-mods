@@ -12,6 +12,8 @@ if [[ -n $wanted ]] && [[ ! $wanted =~ ^[a-z0-9][a-z0-9-]*$ || " ${MOD_NAMES[*]}
   exit 1
 fi
 mkdir -p "$MODS_DIR"
+# Icons some mods show are written at deploy time rather than kept in the repository.
+(cd "$REPO_ROOT" && uv run --locked -- python -B scripts/material-icons.py)
 
 failed=0
 for i in "${!MOD_NAMES[@]}"; do
