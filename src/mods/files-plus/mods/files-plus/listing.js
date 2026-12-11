@@ -60,3 +60,16 @@ export const parentOf = (path) => path.includes("/") ? path.slice(0, path.lastIn
 export function sortEntries(entries) {
   return entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
 }
+
+/** Folders that hold changes, up to the repository root: a conflict wins, then one kind, else modified. */
+export function folderMarks(marks, top) {
+  const stop = top.replace(/\/+$/, "");
+  const out = {};
+  for (const [path, mark] of Object.entries(marks)) {
+    for (let dir = path.slice(0, path.lastIndexOf("/")); dir.length > stop.length; dir = dir.slice(0, dir.lastIndexOf("/"))) {
+      const seen = out[dir];
+      out[dir] = !seen || seen === mark ? mark : seen === "U" || mark === "U" ? "U" : "M";
+    }
+  }
+  return out;
+}

@@ -4,7 +4,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, shared, setShared, terminals, appHome, checking } from "herdr";
 import * as fs from "fs/promises";
-import { LIST_SH, PER_FOLDER, parseListing, parentOf, sortEntries } from "./listing.js";
+import { LIST_SH, PER_FOLDER, folderMarks, parseListing, parentOf, sortEntries } from "./listing.js";
 import { iconFor } from "./icons.js";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "./look.js";
 import { languageFor, wantsBat } from "./languages.js";
@@ -129,7 +129,7 @@ function chatTarget() {
 export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map();
-    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.ignored = new Set();
+    this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.inside = {}; this.ignored = new Set();
     this.hideIgnored = localStorage.getItem(HIDE_KEY) === "1";
     this.size = null; this.hovered = null; this.copied = null; this.box = null;
     this.instance = Math.random().toString(36).slice(2, 8);
@@ -203,7 +203,7 @@ export default class Files extends View {
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.ignored = new Set(); this.top = null; this.show(null); this.error = null; this.limited = false;
+      this.pending = new Set(); this.marks = {}; this.inside = {}; this.ignored = new Set(); this.top = null; this.show(null); this.error = null; this.limited = false;
       this.loading = false;
       if (saved?.file) this.show(saved.file, cx);
     }
@@ -257,7 +257,7 @@ export default class Files extends View {
         }
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
-        this.marks = marks; this.error = null;
+        this.marks = marks; this.inside = listing.top ? folderMarks(marks, listing.top) : {}; this.error = null;
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
         if (this.context === context) this.loading = false;
@@ -497,6 +497,8 @@ export default class Files extends View {
       const ignored = this.ignored.has(path);
       if (ignored && this.hideIgnored) continue;
       const open = this.folders.has(path), mark = this.marks[under(this.root, path)];
+      // An open folder lists its changes itself.
+      const inside = entry.dir && !open && !mark ? this.inside[under(this.root, path)] : null;
       const selected = !entry.dir && this.file === path, hovered = this.hovered === path;
       out.push(h_flex().id(`file-${path}`).h(HEIGHT.row).flex_none().pl(6 + depth * 14).pr(4).gap(6).items_center().rounded(RADIUS.control).cursor_pointer()
         .when(selected, el => el.bg(t.selected))
@@ -510,7 +512,9 @@ export default class Files extends View {
         .child(image(iconFor(entry.name, { dir: entry.dir, open, dark })).size(16).flex_none())
         .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : mark === "D" ? t.muted : t.foreground).child(entry.name))
         .when(hovered, el => el.child(this.actions(path, t, chat, "row")))
-        .when(!hovered && Boolean(mark), el => el.child(div().w(12).flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, mark)).child(mark))));
+        .when(!hovered && Boolean(mark), el => el.child(div().w(12).flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, mark)).child(mark)))
+        .when(!hovered && Boolean(inside), el => el.child(h_flex().id(`file-inside-${path}`).w(12).h_full().flex_none().items_center().justify_center()
+          .tooltip("Has changes inside").child(div().size(6).rounded_full().bg(changeColor(t, inside))))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t, chat);
     }
     return out;

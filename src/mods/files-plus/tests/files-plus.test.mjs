@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LIST_SH, parseListing, parentOf, sortEntries } from "../mods/files-plus/listing.js";
+import { LIST_SH, folderMarks, parseListing, parentOf, sortEntries } from "../mods/files-plus/listing.js";
 import { iconFor } from "../mods/files-plus/icons.js";
 
 const MOD = new URL("../mods/files-plus/", import.meta.url).pathname;
@@ -81,4 +81,13 @@ test("file and folder icons follow Material Icon Theme's names, extensions and l
       assert.ok(existsSync(join(MOD, path.replace("mods/files-plus/", ""))), `${path} is vendored`);
     }
   }
+});
+
+test("folders above a change show it, up to the repository root", () => {
+  const marks = { "/repo/src/a.js": "A", "/repo/src/lib/b.js": "M", "/repo/docs/c.md": "D", "/repo/docs/d.md": "D",
+    "/repo/x/y/z.js": "U", "/repo/x/w.js": "A", "/repo/top.js": "M" };
+  assert.deepEqual(folderMarks(marks, "/repo/"), {
+    "/repo/src": "M", "/repo/src/lib": "M", "/repo/docs": "D", "/repo/x": "U", "/repo/x/y": "U",
+  });
+  assert.deepEqual(folderMarks({ "/repo/new/one.txt": "A", "/repo/new/two.txt": "A" }, "/repo"), { "/repo/new": "A" });
 });
