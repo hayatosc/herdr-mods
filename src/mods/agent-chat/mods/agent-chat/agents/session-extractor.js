@@ -3201,8 +3201,13 @@ def run_opencode():
                             (sid, *boundary))
         return "session_id=?", (sid,)
 
+    def plain(text):
+        # The screen shows Markdown rendered and wrapped; the database keeps it raw.
+        return re.sub(r"[\W_]+", "", text).lower()
+    plain_fps = [p for p in map(plain, FPS) if len(p) >= 8]
+
     def score(candidate):
-        if not FPS:
+        if not plain_fps:
             return 0
         v2, row = candidate
         where, args = visible_history(candidate)
@@ -3219,7 +3224,8 @@ def run_opencode():
                 ON p.message_id=m.id WHERE p.session_id=? ORDER BY m.seq DESC, p.ordinal DESC LIMIT 24""",
                 (*args, row["id"]))
             text += "\n" + "\n".join(p[0] for p in recent_parts)
-        return sum(fp in text for fp in FPS)
+        flat = plain(text)
+        return sum(fp in flat for fp in plain_fps)
 
     if len(sessions) == 1 and (not launch_session or sessions[0][1]["id"] == launch_session):
         chosen = sessions[0]

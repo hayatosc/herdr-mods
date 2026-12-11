@@ -241,6 +241,29 @@ test("a working line that advances redraws only the live part of the chat", () =
   assert.deepEqual(changes, ["live"]);
 });
 
+test("OpenCode's home screen over a loaded session starts the conversation over", async () => {
+  const target = { address: "t1", app: "opencode", status: "idle", processId: 42, turn: 3 };
+  const { conv, sync, changes, tasks, cx } = harness(target, { visible: () => false });
+  conv.session = { id: "old", messages: [reply("a", "Earlier answer")], raw: {}, processId: 42 };
+  conv.entry = { sessionId: "old" };
+  const home = ["", "  █▀▀█ █▀▀█ █▀▀█ █▀▀▄", "  ▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀", "", "  /update to install v2.5.1", "",
+    "  ┃", "  ┃  Build · QA Model OpenCode · xhigh", "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "  ~/repo:main     shift+tab agents  ctrl+p commands", "", "                          2.4.5"].join("\n");
+  sync.applyScreen(conv, target, { text: home }, null, cx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(conv.session, null);
+  assert.equal(conv.epoch, 1);
+  assert.deepEqual([...conv.reset.clearedSessions], ["old"]);
+  assert.equal(conv.reset.turn, 3);
+  assert.deepEqual(conv.entry.messages, []);
+  assert.deepEqual(changes, ["session-switched"]);
+  assert.equal(conv.lane.started, true);
+
+  // The same screen again, with nothing loaded, changes nothing more.
+  sync.applyScreen(conv, target, { text: home + "\n" }, null, cx);
+  assert.equal(conv.epoch, 1);
+});
+
 test("the view polls quickly only while the agent works or waits for input", () => {
   const view = new Chat();
   const conv = seed(view, { address: "t1", app: "claude", processId: 1 });

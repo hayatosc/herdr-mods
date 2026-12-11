@@ -1,6 +1,6 @@
 import { readScreen, readView, HISTORY_LINES } from "./screen.js";
 import { composeEntry, liveLineChanged, mergeSessionMessages, visibleControlsChanged } from "./conversation.js";
-import { parseTerminalOutput, reconcileLiveControls } from "../screen/terminal-parser.js";
+import { parseTerminalOutput, reconcileLiveControls, terminalResetBaseline } from "../screen/terminal-parser.js";
 import { fetchAgentSession } from "../agents/session.js";
 import { machineOf } from "./target.js";
 
@@ -194,6 +194,15 @@ export class ConversationSync {
     }
     parsed = { ...parsed, controlScreen, retryControls, controlEpoch: epoch };
     const next = { rawText, parsed, status, epoch, error, controlScreen };
+    // A new conversation begun in the terminal leaves the session file alone, so only the screen tells.
+    if (parsed.meta.fresh && conv.session) {
+      conv.startOver(target.turn ?? 0, terminalResetBaseline(prev?.rawText ?? ""));
+      conv.screen = next;
+      conv.entry = composeEntry(conv, target);
+      this.hooks.changed(conv, cx, "session-switched");
+      this.requestRead(conv, cx, true);
+      return;
+    }
     conv.screen = next;
 
     const before = conv.entry;

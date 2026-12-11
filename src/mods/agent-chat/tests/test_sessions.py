@@ -1018,6 +1018,26 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([m["id"] for m in archive["messages"]], ["a-a"])
             self.assertEqual(archive["matchContext"]["a-a"]["text"], "Question")
 
+    def test_opencode_matches_screen_text_rendered_from_markdown(self):
+        folder = self.home / ".local/share/opencode"
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / "opencode.db")) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                CREATE TABLE session_part (message_id, session_id, ordinal, data);
+                INSERT INTO session_v2 VALUES ('s','One','/repo',1), ('other','Two','/repo',2);
+                INSERT INTO session_message VALUES ('a','s','assistant',0,1,'{"content":[]}'),
+                    ('b','other','assistant',0,2,'{"content":[]}');
+            """)
+            db.execute("INSERT INTO session_part VALUES ('a','s',0,?)", (json.dumps(
+                {"type": "text", "text": "Checks:\n- `vitest run --project node`: **37 files / 418 tests PASS**"}),))
+            db.execute("INSERT INTO session_part VALUES ('b','other',0,?)", (json.dumps(
+                {"type": "text", "text": "Another conversation"}),))
+            db.commit()
+        found = self.extract("opencode", fingerprint=["- vitest run --project node: 37 files / 418 tests PASS"])
+        self.assertEqual(found["sessionId"], "s")
+
     def test_pi_tool_result_is_attached_to_assistant(self):
         folder = self.home / ".pi/agent/sessions/--repo--"
         folder.mkdir(parents=True)

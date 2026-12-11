@@ -136,3 +136,37 @@ test("Claude Code's spinner line is the working activity whatever verb it picks"
   // A finished tool line is content, not a spinner.
   assert.equal(parse("● Bash(ls)\n  ⎿  done", "claude", "working").activity, null);
 });
+
+test("OpenCode's composer, status bar and hints are chrome, not conversation", () => {
+  const screen = [
+    "  ┃",
+    "  ┃  Remove the fixture dependency",
+    "  ┃",
+    "     The harness works; uninstalling the package next.",
+    "",
+    "     + 4 commands, 3 edits, 1 read",
+    "",
+    "     Fixing the type errors in the new harness.",
+    "",
+    "     Build · QA Model · 5m 45s · 303.6 tok/s",
+    "",
+    "     ⠙ 2 commands, 4 edits",
+    "",
+    "     Press ctrl+b to move running work to the background",
+    "",
+    "  ┃",
+    "  ┃",
+    "  ┃  Build · QA Model OpenCode · xhigh",
+    "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt          ↓ 1 shell · 173.5K (17%)  ctrl+p commands    ~/repo:main",
+  ].join("\n");
+  const meta = parse(screen, "opencode", "working");
+  assert.equal(meta.activity, "2 commands, 4 edits");
+  assert.deepEqual(meta.fingerprint, [
+    "Fixing the type errors in the new harness.",
+    "+ 4 commands, 3 edits, 1 read",
+    "The harness works; uninstalling the package next.",
+  ]);
+  assert.doesNotMatch(meta.outputPreview, /OpenCode · xhigh|esc interrupt|ctrl\+b/);
+  assert.equal(meta.fresh, undefined);
+});

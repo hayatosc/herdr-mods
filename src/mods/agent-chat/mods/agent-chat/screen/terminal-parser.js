@@ -109,6 +109,9 @@ function isFooterChromeLine(line) {
   if (/^(?:Bypass permissions|auto-accept edits|plan mode on)/i.test(t)) return true;
   if (/^GPT-\S+.*[·│].*\bContext \d+% used/i.test(t) || /^← for agents\s*·/i.test(t)) return true;
   if (/^\d+%\s+context\s+left\b/i.test(t)) return true;
+  // OpenCode status bar and its background-work hint
+  if (/\bctrl\+p commands\b/i.test(t) && t.length < 240) return true;
+  if (/^Press ctrl\+b to move running work to the background$/i.test(t)) return true;
   return false;
 }
 
@@ -213,12 +216,20 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
         strippedRule = true;
         continue;
       }
-      if (isFooterChromeLine(line)) {
+      if (isFooterChromeLine(line) || (meta.agentKind === "opencode" && /^\s*\d+\.\d+\.\d+\s*$/.test(line))) {
         end--;
         trimmedAny = true;
         continue;
       }
       break;
+    }
+
+    // OpenCode's composer: a column of ┃ rows closed by a ╹▀▀▀ edge.
+    if (end > 0 && /^\s*╹▀{6,}\s*$/u.test(lines[end - 1])) {
+      end--;
+      while (end > 0 && /^\s*┃/u.test(lines[end - 1])) end--;
+      composerVisible = true;
+      continue;
     }
 
     // Strip prompt-only / placeholder line (`>`, `❯`, `›`, or `❯\u00a0Try "..."`) sitting directly above a removed bottom rule.
@@ -459,6 +470,7 @@ function stripTopBanner(lines, meta) {
       if (
         /\bis here for your\b|\bincluded in your plan\b|\bSwitch with \/model\b/i.test(t) ||
         /^⚠\s+.*authentication/i.test(t) ||
+        /^\/update to install v[\d.]+$/i.test(t) ||
         isFooterChromeLine(lines[start])
       ) {
         promoSkipped = true;
@@ -739,10 +751,16 @@ export function parseTerminalOutput(rawText, options = {}) {
     }
   }
   const contentLines = normalizeTables(stripTopBanner(history, meta));
+  // OpenCode's home screen, its logo and nothing else, follows a launch or a /new typed anywhere.
+  if (agentKind === "opencode" && !contentLines.some(line => line.trim()) && history.some(line => BLOCK_ART_RE.test(line))) {
+    meta.fresh = true;
+  }
   const evidence = agentKind === "antigravity" ? contentLines : history;
   for (let i = evidence.length - 1; i >= 0 && meta.fingerprint.length < 3; i--) {
     const t = evidence[i].trim();
-    if (t.length >= 12 && !HORIZ_RULE_RE.test(t) && !isFooterChromeLine(t) && !/^[○●▸⚠❯›>]/.test(t)) {
+    // OpenCode closes each turn with "Build · model · 5m 45s · 303.6 tok/s", which is not in its history.
+    if (t.length >= 12 && !HORIZ_RULE_RE.test(t) && !isFooterChromeLine(t) && !/^[○●▸⚠❯›>]/.test(t) &&
+        !/·\s*[\d.]+\s*tok\/s$/.test(t)) {
       meta.fingerprint.push(t.slice(0, 80));
     }
   }

@@ -71,6 +71,13 @@ export class Conversation {
     this.readingPosition = null;
   }
 
+  /** The harness began a new conversation: forget the shown one, and never pick its session again. */
+  startOver(turn, baseline, sessionIds = []) {
+    const clearedSessions = new Set(this.reset?.clearedSessions);
+    for (const id of [...sessionIds, this.entry?.sessionId, this.session?.id]) if (id) clearedSessions.add(id);
+    this.clear({ at: Date.now(), turn, baseline, clearedSessions });
+  }
+
   retire() {
     this.alive = false;
   }

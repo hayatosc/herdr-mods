@@ -863,9 +863,7 @@ export default class AgentChat extends View {
       this.openCommands(active);
       return;
     }
-    const clearedSessions = new Set(conv.reset?.clearedSessions);
-    for (const id of [before?.sessionId, conv.entry?.sessionId]) if (id) clearedSessions.add(id);
-    conv.clear({ at: Date.now(), turn: active.turn ?? 0, baseline: terminalResetBaseline(before?.rawText ?? ""), clearedSessions });
+    conv.startOver(active.turn ?? 0, terminalResetBaseline(before?.rawText ?? ""), [before?.sessionId]);
     this.followLatest(cx);
   }
 
