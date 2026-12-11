@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import {
-  v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, InputState, Input, TextareaState, Textarea, TextView,
+  v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, InputState, Input, TextareaState, Textarea, TextView, Popover,
 } from "gpui-base";
 import {
   agents, checking, focused, hc, nextCommand, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder, window,
@@ -14,6 +14,7 @@ import { checksSummary, commitRange, templateArgv } from "./parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.js";
 import { Repo } from "./git.js";
 import { iconFor } from "./icons.js";
+import { HEIGHT, RADIUS, TEXT, changeColor } from "./look.js";
 
 const ASSET = "mods/review";
 const TABS = [
@@ -29,7 +30,7 @@ const SCOPES = [
 ];
 const POLL_MS = 10000;
 const BUSY_POLL_MS = 2000;
-const NAV_ROW = 26;
+const NAV_ROW = HEIGHT.row;
 
 // Keystrokes (or, without modifiers, the typed character) → command names. The same names
 // arrive as `review.<command>` from keys.json and the palette.
@@ -150,7 +151,7 @@ export default class Review extends View {
     this.cursor = -1; this.anchor = -1; this.selecting = false; this.side = "new";
     this.area = "diff"; this.navCursor = 0;
     this.comments = []; this.composing = null; this.showComments = false;
-    this.find = null; this.goto = false; this.picker = null; this.overlay = null;
+    this.find = null; this.goto = false; this.picker = null; this.overlay = null; this.openMenu = null;
     this.target = null; this.sending = false; this.pane = null;
     this.pendingOpen = props()?.file ?? null; this.openHandled = null;
     this.pr = null;
@@ -1295,7 +1296,7 @@ export default class Review extends View {
     const content = v_flex().flex_1().min_w(0).min_h(0).when(!vertical, (el) => el.h_full())
       .child(this.tab === "pr" ? this.renderPr(t) : this.renderContent(t));
     const first = pos === "right" || pos === "bottom" ? content : nav, second = first === nav ? content : nav;
-    return v_flex().id("review").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+    return v_flex().id("review").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(TEXT.body)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .on_size_change((size, cx) => {
@@ -1304,7 +1305,6 @@ export default class Review extends View {
         cx.notify();
       })
       .child(this.renderHeader(t))
-      .when(this.tab === "changes", (el) => el.child(this.renderScopes(t)))
       .child((vertical ? v_flex() : h_flex()).flex_1().min_h(0).w_full()
         .when(Boolean(first), (el) => el.child(first)).when(Boolean(second), (el) => el.child(second)))
       .child(this.renderFooter(t))
@@ -1314,66 +1314,88 @@ export default class Review extends View {
   }
 
   segment(t, id, label, active, onClick, tip = null) {
-    const el = div().id(id).px(10).h(24).flex().flex_none().items_center().rounded(6).text_size(12).cursor_pointer()
+    const el = div().id(id).px(10).h(26).flex().flex_none().items_center().rounded(RADIUS.control).cursor_pointer()
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground))
-      .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover)))
+      .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { this.handle.focus(); onClick(cx); }).child(label);
     return tip ? el.tooltip(tip) : el;
   }
 
+  // Segments sit in a recessed track; only the chosen one is lit.
   group(t, children) {
-    return h_flex().flex_none().gap(2).p(2).rounded(8).border_1().border_color(t.border).children(children);
+    return h_flex().flex_none().gap(2).p(2).rounded(RADIUS.control + 2).bg(t.background).children(children);
+  }
+
+  /** A trigger for a menu: its current value and a chevron. */
+  dropdown(t, id, label, tip, open) {
+    return h_flex().id(id).h(26).px(8).gap(5).flex_none().items_center().rounded(RADIUS.control).cursor_pointer()
+      .text_color(t.foreground).when(open, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).tooltip(tip)
+      .child(label).child(svg(`${ASSET}/chevron-down.svg`).size(11).text_color(t.dim));
+  }
+
+  /** A menu under its trigger; `this.openMenu` names the one that is open. */
+  menu(t, id, trigger, items) {
+    return Popover.new(id).open(this.openMenu === id).anchor("top_left")
+      .on_open_change((open, cx) => { this.openMenu = open ? id : null; if (!open) this.handle.focus(); cx.notify(); })
+      .trigger(trigger)
+      .content(v_flex().w(232).p(4).gap(1).mt(4).rounded(RADIUS.card).border_1().border_color(t.border).bg(t.popover).shadow_lg()
+        .text_size(TEXT.ui).text_color(t.foreground).children(items));
+  }
+
+  menuItem(t, id, label, checked, key, onClick) {
+    return h_flex().id(id).h(HEIGHT.row).px(8).gap(8).items_center().rounded(RADIUS.control).cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { this.openMenu = null; this.handle.focus(); onClick(cx); cx.notify(); })
+      .child(div().w(12).flex_none().when(checked, (e) => e.child(svg(`${ASSET}/check.svg`).size(12).text_color(t.foreground))))
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .child(div().flex_none().text_size(TEXT.meta).text_color(t.dim).child(key));
   }
 
   renderHeader(t) {
     const name = this.repo?.root.split("/").filter(Boolean).pop() ?? "";
     const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
-    const diffTab = this.tab !== "pr";
-    return h_flex().flex_none().h(42).px(12).gap(10).items_center().border_b(1).border_color(t.border).bg(t.chrome)
+    const diffTab = this.tab !== "pr", changes = this.tab === "changes";
+    const scope = SCOPES.find((s) => s.id === this.scope) ?? SCOPES[0];
+    const pickable = this.scope === "branch" || this.scope === "commits";
+    const views = [
+      this.menuItem(t, "view-wrap", "Wrap long lines", this.wrap, "w", (cx) => this.command("wrap", cx)),
+      ...(isMarkdown(this.open) ? [this.menuItem(t, "view-rendered", "Rendered Markdown", this.rendered, "m", (cx) => this.command("rendered", cx))] : []),
+      ...(changes ? [this.menuItem(t, "view-full", "Whole file", this.full, "x", (cx) => this.command("full", cx))] : []),
+      this.menuItem(t, "view-nav", "File list", !this.nav.hidden, "z", (cx) => this.command("nav-hide", cx)),
+    ];
+    return h_flex().flex_none().h(HEIGHT.toolbar).px(10).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome).text_size(TEXT.ui)
       .child(this.group(t, TABS.map((x) => this.segment(t, `tab-${x.id}`, x.label, this.tab === x.id, (cx) => this.setTab(x.id, cx), `${x.label} (${x.key})`))))
-      .when(Boolean(name), (el) => el.child(h_flex().id("worktree").min_w(0).gap(6).px(6).h(26).rounded(6).text_size(12).cursor_pointer()
+      .when(Boolean(name), (el) => el.child(h_flex().id("worktree").min_w(0).flex_shrink(1).gap(6).px(6).h(26).items_center().rounded(RADIUS.control).cursor_pointer()
         .hover((s) => s.bg(t.hover)).tooltip("Switch worktree (W)")
         .on_click((_e, cx) => this.pickWorktree(cx))
-        .child(div().text_color(t.foreground).truncate().child(name))
-        .child(div().text_color(t.dim).truncate().child(this.branch))
-        .when(Boolean(this.override), (e) => e.child(div().text_size(10).px(4).rounded(4).bg(t.accent).text_color(t.accent_foreground).child("pinned")))))
-      .child(div().flex_1())
+        .child(div().flex_shrink_0().text_color(t.foreground).child(name))
+        .child(div().min_w(0).text_color(t.dim).truncate().child(this.branch))
+        .when(Boolean(this.override), (e) => e.child(div().flex_none().text_size(TEXT.meta).px(4).rounded(RADIUS.badge).border_1().border_color(t.border).text_color(t.muted).child("pinned")))))
+      .when(changes, (el) => el
+        .child(this.menu(t, "scope-menu", this.dropdown(t, "scope-trigger", scope.label, "What to compare (u b t g)", this.openMenu === "scope-menu"),
+          SCOPES.map((s) => this.menuItem(t, `scope-${s.id}`, s.label, this.scope === s.id, s.key, (cx) => this.setScope(s.id, cx)))))
+        .when(Boolean(this.baseLabel), (e) => e.child(h_flex().id("base").flex_none().h(26).px(6).gap(4).items_center().rounded(RADIUS.control)
+          .text_color(t.muted).when(pickable, (b) => b.cursor_pointer().hover((s) => s.bg(t.hover)))
+          .on_click((_e, cx) => this.scope === "branch" ? this.pickBase(cx) : this.scope === "commits" ? this.pickCommits(cx) : null)
+          .tooltip(this.scope === "branch" ? "Pick the base (B)" : this.scope === "commits" ? "Pick commits (G)" : this.baseLabel)
+          .child(`vs ${this.baseLabel}`)
+          .when(pickable, (b) => b.child(svg(`${ASSET}/chevron-down.svg`).size(11).text_color(t.dim))))))
+      .child(div().flex_1().min_w(0).when(changes && Boolean(this.message), (e) => e.truncate().text_size(TEXT.meta).text_color(t.dim).child(this.message)))
       .when(diffTab, (el) => el
-        .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`))
-        .child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
-        .when(this.tab === "changes", (e) => e.child(this.group(t, [
+        .when(add > 0 || del > 0, (e) => e.child(h_flex().flex_none().gap(6).text_size(TEXT.meta)
+          .child(div().text_color(t.ansi2).child(`+${add}`)).child(div().text_color(t.ansi1).child(`−${del}`))))
+        .when(changes, (e) => e.child(this.group(t, [
           this.segment(t, "view-unified", "Unified", !this.split, (cx) => this.split && this.toggleSplit(cx), "Unified (|)"),
           this.segment(t, "view-split", "Split", this.split, (cx) => !this.split && this.toggleSplit(cx), "Split (|)"),
         ])))
-        .child(this.group(t, [
-          this.segment(t, "wrap", "Wrap", this.wrap, (cx) => this.command("wrap", cx), "Wrap lines (w)"),
-          ...(isMarkdown(this.open) ? [this.segment(t, "rendered", "Rendered", this.rendered, (cx) => this.command("rendered", cx), "Rendered markdown (m)")] : []),
-          ...(this.tab === "changes" ? [this.segment(t, "full", "Full file", this.full, (cx) => this.command("full", cx), "Whole file (x)")] : []),
-          this.segment(t, "nav", "Files", !this.nav.hidden, (cx) => this.command("nav-hide", cx), "Show the file list (z)"),
-        ])))
+        .child(this.menu(t, "view-menu", this.dropdown(t, "view-trigger", "View", "Wrapping, whole file, file list", this.openMenu === "view-menu"), views)))
       .child(this.segment(t, "refresh", this.loading ? "Loading…" : "Refresh", false, (cx) => this.load(cx, true), "Refresh (r)"))
       .child(this.segment(t, "help", "?", this.overlay === "help", (cx) => { this.overlay = this.overlay === "help" ? null : "help"; cx.notify(); }, "All keys (?)"));
-  }
-
-  renderScopes(t) {
-    const pickable = this.scope === "branch" || this.scope === "commits";
-    return h_flex().flex_none().h(36).px(12).gap(10).items_center().border_b(1).border_color(t.border).bg(t.chrome)
-      .child(this.group(t, SCOPES.map((s) => this.segment(t, `scope-${s.id}`, s.label, this.scope === s.id, (cx) => this.setScope(s.id, cx), `${s.label} (${s.key})`))))
-      .when(Boolean(this.baseLabel), (el) => el.child(h_flex().id("base").h(24).px(8).gap(4).items_center().rounded(6).text_size(11.5)
-        .text_color(t.muted).when(pickable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
-        .on_click((_e, cx) => this.scope === "branch" ? this.pickBase(cx) : this.scope === "commits" ? this.pickCommits(cx) : null)
-        .tooltip(this.scope === "branch" ? "Pick the base (B)" : this.scope === "commits" ? "Pick commits (G)" : this.baseLabel)
-        .child(`vs ${this.baseLabel}`)
-        .when(pickable, (e) => e.child(svg(`${ASSET}/chevron-down.svg`).size(11).text_color(t.dim)))))
-      .child(div().flex_1())
-      .when(Boolean(this.message), (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.message)));
   }
 
   renderNav(t, vertical) {
     const rows = this.navRows();
     const counts = new Map();
     for (const c of this.comments) counts.set(c.file, (counts.get(c.file) ?? 0) + 1);
-    const color = (s) => s === "A" ? t.ansi2 : s === "D" || s === "U" ? t.ansi1 : t.blocked;
     const focused = this.area === "files";
     const empty = this.error || this.message || (this.loading ? "Loading…" : this.tab === "files" ? "No files" : "No changes");
     const box = vertical
@@ -1387,16 +1409,16 @@ export default class Review extends View {
     const list = v_virtual_list("review-nav", rows.length, NAV_ROW, (i) => rows[i].key, (range) => rows.slice(range.start, range.end).map((r, k) => {
       const i = range.start + k, n = r.path ? counts.get(r.path) ?? 0 : 0;
       const selected = r.path && r.path === this.open, cursor = focused && i === this.navCursor;
-      return h_flex().w_full().h(NAV_ROW).flex_none().pl(8 + r.depth * 12).pr(8).gap(6).items_center().text_size(12.5)
+      return h_flex().w_full().h(NAV_ROW).flex_none().pl(8 + r.depth * 12).pr(8).gap(6).items_center().text_size(TEXT.body)
         .when(Boolean(selected), (e) => e.bg(t.selected)).when(cursor, (e) => e.border_1().border_color(t.accent))
         .child(r.dir ? svg(`${ASSET}/chevron-${r.open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
         .child(image(iconFor(r.name.split("/").pop(), { dir: Boolean(r.dir), open: r.open, dark })).size(15).flex_none())
         .child(div().flex_1().min_w(0).truncate()
           .text_color(r.dir ? t.muted : this.tab === "files" && !r.changed ? t.muted : t.foreground).child(r.name))
-        .when(n > 0, (e) => e.child(div().px(5).rounded(8).bg(t.accent).text_color(t.accent_foreground).text_size(10).child(String(n))))
-        .when(Boolean(r.change), (e) => e.child(div().flex_none().text_size(10.5).text_color(color(r.change.status)).child(r.change.status)))
-        .when(r.add > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${r.add}`)))
-        .when(r.del > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`−${r.del}`)));
+        .when(n > 0, (e) => e.child(div().px(5).rounded(RADIUS.card).bg(t.accent).text_color(t.accent_foreground).text_size(TEXT.meta).child(String(n))))
+        .when(Boolean(r.change), (e) => e.child(div().flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, r.change.status)).child(r.change.status)))
+        .when(r.add > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${r.add}`)))
+        .when(r.del > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${r.del}`)));
     })).track_scroll(this.navList).on_item_click((key, cx) => {
       this.handle.focus();
       this.navCursor = rows.findIndex((r) => r.key === key);
@@ -1404,9 +1426,9 @@ export default class Review extends View {
       else this.pickFile(key.slice(2), cx);
     }).size_full();
     return box[edge](1).border_color(focused ? t.accent : t.border).bg(t.chrome).flex().flex_col()
-      .child(h_flex().h(28).flex_none().px(10).items_center().text_size(11).text_color(t.dim).child(title))
+      .child(h_flex().h(HEIGHT.row).flex_none().px(10).items_center().text_size(TEXT.meta).text_color(t.dim).child(title))
       .child(div().flex_1().min_h(0).relative()
-        .child(rows.length ? list : div().p(10).text_size(12).text_color(this.error ? t.ansi1 : t.dim).child(empty))
+        .child(rows.length ? list : div().p(10).text_size(TEXT.ui).text_color(this.error ? t.ansi1 : t.dim).child(empty))
         .child(Scrollbar.vertical("review-nav").viewport_from_layout().absolute().inset_0()));
   }
 
@@ -1414,15 +1436,15 @@ export default class Review extends View {
     const stale = this.placed().filter((p) => p.i < 0).length;
     const markdown = this.markdown !== null && this.wantsMarkdown();
     return v_flex().size_full().min_h(0)
-      .when(Boolean(this.open) && !this.showComments, (el) => el.child(h_flex().h(28).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
-        .text_size(11.5).text_color(t.muted)
+      .when(Boolean(this.open) && !this.showComments, (el) => el.child(h_flex().h(HEIGHT.row).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .text_size(TEXT.meta).text_color(t.muted)
         .child(image(iconFor(this.open.split("/").pop(), { dark: settings()?.dark !== false })).size(14).flex_none())
         .child(div().min_w(0).truncate().child(this.open))
-        .when(stale > 0, (e) => e.child(div().id("stale").px(6).rounded(4).bg(t.blocked + "30").text_color(t.blocked).cursor_pointer()
+        .when(stale > 0, (e) => e.child(div().id("stale").px(6).rounded(RADIUS.badge).border_1().border_color(t.border).text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => { this.showComments = true; cx.notify(); })
           .child(`${plural(stale, "comment")} not in this view`)))
         .child(div().flex_1())
-        .child(div().id("open-editor").px(6).rounded(4).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Open in your editor (e)")
+        .child(div().id("open-editor").px(6).rounded(RADIUS.badge).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Open in your editor (e)")
           .on_click((_e, cx) => this.openEditor(cx)).child("Edit"))))
       .when(Boolean(this.find), (el) => el.child(this.renderBar(t, "find", this.findInput,
         this.find.matches.length ? `${this.find.at + 1}/${this.find.matches.length}` : this.findInput.value() ? "no matches" : "Enter next · Shift+Enter previous")))
@@ -1432,20 +1454,20 @@ export default class Review extends View {
   }
 
   renderBar(t, id, input, hint) {
-    return h_flex().flex_none().h(36).px(10).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
-      .child(div().text_size(11.5).text_color(t.muted).child(id === "find" ? "Find" : "Go to line"))
-      .child(div().id(`${id}-box`).flex_1().h(26).px(8).flex().items_center().rounded(6).border_1()
+    return h_flex().flex_none().h(HEIGHT.toolbar).px(10).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
+      .child(div().text_size(TEXT.meta).text_color(t.muted).child(id === "find" ? "Find" : "Go to line"))
+      .child(div().id(`${id}-box`).flex_1().h(26).px(8).flex().items_center().rounded(RADIUS.control).border_1()
         .border_color(this.typing === id ? t.accent : t.border).bg(t.background)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Input.new(input).w_full().text_size(12.5)))
-      .child(div().text_size(11).text_color(t.dim).child(hint))
-      .child(div().id(`${id}-close`).px(6).rounded(4).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover))
+        .child(Input.new(input).w_full().text_size(TEXT.ui)))
+      .child(div().text_size(TEXT.meta).text_color(t.dim).child(hint))
+      .child(div().id(`${id}-close`).px(6).rounded(RADIUS.badge).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { if (id === "find") this.find = null; else this.goto = false; this.handle.focus(); cx.notify(); }).child("Close"));
   }
 
   renderMarkdown(t) {
     return v_flex().id("review-md").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14)
-      .child(TextView.markdown(`review-md-${this.open}`, this.markdown).raw_html(false).selectable(true).text_size(13.5));
+      .child(TextView.markdown(`review-md-${this.open}`, this.markdown).raw_html(false).selectable(true).text_size(TEXT.body));
   }
 
   renderDiff(t) {
@@ -1485,7 +1507,7 @@ export default class Review extends View {
       .child(Scrollbar.vertical("review-diff").viewport_from_layout().absolute().inset_0())
       .when(Boolean(width), (e) => e.child(Scrollbar.horizontal("review-diff-x").mode("always")
         .scroll_size(width, this.list.viewport_size().height || 0).absolute().inset_0()))
-      .when(Boolean(placeholder), (e) => e.child(div().absolute().top(10).left(14).text_size(12).text_color(this.error ? t.ansi1 : t.dim)
+      .when(Boolean(placeholder), (e) => e.child(div().absolute().top(10).left(14).text_size(TEXT.ui).text_color(this.error ? t.ansi1 : t.dim)
         .font_family(settings().ui_font_family ?? "Geist").child(placeholder)));
   }
 
@@ -1556,22 +1578,22 @@ export default class Review extends View {
 
   renderComment(c, stale, t) {
     return div().w_full().h(this.commentHeight(c)).flex_none().py(4).pl(24)
-      .child(v_flex().w(this.commentWidth()).h_full().overflow_hidden().px(12).py(6).gap(2).rounded(8).border_1()
-        .border_color(stale ? t.blocked : t.accent).bg(t.surface)
-        .font_family(settings().ui_font_family ?? "Geist").text_size(12.5).cursor_pointer()
-        .child(div().text_size(11).text_color(t.dim).child(`${location(c)}${stale ? " · code changed since" : ""} · click or e to edit, d to delete`))
+      .child(v_flex().w(this.commentWidth()).h_full().overflow_hidden().px(12).py(6).gap(2).rounded(RADIUS.card).border_1()
+        .border_color(stale ? t.border : t.accent).bg(t.surface)
+        .font_family(settings().ui_font_family ?? "Geist").text_size(TEXT.body).cursor_pointer()
+        .child(div().text_size(TEXT.meta).text_color(t.dim).child(`${location(c)}${stale ? " · code changed since" : ""} · click or e to edit, d to delete`))
         .child(div().whitespace_normal().text_color(t.foreground).child(c.text)));
   }
 
   renderComposer(t) {
     const draft = this.composing;
     return v_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border).bg(t.chrome)
-      .child(h_flex().gap(8).items_center().text_size(12)
+      .child(h_flex().gap(8).items_center().text_size(TEXT.ui)
         .child(div().text_color(t.muted).child(draft.id !== null ? "Edit comment" : "New comment"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(location(draft.anchor))))
-      .child(div().id("review-composer").w_full().px(10).py(6).rounded(8).border_1().border_color(this.typing === "composer" ? t.accent : t.border).bg(t.background)
+      .child(div().id("review-composer").w_full().px(10).py(6).rounded(RADIUS.control).border_1().border_color(this.typing === "composer" ? t.accent : t.border).bg(t.background)
         .cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Textarea.new(this.composer).w_full().text_size(13).text_color(t.foreground)))
+        .child(Textarea.new(this.composer).w_full().text_size(TEXT.body).text_color(t.foreground)))
       .child(h_flex().gap(8).justify_end()
         .when(draft.id !== null, (el) => el.child(this.button(t, "composer-delete", "Delete", false, (cx) => this.deleteComment(draft.id, cx))))
         .child(this.button(t, "composer-cancel", "Cancel", false, (cx) => this.cancelComment(cx)))
@@ -1583,21 +1605,21 @@ export default class Review extends View {
     const staleIds = new Set(this.placed().filter((p) => p.stale).map((p) => p.c.id));
     return div().flex_1().min_h(0).relative()
       .child(v_flex().id("review-comments").absolute().inset_0().overflow_y_scroll().p(12).gap(8)
-        .child(h_flex().gap(8).items_center().text_size(12).text_color(t.muted)
+        .child(h_flex().gap(8).items_center().text_size(TEXT.ui).text_color(t.muted)
           .child(div().flex_1().child(`${plural(sorted.length, "comment")} · they go in one message, by file and line`))
           .child(this.button(t, "list-settings", "Review prefix…", false, () => this.openSettings())))
-        .when(!sorted.length, (el) => el.child(div().text_color(t.dim).text_size(12).child("No comments yet. Select lines in the diff and press c.")))
-        .children(sorted.map((c) => v_flex().id(`comment-${c.id}`).flex_none().p(10).gap(4).rounded(8).border_1()
-          .border_color(staleIds.has(c.id) ? t.blocked : t.border).bg(t.surface)
+        .when(!sorted.length, (el) => el.child(div().text_color(t.dim).text_size(TEXT.ui).child("No comments yet. Select lines in the diff and press c.")))
+        .children(sorted.map((c) => v_flex().id(`comment-${c.id}`).flex_none().p(10).gap(4).rounded(RADIUS.card).border_1()
+          .border_color(t.border).bg(t.surface)
           .cursor_pointer().hover((s) => s.border_color(t.accent))
           .on_click((_e, cx) => this.goToComment(c, cx))
-          .child(h_flex().gap(8).text_size(11)
+          .child(h_flex().gap(8).text_size(TEXT.meta)
             .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(location(c) + (staleIds.has(c.id) ? " · code changed since" : "")))
-            .child(div().id(`comment-del-${c.id}`).px(6).rounded(4).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.ansi1))
+            .child(div().id(`comment-del-${c.id}`).px(6).rounded(RADIUS.badge).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.ansi1))
               .on_click((_e, cx) => { cx.stop_propagation(); this.deleteComment(c.id, cx); }).child("Delete")))
-          .child(div().font_family(settings().font_family ?? "JetBrains Mono").text_size(11).text_color(t.dim).whitespace_normal()
+          .child(div().font_family(settings().font_family ?? "JetBrains Mono").text_size(TEXT.meta).text_color(t.dim).whitespace_normal()
             .child(c.lines.split("\n").slice(0, 4).join("\n") + (c.lines.split("\n").length > 4 ? "\n…" : "")))
-          .child(div().text_size(12.5).whitespace_normal().child(c.text)))))
+          .child(div().text_size(TEXT.body).whitespace_normal().child(c.text)))))
       .child(Scrollbar.vertical("review-comments").absolute().inset_0());
   }
 
@@ -1605,66 +1627,66 @@ export default class Review extends View {
 
   renderPr(t) {
     const state = this.pr;
-    const message = (text, color = t.dim) => div().p(16).text_size(12.5).text_color(color).child(text);
+    const message = (text, color = t.dim) => div().p(16).text_size(TEXT.body).text_color(color).child(text);
     if (!this.repo) return message(this.error ?? "No repository");
     if (!state || state.loading) return message("Loading the pull request…");
     if (state.error) return message(state.error, t.ansi1);
     if (state.none) return message(state.reason ?? `No pull request for ${this.branch}.`);
     const pr = state.pr;
-    const pill = (text, color) => div().px(8).py(1).rounded(10).text_size(11).bg(color + "30").text_color(color).child(text);
+    const pill = (text, color) => div().px(8).py(1).rounded(RADIUS.card).text_size(TEXT.meta).bg(color + "30").text_color(color).child(text);
     const stateColor = { open: t.ansi2, merged: t.ansi5, closed: t.ansi1 }[pr.state];
     const sync = pr.sync ? (pr.sync.ahead && pr.sync.behind ? `${pr.sync.ahead} unpushed, ${pr.sync.behind} behind`
       : pr.sync.ahead ? `${pr.sync.ahead} unpushed` : pr.sync.behind ? `${pr.sync.behind} behind the PR` : "in sync") : "PR head not fetched";
-    const dot = { success: t.ansi2, failure: t.ansi1, running: t.working, pending: t.dim, skipped: t.dim };
+    const dot = { success: t.ansi2, failure: t.ansi1, running: t.muted, pending: t.dim, skipped: t.dim };
     const checks = [...pr.checks].sort((a, b) => ["failure", "running", "pending", "success", "skipped"].indexOf(a.status) - ["failure", "running", "pending", "success", "skipped"].indexOf(b.status));
     return div().flex_1().min_h(0).relative()
       .child(v_flex().id("review-pr").absolute().inset_0().overflow_y_scroll().p(16).gap(14)
         .child(v_flex().gap(8)
           .child(h_flex().gap(8).items_center()
-            .child(div().text_size(16).font_semibold().min_w(0).child(`#${pr.number} ${pr.title}`))
+            .child(div().text_size(TEXT.title).font_semibold().min_w(0).child(`#${pr.number} ${pr.title}`))
             .child(div().flex_1())
             .child(this.button(t, "pr-open", "Open in browser", false, (cx) => cx.open_url(pr.url)))
             .child(this.button(t, "pr-refresh", "Refresh", false, (cx) => this.load(cx, true))))
-          .child(h_flex().gap(8).items_center().flex_wrap().text_size(12).text_color(t.muted)
+          .child(h_flex().gap(8).items_center().flex_wrap().text_size(TEXT.ui).text_color(t.muted)
             .child(pill(pr.draft ? "draft" : pr.state, pr.draft ? t.dim : stateColor))
             .child(div().child(`${pr.author} · ${pr.head}${pr.fork ? " (fork)" : ""} → ${pr.base}`))
             .when(pr.merge !== "clean", (e) => e.child(pill(pr.merge, t.ansi1)))
             .when(Boolean(pr.decision), (e) => e.child(pill(pr.decision.toLowerCase().replace(/_/g, " "), t.muted)))
             .child(div().text_color(t.dim).child(sync))))
         .when(checks.length > 0, (el) => el.child(v_flex().gap(4)
-          .child(div().text_size(12).font_semibold().child(`Checks · ${checksSummary(checks)}`))
-          .child(h_flex().flex_wrap().gap(6).children(checks.map((c, i) => h_flex().id(`check-${i}`).gap(5).px(8).py(2).rounded(6)
-            .border_1().border_color(t.border).text_size(11.5)
-            .child(div().w(7).h(7).rounded(4).bg(dot[c.status])).child(c.name))))))
-        .child(v_flex().gap(6).p(12).rounded(8).border_1().border_color(t.border).bg(t.surface)
-          .child(div().text_size(11).text_color(t.dim).child("Description"))
-          .child(pr.body.trim() ? TextView.markdown(`pr-body-${pr.number}`, pr.body).raw_html(false).selectable(true).text_size(13)
-            : div().text_size(12.5).text_color(t.dim).child("No description.")))
-        .child(div().text_size(12).font_semibold().child(plural(pr.cards.length, "comment")))
+          .child(div().text_size(TEXT.ui).font_semibold().child(`Checks · ${checksSummary(checks)}`))
+          .child(h_flex().flex_wrap().gap(6).children(checks.map((c, i) => h_flex().id(`check-${i}`).gap(5).px(8).py(2).rounded(RADIUS.control)
+            .border_1().border_color(t.border).text_size(TEXT.meta)
+            .child(div().w(7).h(7).rounded(RADIUS.badge).bg(dot[c.status])).child(c.name))))))
+        .child(v_flex().gap(6).p(12).rounded(RADIUS.card).border_1().border_color(t.border).bg(t.surface)
+          .child(div().text_size(TEXT.meta).text_color(t.dim).child("Description"))
+          .child(pr.body.trim() ? TextView.markdown(`pr-body-${pr.number}`, pr.body).raw_html(false).selectable(true).text_size(TEXT.body)
+            : div().text_size(TEXT.body).text_color(t.dim).child("No description.")))
+        .child(div().text_size(TEXT.ui).font_semibold().child(plural(pr.cards.length, "comment")))
         .children(pr.cards.map((c, i) => this.renderPrCard(c, i, t))))
       .child(Scrollbar.vertical("review-pr").absolute().inset_0());
   }
 
   renderPrCard(c, i, t) {
-    const tag = (text, color) => div().px(6).rounded(4).text_size(10.5).bg(color + "30").text_color(color).child(text);
-    return v_flex().id(`pr-card-${i}`).flex_none().gap(6).p(12).rounded(8).border_1().border_color(t.border).bg(t.surface)
+    const tag = (text, color) => div().px(6).rounded(RADIUS.badge).text_size(TEXT.meta).bg(color + "30").text_color(color).child(text);
+    return v_flex().id(`pr-card-${i}`).flex_none().gap(6).p(12).rounded(RADIUS.card).border_1().border_color(t.border).bg(t.surface)
       .when(c.resolved || c.outdated, (e) => e.opacity(0.7))
-      .child(h_flex().gap(8).items_center().text_size(11.5)
+      .child(h_flex().gap(8).items_center().text_size(TEXT.meta)
         .child(div().font_semibold().child(c.author))
         .child(div().id(`pr-anchor-${i}`).min_w(0).truncate().text_color(c.path ? t.accent : t.muted)
           .when(Boolean(c.path), (e) => e.cursor_pointer().hover((s) => s.underline()).tooltip("Open this file")
             .on_click((_e, cx) => this.openPath(c.path, c.line, cx)))
           .child(c.anchor))
         .when(c.resolved, (e) => e.child(tag("resolved", t.ansi2)))
-        .when(c.outdated, (e) => e.child(tag("outdated", t.blocked)))
+        .when(c.outdated, (e) => e.child(tag("outdated", t.muted)))
         .child(div().flex_1())
         .child(div().text_color(t.dim).child(ago(c.at))))
-      .when(Boolean(c.snippet), (e) => e.child(div().px(8).py(4).rounded(6).bg(t.background).font_family(settings().font_family ?? "JetBrains Mono")
-        .text_size(11).text_color(t.dim).whitespace_normal().child(c.snippet.split("\n").slice(-4).join("\n"))))
-      .child(c.body.trim() ? TextView.markdown(`pr-card-body-${i}`, c.body).raw_html(false).selectable(true).text_size(12.5) : div())
+      .when(Boolean(c.snippet), (e) => e.child(div().px(8).py(4).rounded(RADIUS.control).bg(t.background).font_family(settings().font_family ?? "JetBrains Mono")
+        .text_size(TEXT.meta).text_color(t.dim).whitespace_normal().child(c.snippet.split("\n").slice(-4).join("\n"))))
+      .child(c.body.trim() ? TextView.markdown(`pr-card-body-${i}`, c.body).raw_html(false).selectable(true).text_size(TEXT.body) : div())
       .children(c.replies.map((r, j) => v_flex().gap(2).pl(12).border_l(2).border_color(t.border)
-        .child(h_flex().gap(8).text_size(11).child(div().font_semibold().child(r.author)).child(div().text_color(t.dim).child(ago(r.at))))
-        .child(TextView.markdown(`pr-reply-${i}-${j}`, r.body).raw_html(false).selectable(true).text_size(12.5))));
+        .child(h_flex().gap(8).text_size(TEXT.meta).child(div().font_semibold().child(r.author)).child(div().text_color(t.dim).child(ago(r.at))))
+        .child(TextView.markdown(`pr-reply-${i}-${j}`, r.body).raw_html(false).selectable(true).text_size(TEXT.body))));
   }
 
   // --- overlays ---------------------------------------------------------------------------
@@ -1673,45 +1695,45 @@ export default class Review extends View {
     return div().id(`${id}-backdrop`).absolute().inset_0().bg(t.canvas + "99").flex().flex_col().items_center().pt(56)
       .on_mouse_down("left", (_e, cx) => onClose(cx))
       .child(v_flex().id(id).w(Math.min(width, Math.max(280, this.size.width - 40))).max_h(Math.max(240, this.size.height - 80))
-        .rounded(10).border_1().border_color(t.border).bg(t.popover).shadow_lg().overflow_hidden()
+        .rounded(RADIUS.card).border_1().border_color(t.border).bg(t.popover).shadow_lg().overflow_hidden()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(body));
   }
 
   renderPicker(t) {
     const p = this.picker;
-    const rows = p.shown.map((it, i) => h_flex().id(`pick-${p.kind}-${i}`).flex_none().min_h(30).px(10).py(4).gap(8).items_center().rounded(6).cursor_pointer()
+    const rows = p.shown.map((it, i) => h_flex().id(`pick-${p.kind}-${i}`).flex_none().min_h(30).px(10).py(4).gap(8).items_center().rounded(RADIUS.control).cursor_pointer()
       .when(i === p.selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .on_click((e, cx) => { p.selected = i; p.pick(it, { shift: e.modifiers.shift, query: this.pickerInput.value().trim() }, cx); })
-      .when(Boolean(it.status), (e) => e.child(div().w(8).h(8).rounded(4).bg(t[it.status] ?? t.unknown)))
-      .when(it.mark || it.current, (e) => e.child(div().w(6).h(6).rounded(3).bg(t.accent)))
+      .when(Boolean(it.status), (e) => e.child(div().w(8).h(8).rounded(RADIUS.badge).bg(t[it.status] ?? t.unknown)))
+      .when(it.mark || it.current, (e) => e.child(div().w(6).h(6).rounded(RADIUS.badge).bg(t.accent)))
       .when(Boolean(it.path), (e) => e.child(image(iconFor(it.path.split("/").pop(), { dark: settings()?.dark !== false })).size(15).flex_none()))
       .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(12.5).when(Boolean(it.code), (e) => e.font_family(settings().font_family ?? "JetBrains Mono").text_size(12)).child(it.label))
-        .when(Boolean(it.detail), (e) => e.child(div().truncate().text_size(11).text_color(t.dim).child(it.detail)))));
+        .child(div().truncate().text_size(TEXT.body).when(Boolean(it.code), (e) => e.font_family(settings().font_family ?? "JetBrains Mono").text_size(TEXT.ui)).child(it.label))
+        .when(Boolean(it.detail), (e) => e.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(it.detail)))));
     const status = p.error ? p.error : p.loading ? "Loading…" : !p.shown.length ? (p.kind === "search" ? (this.pickerInput.value() ? "No matches" : "Type a file name or some code") : "Nothing here") : null;
     return this.dialog(t, "review-picker", 620, v_flex().min_h(0)
       .child(h_flex().h(44).flex_none().px(12).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(div().text_size(12.5).font_semibold().flex_none().child(p.title))
-        .child(div().flex_1().h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent).bg(t.background)
-          .child(Input.new(this.pickerInput).w_full().text_size(13))))
-      .when(Boolean(p.hint), (e) => e.child(div().px(14).pt(6).text_size(11).text_color(t.dim).child(p.hint)))
+        .child(div().text_size(TEXT.ui).font_semibold().flex_none().child(p.title))
+        .child(div().flex_1().h(HEIGHT.row).px(8).flex().items_center().rounded(RADIUS.control).border_1().border_color(t.accent).bg(t.background)
+          .child(Input.new(this.pickerInput).w_full().text_size(TEXT.body))))
+      .when(Boolean(p.hint), (e) => e.child(div().px(14).pt(6).text_size(TEXT.meta).text_color(t.dim).child(p.hint)))
       .child(v_flex().id("review-picker-list").flex_1().min_h(0).max_h(420).overflow_y_scroll().p(6).gap(1)
-        .when(Boolean(status), (e) => e.child(div().p(8).text_size(12).text_color(p.error ? t.ansi1 : t.dim).child(status)))
+        .when(Boolean(status), (e) => e.child(div().p(8).text_size(TEXT.ui).text_color(p.error ? t.ansi1 : t.dim).child(status)))
         .children(rows)), (cx) => this.closePicker(cx));
   }
 
   renderHelp(t) {
     const mono = settings().font_family ?? "JetBrains Mono";
     const section = ([name, keys]) => v_flex().gap(3)
-      .child(div().text_size(11.5).text_color(t.muted).font_semibold().child(name))
-      .children(keys.map(([k, what]) => h_flex().gap(10).items_start().text_size(12)
-        .child(div().w(110).flex_none().font_family(mono).text_size(11.5).text_color(t.accent).child(k))
+      .child(div().text_size(TEXT.meta).text_color(t.muted).font_semibold().child(name))
+      .children(keys.map(([k, what]) => h_flex().gap(10).items_start().text_size(TEXT.ui)
+        .child(div().w(110).flex_none().font_family(mono).text_size(TEXT.meta).text_color(t.accent).child(k))
         .child(div().flex_1().min_w(0).text_color(t.foreground).child(what))));
     const [first, ...rest] = HELP;
     return this.dialog(t, "review-help", 900, v_flex().id("review-help-list").max_h(Math.max(200, this.size.height - 82)).overflow_y_scroll().p(16).gap(12)
-      .child(h_flex().items_center().child(div().flex_1().text_size(14).font_semibold().child("Keys"))
-        .child(div().text_size(11).text_color(t.dim).child("Esc closes · bind any as review.<command> in keys.json")))
+      .child(h_flex().items_center().child(div().flex_1().text_size(TEXT.title).font_semibold().child("Keys"))
+        .child(div().text_size(TEXT.meta).text_color(t.dim).child("Esc closes · bind any as review.<command> in keys.json")))
       .child(h_flex().items_start().gap(24)
         .child(v_flex().flex_1().min_w(0).child(section(first)))
         .child(v_flex().flex_1().min_w(0).gap(12).children(rest.map(section)))), (cx) => this.closeOverlay(cx));
@@ -1719,19 +1741,19 @@ export default class Review extends View {
 
   renderSettings(t) {
     const field = (label, hint, input) => v_flex().gap(4)
-      .child(div().text_size(12).font_semibold().child(label))
-      .child(div().text_size(11).text_color(t.dim).child(hint))
-      .child(div().w_full().px(8).py(5).rounded(6).border_1().border_color(t.border).bg(t.background)
+      .child(div().text_size(TEXT.ui).font_semibold().child(label))
+      .child(div().text_size(TEXT.meta).text_color(t.dim).child(hint))
+      .child(div().w_full().px(8).py(5).rounded(RADIUS.control).border_1().border_color(t.border).bg(t.background)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(input));
     return this.dialog(t, "review-settings", 560, v_flex().p(16).gap(14)
-      .child(div().text_size(14).font_semibold().child("Review settings"))
-      .child(field("Review prefix", "Goes above your comments on every send and copy.", Textarea.new(this.prefixInput).w_full().text_size(12.5)))
-      .child(field("Editor", "e opens the file at your line. {file} and {line} are filled in; no shell.", Input.new(this.editorInput).w_full().text_size(12.5)))
+      .child(div().text_size(TEXT.title).font_semibold().child("Review settings"))
+      .child(field("Review prefix", "Goes above your comments on every send and copy.", Textarea.new(this.prefixInput).w_full().text_size(TEXT.ui)))
+      .child(field("Editor", "e opens the file at your line. {file} and {line} are filled in; no shell.", Input.new(this.editorInput).w_full().text_size(TEXT.ui)))
       .child(h_flex().justify_end().child(this.button(t, "settings-done", "Done", true, (cx) => this.closeOverlay(cx)))), (cx) => this.closeOverlay(cx));
   }
 
   button(t, id, label, primary, onClick, enabled = true) {
-    return div().id(id).h(28).px(12).flex().flex_none().items_center().rounded(7).text_size(12)
+    return div().id(id).h(HEIGHT.row).px(12).flex().flex_none().items_center().rounded(RADIUS.control).text_size(TEXT.ui)
       .when(primary && enabled, (e) => e.bg(t.solid).text_color(t.solid_foreground))
       .when(!primary || !enabled, (e) => e.border_1().border_color(t.border).text_color(enabled ? t.foreground : t.dim))
       .when(enabled, (e) => e.cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => onClick(cx)))
@@ -1752,16 +1774,16 @@ export default class Review extends View {
     const target = list.find((a) => a.address === this.target) ?? (list.length === 1 ? list[0] : null);
     const sendLabel = this.sending ? "Sending…" : target ? `Send to ${agentLabel(target)}` : "Send…";
     return h_flex().flex_none().h(44).px(12).gap(8).items_center().border_t(1).border_color(t.border).bg(t.chrome)
-      .child(div().id("toggle-comments").h(28).px(10).flex().flex_none().items_center().rounded(7).text_size(12).cursor_pointer()
+      .child(div().id("toggle-comments").h(HEIGHT.row).px(10).flex().flex_none().items_center().rounded(RADIUS.control).text_size(TEXT.ui).cursor_pointer()
         .when(this.showComments, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { this.showComments = !this.showComments; if (this.tab === "pr") this.tab = "changes"; this.load(cx); cx.notify(); })
         .tooltip("List comments (l)")
         .child(plural(count, "comment")))
-      .child(div().flex_1().min_w(0).truncate().text_size(11)
+      .child(div().flex_1().min_w(0).truncate().text_size(TEXT.meta)
         .text_color(this.note?.error ? t.ansi1 : this.note ? t.muted : t.dim)
         .child(this.note?.text ?? this.hint()))
       .child(this.button(t, "copy", "Copy", false, (cx) => this.copy(cx), count > 0))
-      .when(list.length > 1 || agents().length > 1, (el) => el.child(this.button(t, "pick-target", "To…", false, (cx) => this.pickAgent(cx))))
+      .when(list.length > 1 || agents().length > 1, (el) => el.child(this.button(t, "pick-target", "Choose agent", false, (cx) => this.pickAgent(cx))))
       .child(this.button(t, "send", sendLabel, true, (cx) => this.send(cx), count > 0 && !this.sending));
   }
 }

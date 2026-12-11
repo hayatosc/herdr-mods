@@ -74,6 +74,7 @@ the last screen, the last transcript read and the optimistic receipts.
 | `ui.js` | Shared icon and button constructors |
 | `ui/format.js` | Model labels, elapsed time and turn durations |
 | `ui/command-drawer.js` | The harness's own editor in a dialog for slash commands, skills and menus |
+| `ui/live-part-view.js` | Retained child view for the parts that change while an agent works (status pill, working line, recent output) |
 
 ### Core
 

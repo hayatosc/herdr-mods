@@ -2,6 +2,7 @@ import { checking, closeOverlay, hc, openOverlay, run, terminals } from "herdr";
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { actionButton, icon, programIcon } from "../ui.js";
+import { RADIUS, TEXT } from "../look.js";
 
 // Slash commands, skills, model and settings menus belong to the harness: each
 // one draws them in its own editor. The chat shows that editor, live, in a
@@ -87,10 +88,10 @@ export class DrawerBar {
     return h_flex().id("agent-chat-drawer-bar").size_full().px(12).gap(8).items_center()
       .bg(t.chrome).border_b_1().border_color(t.border)
       .child(programIcon(term?.program, 14, t.foreground))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted)
+      .child(div().flex_1().min_w(0).truncate().text_size(TEXT.ui).text_color(t.muted)
         .child(`${term?.program?.name ?? "Agent"} commands · Esc goes to the agent · click outside to return`))
       .child(actionButton(t, "agent-chat-drawer-close", "Back to chat").size(24).items_center().justify_center()
-        .rounded(6).cursor_pointer().hover(s => s.bg(t.hover))
+        .rounded(RADIUS.control).cursor_pointer().hover(s => s.bg(t.hover))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click(() => this.close())
         .child(icon("close", 12, t.muted)));

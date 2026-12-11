@@ -10,6 +10,8 @@ const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 const HORIZ_RULE_RE = /^\s*[─━═\-]{8,}\s*$/;
 const BRAILLE_SPINNER_RE = /^\s*([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])\s+(.+)$/;
 const GLYPH_ACTIVITY_RE = /^\s*[✻✳✶✽✢●⏺•]\s+((?:Running|Working|Thinking|Brewing|Crunching|Cooking|Reading|Searching|Editing|Writing)\b.+)$/i;
+// Claude Code's spinner: a cycling glyph and one word of its own choosing, "· Nucleating… (12s · ↓ 3k tokens)".
+const CLAUDE_SPINNER_RE = /^\s*[·✢✳✶✻✽]\s+([A-Z][\p{L}'-]*…(?:\s*\(.*\))?)\s*$/u;
 
 const BLOCK_ART_RE = /[▄▀█▛▜▐▌░▒▓]/;
 const SUB_DETAIL_RE = /^\s+[⎿└]\s+(.*)$/;
@@ -287,7 +289,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
       end = scan;
       break;
     }
-    const gm = l.match(GLYPH_ACTIVITY_RE);
+    const gm = l.match(GLYPH_ACTIVITY_RE) ?? l.match(CLAUDE_SPINNER_RE);
     if (gm) {
       meta.activity = gm[1].trim();
       end = scan;

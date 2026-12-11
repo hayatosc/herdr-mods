@@ -13,6 +13,6 @@ run = "shellcheck -x mise-tasks/* scripts/*.sh"
 description = "Run the mod tests (Node + Python)"
 run = [
   "uv run --locked -- python -B scripts/material-icons.py",
-  "node --test src/mods/*/tests/*.test.mjs",
+  "node --test src/mods/*/tests/*.test.mjs scripts/*.test.mjs",
   "uv run --locked -- python -B -m unittest discover -s src/mods/agent-chat/tests",
 ]

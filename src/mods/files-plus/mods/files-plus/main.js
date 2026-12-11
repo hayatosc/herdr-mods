@@ -6,6 +6,7 @@ import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, setting
 import * as fs from "fs/promises";
 import { LIST_SH, PER_FOLDER, parseListing, parentOf, sortEntries } from "./listing.js";
 import { iconFor } from "./icons.js";
+import { HEIGHT, RADIUS, TEXT, changeColor } from "./look.js";
 import { languageFor, wantsBat } from "./languages.js";
 import { longestLine, parseAnsi } from "./bat.js";
 import { decodeBase64, extensionOf, fitSize, formatBytes, hashKey, imageInfo, previewKind, svgInfo } from "./preview.js";
@@ -477,14 +478,14 @@ export default class Files extends View {
   /** Icon buttons for a file or folder: add it to the chat draft, copy its path. */
   actions(path, t, chat, idPrefix) {
     const copied = this.copied?.path === path;
-    const button = (id, tip, glyph, color, onClick) => div().id(`${idPrefix}-${id}-${path}`).size(22).flex_none().rounded(5)
+    const button = (id, tip, glyph, color, onClick) => div().id(`${idPrefix}-${id}-${path}`).size(22).flex_none().rounded(RADIUS.control)
       .flex().items_center().justify_center().cursor_pointer().hover(s => s.bg(t.raised)).tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
       .child(svg(`${ASSET}/${glyph}.svg`).size(13).text_color(color));
     return h_flex().gap(2).flex_none()
       .when(Boolean(chat), el => el.child(button("mention", "Add to chat draft", "at-sign", t.accent, () => this.mention(path, chat))))
-      .child(button("copy", copied ? "Copied" : "Copy path", copied ? "check" : "copy", copied ? t.done : t.muted, cx => this.copyPath(path, cx)));
+      .child(button("copy", copied ? "Copied" : "Copy path", copied ? "check" : "copy", copied ? t.foreground : t.muted, cx => this.copyPath(path, cx)));
   }
 
   rows(prefix, depth, out, t, chat) {
@@ -497,7 +498,7 @@ export default class Files extends View {
       if (ignored && this.hideIgnored) continue;
       const open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       const selected = !entry.dir && this.file === path, hovered = this.hovered === path;
-      out.push(h_flex().id(`file-${path}`).h(26).flex_none().pl(6 + depth * 14).pr(4).gap(6).items_center().rounded(6).cursor_pointer()
+      out.push(h_flex().id(`file-${path}`).h(HEIGHT.row).flex_none().pl(6 + depth * 14).pr(4).gap(6).items_center().rounded(RADIUS.control).cursor_pointer()
         .when(selected, el => el.bg(t.selected))
         .when(!selected, el => el.hover(s => s.bg(t.hover)))
         .on_hover((h, cx) => {
@@ -509,7 +510,7 @@ export default class Files extends View {
         .child(image(iconFor(entry.name, { dir: entry.dir, open, dark })).size(16).flex_none())
         .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : mark === "D" ? t.muted : t.foreground).child(entry.name))
         .when(hovered, el => el.child(this.actions(path, t, chat, "row")))
-        .when(!hovered && Boolean(mark), el => el.child(div().w(14).flex_none().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
+        .when(!hovered && Boolean(mark), el => el.child(div().w(12).flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, mark)).child(mark))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t, chat);
     }
     return out;
@@ -517,8 +518,8 @@ export default class Files extends View {
 
   tree(t, chat) {
     return v_flex().id("files-tree").flex_1().min_h(0).min_w(0).overflow_y_scrollbar().p(4).children(this.rows("", 0, [], t, chat))
-      .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-      .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")));
+      .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_color(this.error ? t.ansi1 : t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "This folder is empty" : "Open a terminal to browse its folder"))))
+      .when(this.limited, el => el.child(div().p(8).text_size(TEXT.meta).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")));
   }
 
   trackBox(size, cx) {
@@ -531,7 +532,7 @@ export default class Files extends View {
 
   imageInfoLine(t, img) {
     const parts = [img.info?.width ? `${Math.round(img.info.width)} × ${Math.round(img.info.height)}` : null, img.info?.format, formatBytes(img.bytes)];
-    return div().flex_none().px(12).py(6).text_size(11.5).text_color(t.dim).border_t(1).border_color(t.border)
+    return div().flex_none().px(12).py(6).text_size(TEXT.meta).text_color(t.dim).border_t(1).border_color(t.border)
       .child(parts.filter(Boolean).join(" · "));
   }
 
@@ -562,23 +563,23 @@ export default class Files extends View {
       : TextView.markdown(`files-md-${preview.path}`, document).raw_html(false);
     return v_flex().id("files-document").flex_1().min_h(0).min_w(0).overflow_y_scrollbar().px(14).py(12).gap(12)
       .on_size_change((size, cx) => this.trackBox(size, cx))
-      .when(Boolean(fit), el => el.child(image(img.src).w(fit.width).h(fit.height).flex_none().rounded(4)))
-      .child(text.selectable(true).text_size(13))
-      .when(Boolean(preview.truncated), el => el.child(div().text_size(11.5).text_color(t.dim).child("… file truncated")));
+      .when(Boolean(fit), el => el.child(image(img.src).w(fit.width).h(fit.height).flex_none().rounded(RADIUS.badge)))
+      .child(text.selectable(true).text_size(TEXT.body))
+      .when(Boolean(preview.truncated), el => el.child(div().text_size(TEXT.meta).text_color(t.dim).child("… file truncated")));
   }
 
   preview(t, chat) {
     const name = this.file.split("/").pop(), folder = parentOf(this.file);
     const preview = this.previewing, source = preview?.view === "source";
-    const button = (id, tip, glyph, onClick) => div().id(id).size(22).flex_none().rounded(5).flex().items_center().justify_center()
+    const button = (id, tip, glyph, onClick) => div().id(id).size(22).flex_none().rounded(RADIUS.control).flex().items_center().justify_center()
       .cursor_pointer().hover(s => s.bg(t.raised)).tooltip(tip).on_click((_e, cx) => onClick(cx))
       .child(svg(`${ASSET}/${glyph}.svg`).size(12).text_color(t.muted));
     return v_flex().flex_1().min_h(0).min_w(0)
-      .child(h_flex().h(32).flex_none().pl(10).pr(4).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().h(HEIGHT.bar).flex_none().pl(10).pr(4).gap(6).items_center().border_b(1).border_color(t.border)
         .child(image(iconFor(name, { dark: settings()?.dark !== false })).size(14).flex_none())
         .child(h_flex().flex_1().min_w(0).gap(6).items_baseline()
-          .child(div().flex_none().text_size(12.5).font_medium().child(name))
-          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(folder)))
+          .child(div().flex_none().font_medium().child(name))
+          .child(div().flex_1().min_w(0).truncate().text_size(TEXT.meta).text_color(t.dim).child(folder)))
         .when(Boolean(preview?.source), el => el.child(button("files-source", source ? "Show preview" : "Show source", source ? "eye" : "code", cx => this.toggleSource(cx))))
         .when(Boolean(preview && (source || preview.kind === "text") && (this.lines || preview.plain)),
           el => el.child(button("files-plain", preview.plain ? "Highlight syntax" : "Plain text to select and copy", preview.plain ? "palette" : "text-cursor", cx => this.togglePlain(cx))))
@@ -596,7 +597,7 @@ export default class Files extends View {
     const zoom = settings()?.zoom || 1;
     const width = (this.size?.width ?? 0) / zoom, height = (this.size?.height ?? 0) / zoom;
     const row = width >= SPLIT_ROW_MIN;
-    const hideButton = Boolean(this.top) && div().id("files-hide-ignored").size(24).flex_none().rounded(5).flex().items_center().justify_center()
+    const hideButton = Boolean(this.top) && div().id("files-hide-ignored").size(24).flex_none().rounded(RADIUS.control).flex().items_center().justify_center()
       .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(this.hideIgnored ? "Show ignored files" : "Hide ignored files")
       .on_click((_e, cx) => {
         this.hideIgnored = !this.hideIgnored;
@@ -611,14 +612,13 @@ export default class Files extends View {
       : v_flex().flex_1().min_h(0)
         .child(div().flex_none().when(height > 0, el => el.h(Math.round(height * 0.38))).when(!height, el => el.flex_1()).flex().flex_col().border_b(1).border_color(t.border).child(this.tree(t, chat)))
         .child(this.preview(t, chat));
-    return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+    return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(TEXT.body)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
-      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
-      .child(h_flex().h(bare ? 32 : 42).flex_none().pl(14).pr(8).gap(8).items_center()
-        .when(bare, el => el.text_size(12.5))
+      .when(!bare, el => el.rounded(RADIUS.card).bg(t.background).border_1().border_color(t.border))
+      .child(h_flex().h(HEIGHT.bar).flex_none().pl(14).pr(8).gap(8).items_center().text_size(TEXT.ui)
         .when(!bare, el => el.border_b(1).border_color(t.border))
-        .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
+        .child(div().font_medium().child("Files"))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(TEXT.meta).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
         .when(Boolean(hideButton), el => el.child(hideButton)))
       .child(body);
   }

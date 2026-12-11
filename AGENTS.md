@@ -51,3 +51,4 @@ src/mods/<name>/
 - Never store `cx` for later; use the `cx` passed to each callback (`on_click`, `cx.spawn`, `cx.timer`).
 - Guard side effects in `init()` (spawning background helpers, writing files, `exec`/`hc`) with `if (checking()) return;`.
 - Use `theme()` colors so the mod adapts to light/dark themes, and use native animations (`.frames()`, `.spin()`, `.loop()`) instead of polling timers.
+- Take sizes, radii and heights from the mod's `look.js` (`TEXT`, `RADIUS`, `HEIGHT`) and follow its colour rules: agent-state colours only for agent state, green/red only for diffs and errors, `accent` only for focus and the primary action. Edit `templates/look.js`, then copy it to every mod; a test keeps the copies equal.

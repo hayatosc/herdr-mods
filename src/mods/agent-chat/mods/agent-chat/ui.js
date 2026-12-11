@@ -1,5 +1,6 @@
 import { svg, image } from "gpui-kit";
 import { Button } from "gpui-base";
+import { RADIUS, TEXT } from "./look.js";
 
 export const ICONS = "mods/agent-chat/icons";
 
@@ -19,9 +20,9 @@ export function actionButton(t, id, label) {
 
 export function chatButton(t, id, label, primary, onClick) {
   return Button.new(id).tab_stop(true).accessibility_label(label)
-    .h(30).px(11).items_center().justify_center().rounded(7).border_1()
+    .h(30).px(11).items_center().justify_center().rounded(RADIUS.control).border_1()
     .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-    .text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium()
+    .text_color(primary ? t.solid_foreground : t.foreground).text_size(TEXT.ui).font_medium()
     .cursor_pointer().hover(s => s.opacity(0.88)).focus(s => s.border_color(t.accent))
     .on_click(onClick).child(label);
 }

@@ -41,7 +41,7 @@ const memory = () => {
 function chat(status = "idle") {
   globalThis.localStorage = memory();
   const tasks = [];
-  const cx = { notify() {}, bind_keys() {}, focus_handle: () => ({ focus() {}, is_focused: () => false }),
+  const cx = { notify() {}, bind_keys() {}, focus_handle: () => ({ focus() {}, is_focused: () => false }), new: () => ({}),
     timer: { after() {} }, spawn: fn => tasks.push(fn(cx)), sleep: async () => {} };
   const calls = [];
   const term = { address: "t1", rows: 30, turn: 3, created_ms: 1, foreground: { pid: 5, name: "claude", argv: ["claude"] },
@@ -145,7 +145,7 @@ test("rendering a status change reads the attached view on the next tick, never 
   const ticks = [];
   let rendering = false, notified = 0;
   const cx = { notify() { assert.ok(!rendering, "notify during render"); notified++; }, spawn() {}, bind_keys() {},
-    timer: { after: (_ms, fn) => ticks.push(fn) }, focus_handle: () => ({ focus() {}, is_focused: () => false }) };
+    timer: { after: (_ms, fn) => ticks.push(fn) }, focus_handle: () => ({ focus() {}, is_focused: () => false }), new: () => ({}) };
   fixture.terminalRows = () => ({ total: 1, rows: [{ cells: [{ text: "Fresh screen line" }], wrapped: false }] });
   active.seq = 2;
   rendering = true;
@@ -163,7 +163,7 @@ test("a transcript restored at startup starts its reader after the first render,
   let rendering = false;
   const cx = { notify() { assert.ok(!rendering, "notify during render"); }, bind_keys() {},
     spawn: fn => { assert.ok(!rendering, "spawn during render"); spawned.push(fn); },
-    timer: { after: (_ms, fn) => ticks.push(fn) }, focus_handle: () => ({ focus() {}, is_focused: () => false }) };
+    timer: { after: (_ms, fn) => ticks.push(fn) }, focus_handle: () => ({ focus() {}, is_focused: () => false }), new: () => ({}) };
   fixture.terminalRows = () => ({ total: 1, rows: [{ cells: [{ text: "> " }], wrapped: false }] });
   conv.session = { id: "s1", messages: [], restored: true };
   view.paused = true;

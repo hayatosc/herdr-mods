@@ -17,7 +17,7 @@ const Chat = await loadNativeView(`
   export const ScrollHandle = { new: () => ({ offset: () => ({ y: 0 }), viewport_size: () => ({ height: 400 }), content_size: () => ({ height: 400 }), scroll_to_item() {} }) };
 `);
 const { ConversationSync } = await import("../mods/agent-chat/core/sync.js");
-const { Conversation, mergeSessionMessages, visibleControlsChanged } = await import("../mods/agent-chat/core/conversation.js");
+const { Conversation, liveLineChanged, mergeSessionMessages, visibleControlsChanged } = await import("../mods/agent-chat/core/conversation.js");
 
 // Speaks the helper's upload protocol and answers each `run` with `respond(payload)`.
 function python(respond) {
@@ -216,6 +216,29 @@ test("a screen read that only advances a spinner leaves a session-backed view un
   const asking = screen("Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel");
   asking.status = "blocked";
   assert.equal(visibleControlsChanged(before, asking), true);
+});
+
+test("a working line that advances redraws only the live part of the chat", () => {
+  const screen = text => ({ rawText: text, status: "working", parsed: parseTerminalOutput(text, { agentKey: "claude", status: "working" }) });
+  const before = screen("Reply\n✻ Thinking… (3s)"), after = screen("Reply\n✻ Thinking… (4s)");
+  assert.equal(visibleControlsChanged(before, after), false);
+  assert.equal(liveLineChanged(before, after), true);
+  assert.equal(liveLineChanged(before, screen("Reply\n✻ Thinking… (3s)")), false);
+
+  const target = { address: "t1", app: "claude", status: "working", processId: 42, rows: 2 };
+  const { conv, sync, changes, cx } = harness(target, { visible: () => false });
+  conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
+  let rows = [["Reply", false], ["✻ Thinking… (3s)", false]];
+  globalThis.fixture = {
+    terminalRows: (_addr, from, count) => ({ total: rows.length, rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map(text => ({ text })), wrapped })) }),
+    hc: async () => ({ code: 0, stdout: JSON.stringify({ text: "Reply\n✻ Thinking… (3s)" }) }),
+    exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
+  };
+  sync.pollScreen(conv, target, cx);
+  changes.length = 0;
+  rows = [["Reply", false], ["✻ Thinking… (4s)", false]];
+  sync.pollScreen(conv, target, cx);
+  assert.deepEqual(changes, ["live"]);
 });
 
 test("the view polls quickly only while the agent works or waits for input", () => {

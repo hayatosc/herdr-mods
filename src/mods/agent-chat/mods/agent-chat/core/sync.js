@@ -1,5 +1,5 @@
 import { readScreen, readView, HISTORY_LINES } from "./screen.js";
-import { composeEntry, mergeSessionMessages, visibleControlsChanged } from "./conversation.js";
+import { composeEntry, liveLineChanged, mergeSessionMessages, visibleControlsChanged } from "./conversation.js";
 import { parseTerminalOutput, reconcileLiveControls } from "../screen/terminal-parser.js";
 import { fetchAgentSession } from "../agents/session.js";
 import { machineOf } from "./target.js";
@@ -203,6 +203,7 @@ export class ConversationSync {
       (conv.entry.source !== "session" && messagesSignature(prev.parsed) !== messagesSignature(parsed)) ||
       Boolean(before?.sideChat) !== Boolean(conv.entry.sideChat);
     if (visible) this.hooks.changed(conv, cx, "screen");
+    else if (liveLineChanged(prev, next)) this.hooks.changed(conv, cx, "live");
 
     if (conv.agentKey && !conv.entry.sideChat) {
       const waitingForSession = !conv.session && Date.now() - (conv.lane.lastReadAt ?? 0) > NO_SESSION_RETRY_MS;

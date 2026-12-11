@@ -127,3 +127,12 @@ test("a Codex side chat cannot accept a message or interrupt meant for the saved
   core.status.state = "working";
   await assert.rejects(sendVerifiedAction(request, { kind: "interrupt" }, controls), /changed/);
 });
+
+test("Claude Code's spinner line is the working activity whatever verb it picks", () => {
+  const screen = (line) => `● Reading the parser.\n\n${line}\n  ⎿  Tip: Use /btw to ask a side question without interrupting Claude`;
+  assert.equal(parse(screen("· Nucleating… (11m 50s · ↓ 48.0k tokens)"), "claude", "working").activity, "Nucleating… (11m 50s · ↓ 48.0k tokens)");
+  assert.equal(parse(screen("✢ Spelunking… (3s · esc to interrupt)"), "claude", "working").activity, "Spelunking… (3s · esc to interrupt)");
+  assert.equal(parse(screen("✻ Thinking… (3s)"), "claude", "working").activity, "Thinking… (3s)");
+  // A finished tool line is content, not a spinner.
+  assert.equal(parse("● Bash(ls)\n  ⎿  done", "claude", "working").activity, null);
+});

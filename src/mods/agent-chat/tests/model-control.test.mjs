@@ -101,7 +101,7 @@ test("saved output paging keeps its focused controls and copies only the verifie
 
 test("Copilot help offers a verified Close and the underlying terminal", () => {
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "local/t2", app: "copilot", status: "idle" };
   const picker = parseTerminalOutput(" GLOBAL   ┃\n /help   show full help   ┃\n ?    show quick help  ┃\n↑/↓ scroll · esc close",
     { agentKey: "copilot", status: "idle" }).meta.picker;
@@ -118,7 +118,7 @@ test("Copilot help offers a verified Close and the underlying terminal", () => {
 
 test("a Node-hosted Grok tab snapshots both its native executable identity and its real harness", () => {
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "host/t1", app: "node", processId: 42, status: "idle", program: { key: "node", agent: true } };
   const terminal = { address: active.address, pid: 7, foreground: { pid: 42, name: "MainThread", argv: ["node", "/node_modules/@xai-official/grok/bin/grok"] } };
   view.frameSnapshot = { terminals: [terminal], agents: [], panes: [], spaces: [], focused: null };
@@ -133,7 +133,7 @@ test("a Node-hosted Grok tab snapshots both its native executable identity and i
 
 test("interaction cards expose named choices and open the terminal for an unreadable selection", () => {
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "t4", app: "pi", status: "working" };
   view.actionSnapshot = (_target, prompt) => ({ prompt, address: active.address });
   let selected;
@@ -184,7 +184,7 @@ test("a saved slash draft cannot consume keys used to select an answer", () => {
 test("Escape dispatches the visible safe cancellation before closing an overlay and does not reject a request in a stack", t => {
   const active = { address: "work/t1", app: "codex", status: "working" };
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const sent = [];
   globalThis.drawn = new Map();
   globalThis.closedChat = [];
@@ -193,7 +193,7 @@ test("Escape dispatches the visible safe cancellation before closing an overlay 
     currentAddress: active.address, resolveActiveTarget: () => ({ active }), syncHarness: () => false,
     isConversationTarget: () => true, isChatShown: () => false,
     maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, handleMenuAction: () => false,
-    renderHeader() {}, renderMessages() {}, renderComposer() {}, renderTurnIndex() {},
+    renderHeader() {}, renderMessages() {}, renderComposer() {}, renderTurnIndex() {}, syncLiveParts() {},
     sendQuickApproval: (_cx, request, key) => sent.push([request.address, key]),
   });
   const cx = { notify() {}, stop_propagation() { this.handled = true; } };
@@ -276,7 +276,7 @@ test("a new control surface transfers a visible editor or its original stack ter
 
 test("the composer exposes keyboard actions and the platform send shortcut", t => {
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "t7", app: "pi", status: "idle", program: { key: "pi", agent: true } };
   view.currentAddress = active.address;
   let hasText = true;
@@ -316,7 +316,7 @@ test("the composer exposes keyboard actions and the platform send shortcut", t =
 test("a pending write cannot follow a different session resumed in the same CLI process and turn", async () => {
   const target = { address: "t1", app: "pi", processId: 120, status: "idle" };
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   view.currentAddress = target.address;
   view.resolveActiveTarget = () => ({ active: target });
   view.isChatShown = () => true;
@@ -328,13 +328,13 @@ test("a pending write cannot follow a different session resumed in the same CLI 
 
 test("every picker harness hands its menu to the composer", () => {
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", status: "idle", app: "pi" };
   let shown;
   Object.assign(view, {
     currentAddress: active.address, stickToBottom: false, resolveActiveTarget: () => ({ active }),
     syncHarness: () => false, isConversationTarget: () => true, isChatShown: () => false,
-    maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, renderHeader() {}, renderMessages() {},
+    maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, renderHeader() {}, renderMessages() {}, syncLiveParts() {},
     renderComposer(_t, _active, entry) { shown = entry?.termParsed?.meta?.picker ?? null; },
   });
   for (const kind of ["pi", "claude", "codex", "antigravity", "opencode", "copilot-model", "grok-model", "pi-choice", "terminal-only"]) {
@@ -348,7 +348,7 @@ test("every picker harness hands its menu to the composer", () => {
 
 test("the composer stays visible while a native picker is open", t => {
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", app: "pi", processId: 31, status: "idle" };
   const cx = { notify() {} };
   view.currentAddress = active.address;
@@ -381,7 +381,7 @@ test("escape reaches the picker card while its search field holds focus", async 
 
 test("dismissing the picker sends escape only when the card offers a cancel", () => {
   const view = new Chat();
-  view.init({}, { focus_handle: () => ({}) });
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", app: "pi", processId: 41, status: "blocked" };
   const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "", cancelLabel: "Cancel" };
   setEntry(view, active.address, { termParsed: { meta: { picker, approvalLines: [] } } });

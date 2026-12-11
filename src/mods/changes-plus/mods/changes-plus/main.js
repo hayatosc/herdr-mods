@@ -1,8 +1,9 @@
 // The uncommitted changes of the focused pane's repository with a commit box. A file opens
 // in the review mod. Started from Herdr's shipped `changes` mod.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, window, props, run, shared, setShared } from "herdr";
+import { HEIGHT, RADIUS, TEXT, changeColor } from "./look.js";
 
 // The review mod owns these keys (review main.js): the folder each review pane shows, by pane
 // id ({ [pane]: { cwd, on } }), and a request for a pane to open a file.
@@ -235,39 +236,56 @@ export default class Changes extends View {
     cx.notify();
   }
 
+  row(f, t) {
+    const parts = f.path.split("/"), name = parts.pop();
+    return h_flex().h(HEIGHT.row).flex_none().px(8).gap(8).items_center().rounded(RADIUS.control).cursor_pointer()
+      .when(this.picked === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+      .child(div().w(12).flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, f.status)).child(f.status))
+      .child(h_flex().flex_1().min_w(0)
+        .child(div().min_w(0).text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : ""))
+        .child(div().flex_shrink_0().max_w(220).truncate().child(name)))
+      .when(f.add > 0, (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${f.add}`)))
+      .when(f.del > 0, (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${f.del}`)));
+  }
+
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme(), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const bare = props()?.bare === true;
-    return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
-      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+    const count = this.files.length === 1 ? "1 file" : `${this.files.length} files`;
+    return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(TEXT.body)
+      .when(!bare, el => el.rounded(RADIUS.card).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
-      .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
-        .when(bare, el => el.text_size(12.5))
+      .child(h_flex().h(HEIGHT.bar).flex_none().px(14).gap(8).items_center().text_size(TEXT.ui)
         .when(!bare, el => el.border_b(1).border_color(t.border))
-        .child((bare ? div().font_medium() : div().font_semibold()).child("Changes"))
-        .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length} files`))
-        .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
+        .child(div().font_medium().child("Changes"))
+        .when(this.files.length > 0, el => el.child(div().text_size(TEXT.meta).text_color(t.dim).child(count)))
+        .child(div().flex_1())
+        .when(add > 0, el => el.child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${add}`)))
+        .when(del > 0, el => el.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${del}`))))
       .child(div().flex_1().min_h(44).relative()
-        .child(v_flex().id("changes-list").absolute().inset_0().overflow_y_scroll().p(6).children(this.files.map((f) => {
-          const parts = f.path.split("/"), name = parts.pop();
-          return h_flex().id(`change-${f.path}`).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer()
-            .when(this.picked === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-            .tooltip("Open in Review").on_click((_e, cx) => this.review(f.path, cx))
-            .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-            .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)))
-            .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
-        })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder")))))
-        .child(Scrollbar.vertical("changes-list").absolute().inset_0()))
-      .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
-      .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
+        .when(!this.files.length, el => el.child(div().p(14).text_color(this.error ? t.ansi1 : t.dim)
+          .child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "Open a terminal in a Git repository to see its changes"))))
+        .when(this.files.length > 0, el => el
+          // Only the rows on screen are built: a render follows every agent and focus change.
+          .child(div().absolute().inset_0().p(6).child(v_virtual_list("changes-list", this.files.length, HEIGHT.row,
+            (i) => this.files[i].path, (range) => this.files.slice(range.start, range.end).map((f) => this.row(f, t)))
+            .on_item_click((path, cx) => this.review(path, cx)).size_full()))
+          .child(Scrollbar.vertical("changes-list").absolute().inset_0())))
+      .when(this.limited, el => el.child(div().px(14).py(4).text_size(TEXT.meta).text_color(t.dim).child("Showing the first 1,000 changed files")))
+      .when(Boolean(this.note), (e) => e.child(div().px(14).pb(8).text_size(TEXT.meta).text_color(t.ansi1).child(this.note)))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
-        .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit")));
+        .child(div().id("commit-message").flex_1().min_w(0).h(HEIGHT.bar).px(10).flex().items_center().rounded(RADIUS.control).border_1()
+          .border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.input).h_full().text_size(TEXT.ui).text_color(t.foreground)))
+        .child(div().id("commit").h(HEIGHT.bar).px(14).flex().items_center().rounded(RADIUS.control).font_medium()
+          .bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim)
+          .when(enabled, (e) => e.cursor_pointer().hover(s => s.opacity(0.9))).on_click((_e, cx) => this.commit(cx))
+          .child(this.busy ? "Committing…" : "Commit")));
   }
 }

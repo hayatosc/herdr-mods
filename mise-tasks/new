@@ -25,6 +25,7 @@ render() { sed "s/__NAME__/$name/g" "$REPO_ROOT/templates/$1" >"$2"; }
 render main.js "$item/mods/$name/main.js"
 render mod.json "$item/mods/$name/mod.json"
 render RECIPE.md "$item/RECIPE.md"
+cp "$REPO_ROOT/templates/look.js" "$item/mods/$name/look.js"
 echo "created  $item"
 
 "$REPO_ROOT/mise-tasks/deploy"

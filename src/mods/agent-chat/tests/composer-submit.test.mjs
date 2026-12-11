@@ -164,7 +164,7 @@ test("only modified Enter submits a textarea and plain Enter can complete an ope
   globalThis.localStorage = {};
   try {
     // Stop after the real shortcuts are installed, before starting any IO.
-    assert.throws(() => view.init({}, { focus_handle() {}, bind_keys(keys) {
+    assert.throws(() => view.init({}, { focus_handle() {}, new: () => ({}), bind_keys(keys) {
       bindings = keys;
       throw new Error("bindings captured");
     }}), /bindings captured/);
@@ -185,7 +185,7 @@ test("pasting a clipboard image explains file intake without changing the draft 
   const view = new AgentChat(), active = { address: "t1" };
   globalThis.localStorage = {};
   try {
-    assert.throws(() => view.init({}, { focus_handle() {}, bind_keys() { throw new Error("inputs ready"); } }), /inputs ready/);
+    assert.throws(() => view.init({}, { focus_handle() {}, new: () => ({}), bind_keys() { throw new Error("inputs ready"); } }), /inputs ready/);
   } finally { delete globalThis.localStorage; }
   view.currentAddress = active.address;
   seed(view, active);

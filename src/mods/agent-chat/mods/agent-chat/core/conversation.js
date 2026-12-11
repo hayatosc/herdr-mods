@@ -213,16 +213,28 @@ export function composeEntry(conv, target, now = Date.now()) {
   };
 }
 
-/** Whether a screen change alters anything the chat draws for a session-backed conversation. */
+/**
+ * Whether a screen change alters anything the chat draws for a session-backed conversation,
+ * apart from the working line and the recent output (see `liveLineChanged`).
+ */
 export function visibleControlsChanged(prev, next) {
   const pm = prev?.parsed?.meta, nm = next?.parsed?.meta;
   if (!pm || !nm) return pm !== nm;
   if (prev.status !== next.status || (prev.error ?? null) !== (next.error ?? null)) return true;
-  if (pm.sideChat !== nm.sideChat || pm.activity !== nm.activity || pm.outputPreview !== nm.outputPreview) return true;
+  if (pm.sideChat !== nm.sideChat) return true;
   if (pm.model !== nm.model || pm.activeModel !== nm.activeModel || pm.modelProvider !== nm.modelProvider || pm.context !== nm.context) return true;
   if (pm.approvalKind !== nm.approvalKind || pm.approvalContext !== nm.approvalContext) return true;
   if (JSON.stringify(pm.approvalLines ?? []) !== JSON.stringify(nm.approvalLines ?? [])) return true;
   return JSON.stringify(pm.picker ?? null) !== JSON.stringify(nm.picker ?? null);
+}
+
+/**
+ * Whether the working line or the recent output changed. Both change many times a second while
+ * an agent works, so the chat redraws only the part that shows them.
+ */
+export function liveLineChanged(prev, next) {
+  const pm = prev?.parsed?.meta, nm = next?.parsed?.meta;
+  return (pm?.activity ?? null) !== (nm?.activity ?? null) || (pm?.outputPreview ?? null) !== (nm?.outputPreview ?? null);
 }
 
 /**
