@@ -32,13 +32,14 @@ function trustScreen(folder = "/tmp/example work", selected = 0) {
     "╰" + "─".repeat(86) + "╯",
   ].join("\n");
 }
-const parse = (screen, options = {}) => parseTerminalOutput(screen, { agentKey: "copilot", status: "idle", ...options }).meta;
+const parse = (screen: string, options = {}) => parseTerminalOutput(screen, { agentKey: "copilot", status: "idle", ...options }).meta;
 
-test("Copilot's live idle trust menu identifies the exact directory and both trust scopes", () => {
+await test("Copilot's live idle trust menu identifies the exact directory and both trust scopes", () => {
   for (const folder of ["/tmp/example work", "C:\\Work Trees\\repo", "\\\\host\\share\\repo"]) {
     const grid = trustScreen(folder);
     for (const options of [{}, { status: "blocked", statusKind: "permission" }]) {
       const picker = parse(grid, options).picker;
+      assert.ok(picker);
       assert.equal(picker.kind, "copilot-trust");
       assert.equal(picker.title, "Confirm folder trust · " + folder);
       assert.equal(picker.selectedOptionIdx, 0);
@@ -46,7 +47,7 @@ test("Copilot's live idle trust menu identifies the exact directory and both tru
         picker.options.map((o) => o.text),
         ["Yes", "Yes, and remember this folder for future sessions", "No (Esc)"],
       );
-      assert.match(picker.notice, /Git commands run in this folder/);
+      assert.match(picker.notice ?? "", /Git commands run in this folder/);
     }
     assert.equal(parse(grid + "\nCopilot has closed the trust dialog.").picker, null);
     assert.equal(parse(grid, { agentKey: "bash", detectRequests: false }).picker, null);
@@ -59,25 +60,25 @@ test("Copilot's live idle trust menu identifies the exact directory and both tru
     trustScreen().replace("3. No (Esc)", "3. Changed label"),
     trustScreen().replace("to navigate · enter", "to navigate · pgup/pgdn to scroll · enter"),
   ]) {
-    assert.equal(parse(grid).picker.kind, "terminal-only");
-    assert.equal(parse(grid).picker.options.length, 0);
+    assert.equal(parse(grid).picker?.kind, "terminal-only");
+    assert.equal(parse(grid).picker?.options.length, 0);
   }
   const narrow = trustScreen()
     .replace("files in this folder?", "files in this │\n│ folder?")
     .replace("future sessions", "future │\n│ sessions")
     .replace("esc to cancel", "esc to │\n│ cancel");
-  assert.equal(parse(narrow).picker.kind, "copilot-trust");
+  assert.equal(parse(narrow).picker?.kind, "copilot-trust");
 });
 
-test("Copilot blocks normal messages and verifies the directory again before selecting the requested label", async () => {
+await test("Copilot blocks normal messages and verifies the directory again before selecting the requested label", async () => {
   let screen = trustScreen();
   const request = { app: "copilot", address: "copilot:test", pid: 42, prompt: parse(screen) };
-  const sent = [];
+  const sent: string[][] = [];
   let next = trustScreen(undefined, 2);
   const controls = {
     selected: () => true,
-    identify: (name) => name,
-    hc: async (args) => {
+    identify: (name: string | null | undefined) => name ?? "",
+    hc: async (args: string[]) => {
       if (args[0] === "get")
         return {
           code: 0,

@@ -1,5 +1,24 @@
 {
   "extends": "./tsconfig.json",
+  "compilerOptions": { "paths": {} },
   "include": ["src/shared", "src/mods/*/mods/**/*.ts"],
-  "exclude": ["**/node_modules", "src/**/gpui-kit.d.ts", "src/mods/*/mods/*/main.ts", "src/mods/files-plus/mods/files-plus/remote.ts", "src/mods/files-plus/mods/files-plus/directory.ts", "src/shared/repository.ts", "src/mods/review/mods/review/git.ts"]
+  "exclude": [
+    "**/node_modules",
+    "src/**/gpui-kit.d.ts",
+    "src/mods/*/mods/*/main.ts",
+    "src/shared/repository.ts",
+    "src/mods/files-plus/mods/files-plus/remote.ts",
+    "src/mods/files-plus/mods/files-plus/directory.ts",
+    "src/mods/review/mods/review/git.ts",
+    "src/mods/review/mods/review/state.ts",
+    "src/mods/agent-chat/mods/agent-chat/agents/python-helper.ts",
+    "src/mods/agent-chat/mods/agent-chat/agents/session.ts",
+    "src/mods/agent-chat/mods/agent-chat/core/target.ts",
+    "src/mods/agent-chat/mods/agent-chat/core/conversation.ts",
+    "src/mods/agent-chat/mods/agent-chat/core/screen.ts",
+    "src/mods/agent-chat/mods/agent-chat/core/sync.ts",
+    "src/mods/agent-chat/mods/agent-chat/ui.ts",
+    "src/mods/agent-chat/mods/agent-chat/ui/command-drawer.ts",
+    "src/mods/agent-chat/mods/agent-chat/ui/live-part-view.ts"
+  ]
 }

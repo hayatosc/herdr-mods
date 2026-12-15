@@ -1,6 +1,8 @@
+import { required } from "./required.ts";
+import type { Task, Tick, Target, SyncModule, ConversationModule, Payload } from "./native-types.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadNativeView, seed } from "./native-view.mjs";
+import { loadNativeView, seed } from "./native-view.ts";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 
 const Chat = await loadNativeView(`
@@ -16,42 +18,59 @@ const Chat = await loadNativeView(`
   export const InputState = { new: () => ({ on() {}, value: () => "" }) };
   export const ScrollHandle = { new: () => ({ offset: () => ({ y: 0 }), viewport_size: () => ({ height: 400 }), content_size: () => ({ height: 400 }), scroll_to_item() {} }) };
 `);
-const { ConversationSync } = await import("../mods/agent-chat/core/sync.ts");
-const { Conversation, liveLineChanged, mergeSessionMessages, visibleControlsChanged } =
-  await import("../mods/agent-chat/core/conversation.ts");
+type Host = {
+  terminalRows?: (addr: string, from: number, count: number) => unknown;
+  hc?: (args: string[]) => unknown;
+  [key: string]: unknown;
+};
+const runtime = Object.assign(globalThis, { fixture: emptyHost() });
+function emptyHost(): Host {
+  return {};
+}
+
+const { ConversationSync }: SyncModule = await import(new URL("../mods/agent-chat/core/sync.ts", import.meta.url).href);
+const { Conversation, liveLineChanged, mergeSessionMessages, visibleControlsChanged }: ConversationModule = await import(
+  new URL("../mods/agent-chat/core/conversation.ts", import.meta.url).href
+);
 
 // Speaks the helper's upload protocol and answers each `run` with `respond(payload)`.
-function python(respond) {
+function python(respond: (payload: Payload) => unknown) {
   let staged = "";
-  return async (_bin, args) => {
+  return async (_bin: string, args: string[]) => {
     const at = args.indexOf("-c");
-    if (args[at + 1].includes("sys.version_info")) return { code: 0, stdout: "3.15\n", stderr: "" };
+    if (required(args[at + 1]).includes("sys.version_info")) return { code: 0, stdout: "3.15\n", stderr: "" };
     const action = args[at + 2];
     if (action === "inspect" || action === "begin") {
-      staged = args[at + 5] ? JSON.parse(args[at + 5]) : "";
+      staged = args[at + 5] ? JSON.parse(required(args[at + 5])) : "";
       return args[at + 4] === "complete"
         ? { code: 0, stdout: JSON.stringify({ source: staged, digest: "d", token: "t" }), stderr: "" }
         : { code: 0, stdout: JSON.stringify("t"), stderr: "" };
     }
     if (action === "append" || action === "inspect-upload") {
-      if (args[at + 5]) staged += JSON.parse(args[at + 5]);
+      if (args[at + 5]) staged += JSON.parse(required(args[at + 5]));
       return action === "inspect-upload"
         ? { code: 0, stdout: JSON.stringify({ source: staged, digest: "d" }), stderr: "" }
         : { code: 0, stdout: "", stderr: "" };
     }
     if (action === "publish" || action === "discard") return { code: 0, stdout: "", stderr: "" };
-    if (action === "run") return { code: 0, stdout: JSON.stringify(await respond(JSON.parse(args[at + 5]))), stderr: "" };
+    if (action === "run") return { code: 0, stdout: JSON.stringify(await respond(JSON.parse(required(args[at + 5])))), stderr: "" };
     return { code: 1, stdout: "", stderr: "unexpected exec" };
   };
 }
 
-function harness(target, { visible = () => true, readTextFile } = {}) {
+function harness(
+  target: Target,
+  {
+    visible = () => true,
+    readTextFile,
+  }: { visible?: () => boolean; readTextFile?: (path: string, options: { on: string }) => unknown } = {},
+) {
   const conv = new Conversation(target);
-  const changes = [];
+  const changes: string[] = [];
   const sync = new ConversationSync(
     {
-      terminalRows: (...args) => globalThis.fixture.terminalRows?.(...args) ?? null,
-      hc: (args) => globalThis.fixture.hc(args),
+      terminalRows: (...args) => runtime.fixture.terminalRows?.(...args) ?? null,
+      hc: (args) => runtime.fixture.hc?.(args),
       readTextFile,
     },
     {
@@ -60,19 +79,19 @@ function harness(target, { visible = () => true, readTextFile } = {}) {
       changed: (_c, _cx, kind) => changes.push(kind),
     },
   );
-  const tasks = [];
-  const cx = { spawn: (fn) => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
+  const tasks: Promise<void>[] = [];
+  const cx = { spawn: (fn: Task) => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
   return { conv, sync, changes, tasks, cx };
 }
 
-const reply = (id, text) => ({ id, role: "assistant", blocks: [{ kind: "markdown", text }] });
+const reply = (id: string, text: string) => ({ id, role: "assistant", blocks: [{ kind: "markdown", text }] });
 
-test("the transcript lane long-polls with the signature of its last read and keeps the view on an idle result", async () => {
+await test("the transcript lane long-polls with the signature of its last read and keeps the view on an idle result", async () => {
   const target = { address: "t1", app: "claude", status: "idle", processId: 42, cwd: "/repo" };
   let visible = true;
   const { conv, sync, changes, tasks, cx } = harness(target, { visible: () => visible });
-  const payloads = [];
-  globalThis.fixture = {
+  const payloads: Payload[] = [];
+  const fixture: Host = {
     exec: python((payload) => {
       payloads.push(payload);
       if (payloads.length === 1)
@@ -83,13 +102,14 @@ test("the transcript lane long-polls with the signature of its last read and kee
       return { ok: true, idle: true, watchSig: "sig-1", watchPaths: ["/s.jsonl", "/"] };
     }),
   };
+  Object.assign(globalThis, { fixture });
   sync.requestRead(conv, cx);
   await tasks[0];
-  assert.equal(payloads[0].watch, undefined);
-  assert.deepEqual(payloads[1].watch, { paths: ["/s.jsonl", "/"], sig: null, timeoutMs: 0 });
-  assert.deepEqual(payloads[2].watch, { paths: ["/s.jsonl", "/"], sig: "sig-1", timeoutMs: 20000 });
-  assert.equal(payloads[2].prevRev, "r1");
-  assert.equal(payloads[2].allowDelta, true);
+  assert.equal(required(payloads[0]).watch, undefined);
+  assert.deepEqual(required(payloads[1]).watch, { paths: ["/s.jsonl", "/"], sig: null, timeoutMs: 0 });
+  assert.deepEqual(required(payloads[2]).watch, { paths: ["/s.jsonl", "/"], sig: "sig-1", timeoutMs: 20000 });
+  assert.equal(required(payloads[2]).prevRev, "r1");
+  assert.equal(required(payloads[2]).allowDelta, true);
   assert.deepEqual(changes, ["session"]);
   assert.deepEqual(
     conv.entry.messages.map((m) => m.id),
@@ -98,58 +118,60 @@ test("the transcript lane long-polls with the signature of its last read and kee
   assert.equal(conv.lane.running, false);
 });
 
-test("a watch that returns after a newer immediate read cannot replace it", async () => {
+await test("a watch that returns after a newer immediate read cannot replace it", async () => {
   const target = { address: "t1", app: "claude", status: "working", processId: 42 };
   const { conv, sync, tasks, cx } = harness(target);
   conv.session = { id: "s", path: "/s.jsonl", dir: "/", rev: "r1", messages: [reply("a", "old")], raw: {}, processId: 42 };
   conv.watch = { paths: ["/s.jsonl", "/"], sig: "sig-1" };
   const watch = Promise.withResolvers();
-  globalThis.fixture = {
+  const fixture: Host = {
     exec: python((payload) =>
       payload.watch?.timeoutMs
         ? watch.promise
         : { ok: true, sessionId: "s", sessionPath: "/s.jsonl", rev: "r2", messages: [reply("a", "new")] },
     ),
   };
+  Object.assign(globalThis, { fixture });
   conv.lane.started = true;
   conv.lane.running = true;
   conv.lane.watching = true;
   const waiting = sync.fetchAndApply(conv, cx, true);
   sync.readOnce(conv, cx);
   await tasks.shift();
-  assert.equal(conv.entry.messages[0].blocks[0].text, "new");
+  assert.equal(required(required(conv.entry.messages[0]).blocks[0]).text, "new");
   watch.resolve({ ok: true, sessionId: "s", rev: "r1", messages: [reply("a", "old")] });
   assert.equal(await waiting, "again");
-  assert.equal(conv.entry.messages[0].blocks[0].text, "new");
+  assert.equal(required(required(conv.entry.messages[0]).blocks[0]).text, "new");
 });
 
-test("a transcript without a watchable file is re-read on a period instead of continuously", async () => {
+await test("a transcript without a watchable file is re-read on a period instead of continuously", async () => {
   let visible = true;
   const target = { address: "t1", app: "opencode", status: "idle", processId: 42 };
   const { conv, sync, tasks } = harness(target, { visible: () => visible });
-  const sleeps = [],
-    payloads = [];
+  const sleeps: number[] = [],
+    payloads: Payload[] = [];
   const cx = {
-    spawn: (fn) => tasks.push(fn(cx)),
+    spawn: (fn: Task) => tasks.push(fn(cx)),
     notify() {},
-    sleep: async (ms) => {
+    sleep: async (ms: number) => {
       sleeps.push(ms);
       if (sleeps.length === 2) visible = false;
     },
   };
-  globalThis.fixture = {
+  const fixture: Host = {
     exec: python((payload) => {
       payloads.push(payload);
       return { ok: true, sessionId: "s", rev: "r" + payloads.length, messages: [] };
     }),
   };
+  Object.assign(globalThis, { fixture });
   sync.requestRead(conv, cx);
   await tasks[0];
   assert.deepEqual(sleeps, [1500, 1500]);
   assert.equal(payloads.length, 2);
 });
 
-test("a delta read keeps the identity of unchanged rows", () => {
+await test("a delta read keeps the identity of unchanged rows", () => {
   const m0 = { id: "u-0", role: "user", text: "First" },
     m1 = reply("a-1", "Reply"),
     m2 = reply("a-2", "Partial");
@@ -159,9 +181,9 @@ test("a delta read keeps the identity of unchanged rows", () => {
     { sessionId: "s", delta: true, dropHead: 0, keepCount: 2, messages: [updated] },
     "r1",
   );
-  assert.strictEqual(merged[0], m0);
-  assert.strictEqual(merged[1], m1);
-  assert.strictEqual(merged[2], updated);
+  assert.strictEqual(required(merged)[0], m0);
+  assert.strictEqual(required(merged)[1], m1);
+  assert.strictEqual(required(merged)[2], updated);
   // Rows read against another revision are not merged into a partial transcript.
   assert.equal(
     mergeSessionMessages(
@@ -173,7 +195,7 @@ test("a delta read keeps the identity of unchanged rows", () => {
   );
 });
 
-test("a delta of the running turn carries only its new blocks", () => {
+await test("a delta of the running turn carries only its new blocks", () => {
   const first = { kind: "markdown", text: "Plan" },
     tool = { kind: "activities", items: [{ kind: "tool", title: "Read" }] };
   const m0 = { id: "u-0", role: "user", text: "Go" };
@@ -192,9 +214,9 @@ test("a delta of the running turn carries only its new blocks", () => {
     },
     "r1",
   );
-  assert.strictEqual(merged[0], m0);
-  assert.deepEqual(merged[1], { id: "a-1", role: "assistant", duration: 3, blocks: [first, tool, grown] });
-  assert.strictEqual(merged[1].blocks[1], tool);
+  assert.strictEqual(required(merged)[0], m0);
+  assert.deepEqual(required(merged)[1], { id: "a-1", role: "assistant", duration: 3, blocks: [first, tool, grown] });
+  assert.strictEqual(required(required(merged)[1]).blocks[1], tool);
   for (const bad of [{ keepBlocks: 3 }, { keepBlocks: 0 }, { keepBlocks: 1, id: "a-2" }]) {
     assert.equal(
       mergeSessionMessages(
@@ -214,21 +236,22 @@ test("a delta of the running turn carries only its new blocks", () => {
   }
 });
 
-test("a streaming Pi keeps its confirmed transcript while its log does not name the session yet", async () => {
+await test("a streaming Pi keeps its confirmed transcript while its log does not name the session yet", async () => {
   const target = { address: "t1", app: "pi", status: "working", processId: 77 };
   const { conv, sync, changes, cx } = harness(target);
   const saved = [{ id: "u-1", role: "user", text: "Persisted prompt" }, reply("a-1", "Persisted reply")];
   conv.session = { id: "pi-1", path: "/tmp/pi-1.jsonl", dir: "/tmp", rev: "r", messages: saved, raw: {}, processId: 77 };
   conv.screen = { rawText: "thinking", parsed: parseTerminalOutput("thinking", { agentKey: "pi", status: "working" }) };
-  const payloads = [];
-  globalThis.fixture = {
+  const payloads: Payload[] = [];
+  const fixture: Host = {
     exec: python((payload) => {
       payloads.push(payload);
       return { ok: false, noSession: true };
     }),
   };
+  Object.assign(globalThis, { fixture });
   assert.equal(await sync.fetchAndApply(conv, cx, false), "ok");
-  assert.equal(payloads[0].keepPrevOnStreaming, true);
+  assert.equal(required(payloads[0]).keepPrevOnStreaming, true);
   assert.equal(conv.session.id, "pi-1");
   assert.deepEqual(changes, []);
   target.status = "idle";
@@ -238,26 +261,27 @@ test("a streaming Pi keeps its confirmed transcript while its log does not name 
   assert.equal(conv.entry.source, "terminal");
 });
 
-test("the attached view is the screen: it applies synchronously and only a changed view is parsed again", () => {
+await test("the attached view is the screen: it applies synchronously and only a changed view is parsed again", () => {
   const target = { address: "t1", app: "claude", status: "idle", processId: 42, rows: 2 };
   const { conv, sync, changes, cx } = harness(target, { visible: () => false });
   conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
-  let rows = [
+  let rows: [string, boolean][] = [
     ["Ready", false],
     ["", false],
   ];
-  const reads = [];
-  globalThis.fixture = {
+  const reads: string[][] = [];
+  const fixture: Host = {
     terminalRows: (_addr, from, count) => ({
       total: rows.length,
       rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map((text) => ({ text })), wrapped })),
     }),
-    hc: async (args) => {
+    hc: async (args: string[]) => {
       reads.push(args);
       return { code: 0, stdout: JSON.stringify({ text: "Ready" }) };
     },
     exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
   };
+  Object.assign(globalThis, { fixture });
   sync.pollScreen(conv, target, cx);
   assert.equal(conv.screen.rawText, "Ready");
   const parsed = conv.screen.parsed;
@@ -277,15 +301,16 @@ test("the attached view is the screen: it applies synchronously and only a chang
   );
 });
 
-test("a view that keeps disagreeing with the core grid is replaced by hc read", async () => {
+await test("a view that keeps disagreeing with the core grid is replaced by hc read", async () => {
   const target = { address: "t1", app: "claude", status: "idle", processId: 42, rows: 1 };
   const { conv, sync, tasks, cx } = harness(target, { visible: () => false });
   conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
-  globalThis.fixture = {
+  const fixture: Host = {
     terminalRows: (_addr, from, count) => ({ total: 1, rows: [{ cells: [{ text: "stale" }], wrapped: false }].slice(from, from + count) }),
     hc: async () => ({ code: 0, stdout: JSON.stringify({ text: "live  \n\n" }) }),
     exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
   };
+  Object.assign(globalThis, { fixture });
   for (let round = 0; round < 2; round++) {
     conv.viewTrust.checkedAt = 0;
     sync.pollScreen(conv, target, cx);
@@ -296,8 +321,8 @@ test("a view that keeps disagreeing with the core grid is replaced by hc read", 
   assert.equal(conv.screen.rawText, "live");
 });
 
-test("a screen read that only advances a spinner leaves a session-backed view untouched", () => {
-  const screen = (text) => ({
+await test("a screen read that only advances a spinner leaves a session-backed view untouched", () => {
+  const screen = (text: string) => ({
     rawText: text,
     status: "working",
     parsed: parseTerminalOutput(text, { agentKey: "claude", status: "working" }),
@@ -309,8 +334,8 @@ test("a screen read that only advances a spinner leaves a session-backed view un
   assert.equal(visibleControlsChanged(before, asking), true);
 });
 
-test("a working line that advances redraws only the live part of the chat", () => {
-  const screen = (text) => ({
+await test("a working line that advances redraws only the live part of the chat", () => {
+  const screen = (text: string) => ({
     rawText: text,
     status: "working",
     parsed: parseTerminalOutput(text, { agentKey: "claude", status: "working" }),
@@ -324,11 +349,11 @@ test("a working line that advances redraws only the live part of the chat", () =
   const target = { address: "t1", app: "claude", status: "working", processId: 42, rows: 2 };
   const { conv, sync, changes, cx } = harness(target, { visible: () => false });
   conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
-  let rows = [
+  let rows: [string, boolean][] = [
     ["Reply", false],
     ["✻ Thinking… (3s)", false],
   ];
-  globalThis.fixture = {
+  const fixture: Host = {
     terminalRows: (_addr, from, count) => ({
       total: rows.length,
       rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map((text) => ({ text })), wrapped })),
@@ -336,6 +361,7 @@ test("a working line that advances redraws only the live part of the chat", () =
     hc: async () => ({ code: 0, stdout: JSON.stringify({ text: "Reply\n✻ Thinking… (3s)" }) }),
     exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
   };
+  Object.assign(globalThis, { fixture });
   sync.pollScreen(conv, target, cx);
   changes.length = 0;
   rows = [
@@ -346,7 +372,7 @@ test("a working line that advances redraws only the live part of the chat", () =
   assert.deepEqual(changes, ["live"]);
 });
 
-test("OpenCode's home screen over a loaded session starts the conversation over", async () => {
+await test("OpenCode's home screen over a loaded session starts the conversation over", async () => {
   const target = { address: "t1", app: "opencode", status: "idle", processId: 42, turn: 3 };
   const { conv, sync, changes, tasks, cx } = harness(target, { visible: () => false });
   conv.session = { id: "old", messages: [reply("a", "Earlier answer")], raw: {}, processId: 42 };
@@ -380,41 +406,41 @@ test("OpenCode's home screen over a loaded session starts the conversation over"
   assert.equal(conv.epoch, 1);
 });
 
-test("the view polls quickly only while the agent works or waits for input", () => {
+await test("the view polls quickly only while the agent works or waits for input", () => {
   const view = new Chat();
   const conv = seed(view, { address: "t1", app: "claude", processId: 1 });
-  assert.equal(view.pollInterval({ status: "idle" }, conv), 500);
-  assert.equal(view.pollInterval({ status: "working" }, conv), 100);
-  assert.equal(view.pollInterval({ status: "blocked" }, conv), 100);
+  assert.equal(view.pollInterval({ status: "idle", address: conv.address }), 500);
+  assert.equal(view.pollInterval({ status: "working", address: conv.address }), 100);
+  assert.equal(view.pollInterval({ status: "blocked", address: conv.address }), 100);
 });
 
-test("row measurements during one frame coalesce into a single notify", () => {
+await test("row measurements during one frame coalesce into a single notify", () => {
   const view = new Chat();
   Object.assign(view, { currentAddress: "t1", rowHeights: new Map(), lastRowCount: 2, stickToBottom: true, scrollToBottomNow() {} });
   seed(view, "t1", { messages: [] });
   let notified = 0;
-  const timers = [];
+  const timers: { ms: number; fn: Tick }[] = [];
   const cx = {
     notify() {
       notified++;
     },
-    timer: { after: (ms, fn) => timers.push({ ms, fn }) },
+    timer: { after: (ms: number, fn: Tick) => timers.push({ ms, fn }) },
   };
   for (let i = 0; i < 15; i++) view.handleRowSizeChange(`m-${i}`, { height: 100 + i }, cx);
   assert.equal(notified, 0);
   assert.equal(timers.length, 1);
-  timers[0].fn(cx);
+  required(timers[0]).fn(cx);
   assert.equal(notified, 1);
 });
 
-test("a hidden conversation is loaded once in the background, and the visible one is left to its lane", async () => {
+await test("a hidden conversation is loaded once in the background, and the visible one is left to its lane", async () => {
   const target = { address: "t9", app: "claude", status: "idle", processId: 9, cwd: "/repo", rows: 3 };
   let visible = false;
   const { conv, sync, tasks, cx } = harness(target, { visible: () => visible });
-  const reads = [],
-    payloads = [];
-  globalThis.fixture = {
-    hc: async (args) => {
+  const reads: string[][] = [],
+    payloads: Payload[] = [];
+  const fixture: Host = {
+    hc: async (args: string[]) => {
       reads.push(args);
       return { code: 0, stdout: JSON.stringify({ text: "> waiting" }) };
     },
@@ -423,14 +449,15 @@ test("a hidden conversation is loaded once in the background, and the visible on
       return { ok: true, sessionId: "s9", sessionPath: "/s9.jsonl", sessionDir: "/", rev: "r1", messages: [reply("a", "Earlier answer")] };
     }),
   };
+  Object.assign(globalThis, { fixture });
   await sync.prefetch(conv, target, cx);
   await Promise.all(tasks);
   // No attached view: the screen comes from the core, then one transcript read.
   assert.equal(reads.length, 1);
   assert.equal(payloads.length, 1);
   assert.equal(conv.screen.rawText, "> waiting");
-  assert.equal(payloads[0].cwd, "/repo");
-  assert.equal(payloads[0].watch, undefined);
+  assert.equal(required(payloads[0]).cwd, "/repo");
+  assert.equal(required(payloads[0]).watch, undefined);
   assert.equal(conv.lane.running, false);
   assert.deepEqual(
     conv.entry.messages.map((m) => m.id),
@@ -444,7 +471,7 @@ test("a hidden conversation is loaded once in the background, and the visible on
   assert.equal(payloads.length, 1);
 });
 
-test("other agents are loaded one at a time, skipping shells and the shown chat, and again after a status report", async () => {
+await test("other agents are loaded one at a time, skipping shells and the shown chat, and again after a status report", async () => {
   const view = new Chat();
   const records = {
     t1: { address: "t1", app: "claude", isAgent: true, processId: 1, seq: 4 },
@@ -455,26 +482,26 @@ test("other agents are loaded one at a time, skipping shells and the shown chat,
   Object.assign(view, {
     currentAddress: "t1",
     liveData: () => ({ terminals: Object.keys(records).map((address) => ({ address })) }),
-    buildTargetRecord: (address) => records[address],
-    isConversationTarget: (target) => target.isAgent,
+    buildTargetRecord: (address: keyof typeof records) => records[address],
+    isConversationTarget: (target: { isAgent: boolean }) => target.isAgent,
   });
-  const loaded = [];
-  let release;
+  const loaded: unknown[] = [];
+  let release: (() => void) | undefined;
   view.sync.prefetch = async (conv, target) => {
     loaded.push([conv.address, target.seq]);
-    await new Promise((done) => {
+    await new Promise<void>((done) => {
       release = done;
     });
   };
-  const tasks = [];
-  const cx = { spawn: (fn) => tasks.push(fn(cx)) };
+  const tasks: Promise<void>[] = [];
+  const cx = { spawn: (fn: Task) => tasks.push(fn(cx)) };
   view.prefetchHidden(cx);
   view.prefetchHidden(cx);
   assert.deepEqual(loaded, [["t2", 7]]);
-  release();
+  required(release)();
   await tasks.shift();
   view.prefetchHidden(cx);
-  release();
+  required(release)();
   await tasks.shift();
   view.prefetchHidden(cx);
   assert.deepEqual(loaded, [
@@ -491,24 +518,24 @@ test("other agents are loaded one at a time, skipping shells and the shown chat,
   assert.equal(view.store.get("t1"), null, "the shown chat is bound by render, not by the prefetch");
 });
 
-test("a shown transcript follows its feed in order, restarts it on a broken chain and falls back when it cannot run", async () => {
+await test("a shown transcript follows its feed in order, restarts it on a broken chain and falls back when it cannot run", async () => {
   const target = { address: "lab/t1", app: "claude", status: "working", processId: 42, cwd: "/repo" };
   let visible = true;
   const files = new Map(),
-    reads = [];
-  const readTextFile = async (path, options) => {
+    reads: [string, string][] = [];
+  const readTextFile = async (path: string, options: { on: string }) => {
     reads.push([path, options.on]);
     return files.get(path) ?? null;
   };
   const { conv, sync, tasks } = harness(target, { visible: () => visible, readTextFile });
-  const sleeps = [];
-  const cx = { spawn: (fn) => tasks.push(fn(cx)), notify() {}, sleep: () => new Promise((resolve) => sleeps.push(resolve)) };
+  const sleeps: (() => void)[] = [];
+  const cx = { spawn: (fn: Task) => tasks.push(fn(cx)), notify() {}, sleep: () => new Promise<void>((resolve) => sleeps.push(resolve)) };
   const settle = async () => {
     for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
   };
-  const feeds = [],
-    longPolls = [];
-  globalThis.fixture = {
+  const feeds: { payload: Payload; end: () => void }[] = [],
+    longPolls: Payload[] = [];
+  const fixture: Host = {
     exec: python((payload) => {
       if (payload.feed) return new Promise((resolve) => feeds.push({ payload, end: () => resolve({ ok: true, feedEnded: true }) }));
       if (payload.watch?.timeoutMs) {
@@ -528,20 +555,21 @@ test("a shown transcript follows its feed in order, restarts it on a broken chai
       };
     }),
   };
-  const publish = (entries, inline = false) => {
-    const { id } = feeds.at(-1).payload.feed;
-    files.set(`/home/u/.state/feed-${feeds.at(-1).payload.feed.key}.log`, JSON.stringify({ id, entries }));
+  Object.assign(globalThis, { fixture });
+  const publish = (entries: ({ seq: number } & Record<string, unknown>)[], inline = false) => {
+    const { id } = required(required(feeds.at(-1)).payload.feed);
+    files.set(`/home/u/.state/feed-${required(required(feeds.at(-1)).payload.feed).key}.log`, JSON.stringify({ id, entries }));
     files.set(
-      `/home/u/.state/feed-${feeds.at(-1).payload.feed.key}.head`,
-      JSON.stringify({ id, ...(inline ? { entries } : {}), seq: entries.at(-1).seq }),
+      `/home/u/.state/feed-${required(required(feeds.at(-1)).payload.feed).key}.head`,
+      JSON.stringify({ id, ...(inline ? { entries } : {}), seq: required(entries.at(-1)).seq }),
     );
   };
   sync.requestRead(conv, cx);
   await settle();
   assert.equal(feeds.length, 1);
-  assert.deepEqual(feeds[0].payload.watch, { paths: ["/s.jsonl"], sig: "sig-1", timeoutMs: 0 });
-  assert.equal(feeds[0].payload.prevRev, "r1");
-  assert.deepEqual(reads.at(-1)[1], "lab");
+  assert.deepEqual(required(feeds[0]).payload.watch, { paths: ["/s.jsonl"], sig: "sig-1", timeoutMs: 0 });
+  assert.equal(required(feeds[0]).payload.prevRev, "r1");
+  assert.deepEqual(required(reads.at(-1))[1], "lab");
 
   publish(
     [
@@ -553,7 +581,7 @@ test("a shown transcript follows its feed in order, restarts it on a broken chai
     ],
     true,
   );
-  sleeps.shift()();
+  required(sleeps.shift())();
   await settle();
   assert.deepEqual(
     conv.entry.messages.map((m) => m.id),
@@ -565,24 +593,24 @@ test("a shown transcript follows its feed in order, restarts it on a broken chai
   publish([
     { seq: 2, prevRev: "r9", result: { ok: true, delta: true, sessionId: "s", rev: "r3", dropHead: 0, keepCount: 0, messages: [] } },
   ]);
-  sleeps.shift()();
+  required(sleeps.shift())();
   await settle();
   assert.deepEqual(
     conv.entry.messages.map((m) => m.id),
     ["a", "b"],
   );
   assert.equal(feeds.length, 2);
-  assert.equal(feeds[1].payload.prevRev, "r2");
-  assert.notEqual(feeds[1].payload.feed.id, feeds[0].payload.feed.id);
+  assert.equal(required(feeds[1]).payload.prevRev, "r2");
+  assert.notEqual(required(required(feeds[1]).payload.feed).id, required(required(feeds[0]).payload.feed).id);
 
   // A feed that ends before publishing anything is not retried for this conversation.
-  feeds[1].end();
+  required(feeds[1]).end();
   await settle();
-  sleeps.shift()();
+  required(sleeps.shift())();
   await settle();
   assert.equal(conv.lane.noFeed, true);
   assert.equal(longPolls.length, 1);
-  assert.equal(longPolls[0].watch.sig, "sig-1");
+  assert.equal(required(required(longPolls[0]).watch).sig, "sig-1");
   assert.equal(feeds.length, 2);
   for (const feed of feeds) feed.end();
 });

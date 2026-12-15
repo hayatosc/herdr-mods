@@ -1,4 +1,12 @@
-import type { Terminal } from "../core/target.ts";
+type Terminal = {
+  address: string;
+  parent?: string;
+  name?: string;
+  title?: string;
+  status?: string;
+  program?: { agent?: boolean; shell?: boolean; name?: string };
+  report?: { app?: string };
+};
 import type { Entry } from "../core/types.ts";
 const states: Record<string, string> = {
   working: "Running",
@@ -27,7 +35,13 @@ function stateLabel(state: string | undefined) {
   return states[state ?? ""] || (typeof state === "string" && state.trim()) || "Unknown";
 }
 
-export function conversationProgress(active: { address: string } | null, entry: Entry | null, terminals: Terminal[]) {
+export function conversationProgress(
+  active: { address: string } | null,
+  entry:
+    | (Pick<Entry, "progress" | "legacyGoal" | "syncMembers"> & { termParsed?: { meta: { sideChat?: boolean | undefined } } | null })
+    | null,
+  terminals: Terminal[],
+) {
   if (!active || entry?.termParsed?.meta?.sideChat) return [];
   const goal = entry?.progress?.goal ?? entry?.legacyGoal;
   const groups: {

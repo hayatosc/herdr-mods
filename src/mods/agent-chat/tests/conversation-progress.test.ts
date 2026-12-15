@@ -1,9 +1,10 @@
+import { required } from "./required.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { conversationProgress } from "../mods/agent-chat/chat/conversation-progress.ts";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 
-test("direct Herdr children and extension members are grouped by reported state and machine", () => {
+await test("direct Herdr children and extension members are grouped by reported state and machine", () => {
   const active = { address: "remote/t1" };
   const entry = { progress: { members: [{ name: "Reviewer", status: "complete" }] } };
   const terminals = [
@@ -12,6 +13,7 @@ test("direct Herdr children and extension members are grouped by reported state 
     { address: "remote/t3", parent: active.address, program: { shell: true }, title: "Shell" },
   ];
   const [group] = conversationProgress(active, entry, terminals);
+  assert.ok(group);
   assert.equal(group.summary, "1 running · 1 done");
   assert.deepEqual(
     group.rows.map((row) => row.name),
@@ -20,7 +22,7 @@ test("direct Herdr children and extension members are grouped by reported state 
   assert.deepEqual(conversationProgress(active, { ...entry, termParsed: { meta: { sideChat: true } } }, terminals), []);
 });
 
-test("an Antigravity splash supplies no conversation text, preview or session fingerprint", () => {
+await test("an Antigravity splash supplies no conversation text, preview or session fingerprint", () => {
   const banner = [
     " ▄▀▀▄   Antigravity CLI 1.5.25",
     " ▀▀▀▀   example@example.invalid (Plan)",
@@ -29,13 +31,13 @@ test("an Antigravity splash supplies no conversation text, preview or session fi
     "",
   ];
   const footer = ["────────────────", ">", "────────────────", " READY │  Orchestrator (Neon)"];
-  const parse = (lines) => parseTerminalOutput(lines.join("\n"), { agentKey: "antigravity", status: "idle" });
+  const parse = (lines: string[]) => parseTerminalOutput(lines.join("\n"), { agentKey: "antigravity", status: "idle" });
   const initial = parse([...banner, ...footer]);
   assert.deepEqual(initial.messages, []);
-  assert.equal(initial.meta.outputPreview.trim(), "");
+  assert.equal(required(initial.meta.outputPreview).trim(), "");
   assert.deepEqual(initial.meta.fingerprint, []);
   const first = parse([...banner, "> My first actual question", "", "First actual answer.", "", ...footer]);
   assert.ok(first.messages.some((r) => r.role === "user" && r.text.includes("first actual question")));
-  assert.match(first.meta.outputPreview, /First actual answer/);
-  assert.doesNotMatch(first.meta.outputPreview, /example.invalid|READY|Antigravity CLI/);
+  assert.match(first.meta.outputPreview ?? "", /First actual answer/);
+  assert.doesNotMatch(first.meta.outputPreview ?? "", /example.invalid|READY|Antigravity CLI/);
 });

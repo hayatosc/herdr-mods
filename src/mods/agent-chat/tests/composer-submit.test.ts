@@ -1,5 +1,7 @@
+import { required } from "./required.ts";
+import type { Task, Tick } from "./native-types.ts";
 import assert from "node:assert/strict";
-import { loadNativeView, seed } from "./native-view.mjs";
+import { loadNativeView, seed } from "./native-view.ts";
 import test from "node:test";
 import { ComposerState } from "../mods/agent-chat/chat/composer-state.ts";
 
@@ -21,11 +23,11 @@ function input(value = "") {
   return {
     value: () => value,
     selected_range: () => range,
-    set_value(next) {
+    set_value(next: string) {
       value = next;
       range = { start: next.length, end: next.length };
     },
-    set_selected_range(next) {
+    set_selected_range(next: { start: number; end: number }) {
       range = next;
     },
   };
@@ -35,12 +37,12 @@ function questionView(draftStore = new ComposerState(null)) {
   const active = { address: "t2", app: "codex", processId: 88, turn: 3, status: "working" };
   const address = active.address;
   const view = new AgentChat();
-  const tasks = [],
-    writes = [];
+  const tasks: Task[] = [],
+    writes: object[] = [];
   const cx = {
     notify() {},
     sleep() {},
-    spawn(f) {
+    spawn(f: Task) {
       tasks.push(f);
     },
   };
@@ -57,14 +59,14 @@ function questionView(draftStore = new ComposerState(null)) {
     waitingForChoice: () => false,
     promptReceipt: () => ({}),
     refresh() {},
-    async verifiedAction(_request, action, _cx, stillCurrent) {
+    async verifiedAction(_request: object, action: object, _cx: object, stillCurrent: () => boolean) {
       assert.ok(stillCurrent());
       writes.push(action);
       return { code: 0 };
     },
   });
   draftStore.saveDraft(address, view.composer.value(), { start: 1, end: 3 });
-  const show = (question, seconds = 59, page = "1/1", mode = "codex-answer") => {
+  const show = (question: string | null, seconds = 59, page = "1/1", mode = "codex-answer") => {
     const meta = question
       ? {
           approvalKind: mode,
@@ -77,7 +79,7 @@ function questionView(draftStore = new ComposerState(null)) {
   return { active, address, cx, tasks, writes, show, view };
 }
 
-test("a Codex answer starts empty, stays scoped across countdown updates, and only submits that answer", async () => {
+await test("a Codex answer starts empty, stays scoped across countdown updates, and only submits that answer", async () => {
   const h = questionView();
   h.show("Which branch?");
   assert.equal(h.view.answer.editor.value(), "");
@@ -89,14 +91,14 @@ test("a Codex answer starts empty, stays scoped across countdown updates, and on
   assert.deepEqual(h.view.answer.editor.selected_range(), { start: 1, end: 4 });
   assert.deepEqual(h.view.composerControls(), { hasText: true, draft: null });
   h.view.sendMessage(h.cx);
-  await h.tasks.shift()(h.cx);
+  await required(h.tasks.shift())(h.cx);
   assert.deepEqual(h.writes, [{ kind: "reply", text: "/model is my literal answer" }]);
   assert.equal(h.view.answer.editor.value(), "");
   assert.equal(h.view.composer.value(), "Unsent chat draft");
-  assert.equal(h.view.draftStore.draft(h.address).value, "Unsent chat draft");
+  assert.equal(required(h.view.draftStore.draft(h.address)).value, "Unsent chat draft");
 });
 
-test("an unsent answer survives reload and a different question recovers it into the original draft once", () => {
+await test("an unsent answer survives reload and a different question recovers it into the original draft once", () => {
   const h = questionView();
   h.show("Which branch?");
   h.view.answer.editor.set_value("release");
@@ -114,20 +116,20 @@ test("an unsent answer survives reload and a different question recovers it into
   assert.equal(reopened.view.composer.value(), "Unsent chat draft\n\nrelease");
 });
 
-test("the question card sends the matching editor value and ignores an old question's submit button", async () => {
+await test("the question card sends the matching editor value and ignores an old question's submit button", async () => {
   const h = questionView();
   h.show("Which branch?");
   const old = h.view.blockedReply;
   h.show("What format?");
   h.view.answer.editor.set_value("markdown");
-  h.view.sendQuickApproval(h.cx, old, "enter");
+  h.view.sendQuickApproval(h.cx, required(old), "enter");
   assert.equal(h.tasks.length, 0);
-  h.view.sendQuickApproval(h.cx, h.view.blockedReply, "enter");
-  await h.tasks.shift()(h.cx);
+  h.view.sendQuickApproval(h.cx, required(h.view.blockedReply), "enter");
+  await required(h.tasks.shift())(h.cx);
   assert.deepEqual(h.writes, [{ kind: "reply", text: "markdown" }]);
 });
 
-test("switching machines isolates identical terminal IDs and questions, and returning restores the answer", () => {
+await test("switching machines isolates identical terminal IDs and questions, and returning restores the answer", () => {
   const h = questionView();
   h.show("Which branch?");
   h.view.answer.editor.set_value("local only");
@@ -144,13 +146,13 @@ test("switching machines isolates identical terminal IDs and questions, and retu
   assert.equal(h.view.composer.value(), "Unsent chat draft\n\nlocal only");
 });
 
-test("Codex multi-page answers survive question navigation and the unanswered-count change", () => {
+await test("Codex multi-page answers survive question navigation and the unanswered-count change", () => {
   const h = questionView();
   h.show("Which branch?", 59, "1/2 (2 unanswered)");
   h.view.answer.editor.set_value("release");
   h.view.answer.editor.set_selected_range({ start: 2, end: 5 });
   h.show("What format?", 58, "2/2 (2 unanswered)", "codex-question");
-  assert.equal(h.view.answer, null);
+  assert.equal(Boolean(h.view.answer), false);
   h.show("What format?", 57, "2/2 (2 unanswered)");
   assert.equal(h.view.answer.editor.value(), "");
   h.view.answer.editor.set_value("markdown");
@@ -163,32 +165,33 @@ test("Codex multi-page answers survive question navigation and the unanswered-co
   assert.deepEqual(h.view.draftStore.answers(h.address), []);
 });
 
-test("a closed question defers recovering in-flight text until the send result preserves any later edit", async () => {
+await test("a closed question defers recovering in-flight text until the send result preserves any later edit", async () => {
   for (const later of ["", " edited"]) {
     const h = questionView();
     h.show("Which branch?");
     h.view.answer.editor.set_value("release");
     h.view.sendMessage(h.cx);
-    let finish;
+    let finish: ((response: { code: number }) => void) | undefined;
     h.view.verifiedAction = () =>
       new Promise((resolve) => {
         finish = resolve;
       });
-    const flight = h.tasks.shift()(h.cx);
+    const flight = required(h.tasks.shift())(h.cx);
     h.view.answer.editor.set_value("release" + later);
     h.show(null);
     assert.equal(h.view.composer.value(), "Unsent chat draft");
-    finish({ code: 0 });
+    required(finish)({ code: 0 });
     await flight;
     h.show(null);
     assert.equal(h.view.composer.value(), "Unsent chat draft" + (later ? "\n\nrelease edited" : ""));
   }
 });
 
-test("only modified Enter submits a textarea and plain Enter can complete an open suggestion", () => {
+await test("only modified Enter submits a textarea and plain Enter can complete an open suggestion", () => {
   const view = new AgentChat();
-  let bindings;
-  globalThis.localStorage = {};
+  type Binding = { context: string; action: string; keystroke: string };
+  let bindings: Binding[] = [];
+  Reflect.set(globalThis, "localStorage", {});
   try {
     // Stop after the real shortcuts are installed, before starting any IO.
     assert.throws(
@@ -198,7 +201,7 @@ test("only modified Enter submits a textarea and plain Enter can complete an ope
           {
             focus_handle() {},
             new: () => ({}),
-            bind_keys(keys) {
+            bind_keys(keys: Binding[]) {
               bindings = keys;
               throw new Error("bindings captured");
             },
@@ -207,7 +210,7 @@ test("only modified Enter submits a textarea and plain Enter can complete an ope
       /bindings captured/,
     );
   } finally {
-    delete globalThis.localStorage;
+    Reflect.deleteProperty(globalThis, "localStorage");
   }
   for (const editor of [view.composer, view.answerEditor]) {
     // GPUI emits this *after* modifying a textarea on plain and Shift+Enter.
@@ -233,10 +236,10 @@ test("only modified Enter submits a textarea and plain Enter can complete an ope
   );
 });
 
-test("pasting a clipboard image explains file intake without changing the draft or losing a delivery warning", () => {
+await test("pasting a clipboard image explains file intake without changing the draft or losing a delivery warning", () => {
   const view = new AgentChat(),
     active = { address: "t1" };
-  globalThis.localStorage = {};
+  Reflect.set(globalThis, "localStorage", {});
   try {
     assert.throws(
       () =>
@@ -253,7 +256,7 @@ test("pasting a clipboard image explains file intake without changing the draft 
       /inputs ready/,
     );
   } finally {
-    delete globalThis.localStorage;
+    Reflect.deleteProperty(globalThis, "localStorage");
   }
   view.currentAddress = active.address;
   seed(view, active);
@@ -261,24 +264,24 @@ test("pasting a clipboard image explains file intake without changing the draft 
   view.waitingForChoice = () => false;
   view.composer.set_value = () => assert.fail("pasting non-text changed the draft");
   const paste = view.composer.events.get("paste_other");
-  paste({}, { notify() {} });
-  assert.match(view.sendErrors.get("t1"), /Drop a file here/);
+  required(paste)({}, { notify() {} });
+  assert.match(required(view.sendErrors.get("t1")), /Drop a file here/);
   view.sendErrors.set("t1", "Check the terminal before sending again.");
-  paste({}, { notify() {} });
-  assert.match(view.sendErrors.get("t1"), /before sending again/);
+  required(paste)({}, { notify() {} });
+  assert.match(required(view.sendErrors.get("t1")), /before sending again/);
 });
 
-test("a send shows the literal multiline prompt at once, keeps later edits, and returns a failed prompt to the draft", async () => {
+await test("a send shows the literal multiline prompt at once, keeps later edits, and returns a failed prompt to the draft", async () => {
   const view = new AgentChat();
   const active = { address: "t1", app: "pi", status: "idle" };
   const original = "  Confirm this turn.\n\n🌱 Keep this line.\n";
   let value = original;
-  const emitted = [];
+  const emitted: string[] = [];
   const cx = {
-    tasks: [],
+    tasks: new Array<Task>(),
     notify() {},
     sleep() {},
-    spawn(f) {
+    spawn(f: Task) {
       this.tasks.push(f);
     },
   };
@@ -288,7 +291,7 @@ test("a send shows the literal multiline prompt at once, keeps later edits, and 
     composer: {
       value: () => value,
       selected_range: () => ({ start: 10, end: 10 }),
-      set_value(s) {
+      set_value(s: string) {
         value = s;
       },
     },
@@ -304,25 +307,25 @@ test("a send shows the literal multiline prompt at once, keeps later edits, and 
     refresh() {},
     saveCurrentDraft() {},
     conversation: () => null,
-    async verifiedAction(_target, action) {
+    async verifiedAction(_target: object, action: { text: string }) {
       emitted.push(action.text);
       return { code: failing ? 1 : 0, stderr: "refused" };
     },
   });
-  const shown = [];
+  const shown: string[] = [];
   let failing = false;
   view.sendMessage(cx);
   assert.deepEqual(shown, [original]);
   assert.equal(value, "");
   value += "A newly typed follow-up";
-  await cx.tasks.shift()(cx);
+  await required(cx.tasks.shift())(cx);
   assert.deepEqual(emitted, [original]);
   assert.equal(value, "A newly typed follow-up");
   value = original;
   failing = true;
   view.sendMessage(cx);
   assert.equal(value, "");
-  await cx.tasks.shift()(cx);
+  await required(cx.tasks.shift())(cx);
   assert.equal(value, original);
   assert.equal(view.sendErrors.get("t1"), "refused");
   failing = false;
@@ -331,12 +334,12 @@ test("a send shows the literal multiline prompt at once, keeps later edits, and 
   active.status = "working";
   value = original;
   view.sendMessage(cx);
-  await cx.tasks.shift()(cx);
+  await required(cx.tasks.shift())(cx);
   assert.deepEqual(emitted, [original, original, original]);
   assert.equal(value, "");
 });
 
-test("a late send result cannot add a bubble to a replacement conversation on the same terminal", () => {
+await test("a late send result cannot add a bubble to a replacement conversation on the same terminal", () => {
   const view = new AgentChat();
   const addr = "host/t1";
   view.currentAddress = addr;
@@ -358,17 +361,23 @@ test("a late send result cannot add a bubble to a replacement conversation on th
 
 function commandView() {
   const active = { address: "lab/t1", app: "opencode", processId: 42 };
-  const entry = { source: "session", sessionId: "session-a", sessionMessages: [], termParsed: { meta: {} } };
-  const tasks = [],
-    timers = [];
+  const entry = {
+    source: "session",
+    sessionId: "session-a",
+    messages: new Array<object>(),
+    sessionMessages: new Array<object>(),
+    termParsed: { meta: {} },
+  };
+  const tasks: Task[] = [],
+    timers: { ms: number; run: Tick }[] = [];
   const cx = {
     notify() {},
     sleep() {},
-    spawn(task) {
+    spawn(task: Task) {
       tasks.push(task);
     },
     timer: {
-      after(ms, run) {
+      after(ms: number, run: Tick) {
         timers.push({ ms, run });
       },
     },
@@ -394,7 +403,7 @@ function commandView() {
   };
 }
 
-test("a live Codex side chat detaches the parent history", async () => {
+await test("a live Codex side chat detaches the parent history", async () => {
   const { active, entry, cx, view } = commandView();
   Object.assign(active, { app: "codex", status: "idle", turn: 4 });
   const side = "› Ask a follow-up question\n← for agents · ? for shortcuts · Side from main thread · ^/ to switch · ^c to close";

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { nearBottom, scrollWheel } from "../mods/agent-chat/chat/scroll.ts";
-test("manual scrolling cancels pending jumps and follows again within 32px", () => {
+await test("manual scrolling cancels pending jumps and follows again within 32px", () => {
   let y = 67;
   const scroll = { offset: () => ({ y }), viewport_size: () => ({ height: 100 }), content_size: () => ({ height: 200 }) };
   const state = {

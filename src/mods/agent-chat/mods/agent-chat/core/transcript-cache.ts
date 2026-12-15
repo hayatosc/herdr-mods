@@ -1,4 +1,4 @@
-import type { Conversation } from "./conversation.ts";
+type Conversation = { address: string; identity: string | null; alive: boolean; session: Session | null };
 import { isRecord } from "../../../../../shared/decode.ts";
 import { validMessages } from "./types.ts";
 function isSession(s: unknown): s is Session {

@@ -1,6 +1,9 @@
+import { required } from "./required.ts";
+import type { Task } from "./native-types.ts";
+import { field } from "../../../shared/decode.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { loadNativeView, setEntry } from "./native-view.mjs";
+import { loadNativeView, setEntry } from "./native-view.ts";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 import test from "node:test";
 
@@ -35,31 +38,49 @@ const host = `
     hc = props, layout = props, run = props, theme = props, window = () => globalThis.testWindow ?? props(), settings = props,
     closeOverlay = id => globalThis.closedChat?.push(id), nextCommand = props, pickFiles = props, knownAgents = terminals;
 `;
+
+type Button = {
+  tabStop: boolean;
+  click: (e: object, cx: object) => void;
+  keyDown: (e: object, cx: object) => void;
+  disabled: boolean;
+  hint: string;
+  label: string;
+};
+declare global {
+  var drawn: Map<string, Button>;
+  var testNativeButtons: Set<string>;
+  var testPlacement: { terminal?: string; stack?: string; overlay?: string; active?: boolean };
+  var testWindow: { platform: string };
+  var closedChat: string[];
+  var fileDrop: (e: object, cx: object) => void;
+  var outputTestExec: (bin: string, args: string[], options: { on: string }) => Promise<unknown>;
+}
 const Chat = await loadNativeView(ui + host);
 
-test("saved output paging keeps its focused controls and copies only the verified page", async (t) => {
+await test("saved output paging keeps its focused controls and copies only the verified page", async (t) => {
   const source = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
   globalThis.drawn = new Map();
   globalThis.testNativeButtons = new Set();
   t.after(() => {
-    delete globalThis.outputTestExec;
-    delete globalThis.drawn;
-    delete globalThis.testNativeButtons;
+    Reflect.deleteProperty(globalThis, "outputTestExec");
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "testNativeButtons");
   });
-  let resolveRun, requested, signal;
+  let resolveRun: (outputPage: object) => void, requested: { offset: number } | undefined, signal: () => void;
   globalThis.outputTestExec = async (_bin, args, options) => {
     assert.equal(options.on, "output-test");
     if (args.some((arg) => arg.includes("sys.version_info"))) return { code: 0, stdout: "3.15" };
     if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ source, digest: "test-digest" }) };
     assert.ok(args.includes("run"));
-    requested = JSON.parse(args.at(-1)).outputPage;
+    requested = JSON.parse(required(args.at(-1))).outputPage;
     signal();
     return new Promise((done) => {
       resolveRun = (outputPage) => done({ code: 0, stdout: JSON.stringify({ ok: true, sessionId: "s", outputPage }) });
     });
   };
   const view = new Chat();
-  const rows = [];
+  const rows: Promise<void>[] = [];
   const active = { address: "output-test/t1", processId: 7 };
   const result = { text: "first…last", ref: "sample", length: 5000 };
   const entry = {
@@ -74,32 +95,32 @@ test("saved output paging keeps its focused controls and copies only the verifie
   let copied;
   const cx = {
     notify() {},
-    write_to_clipboard: (text) => {
+    write_to_clipboard: (text: string) => {
       copied = text;
     },
-    spawn: (fn) => rows.push(fn(cx)),
+    spawn: (fn: Task) => rows.push(fn(cx)),
   };
   const draw = () => view.renderSavedOutput({}, active.address, "m", 0, 0, result, "detail");
-  const click = (name) => {
+  const click = (name: string) => {
     const id = "detail-output-" + name;
-    assert.ok(testNativeButtons.has(id) && drawn.get(id).tabStop);
-    drawn.get(id).click({}, cx);
+    assert.ok(testNativeButtons.has(id) && required(drawn.get(id)).tabStop);
+    required(drawn.get(id)).click({}, cx);
   };
-  const start = async (name) => {
-    const started = new Promise((done) => {
+  const start = async (name: string) => {
+    const started = new Promise<void>((done) => {
       signal = done;
     });
     click(name);
     await Promise.race([
       started,
-      rows.at(-1).then(() => {
+      required(rows.at(-1)).then(() => {
         throw new Error("Output read did not reach the helper");
       }),
     ]);
-    return requested.offset;
+    return required(requested).offset;
   };
-  const finish = async (text) => {
-    resolveRun({ ref: "sample", size: 4096, offset: requested.offset, length: 5000, text });
+  const finish = async (text: string) => {
+    resolveRun({ ref: "sample", size: 4096, offset: required(requested).offset, length: 5000, text });
     await rows.pop();
     draw();
   };
@@ -113,7 +134,7 @@ test("saved output paging keeps its focused controls and copies only the verifie
   await finish("an error on the last page");
   click("copy");
   assert.equal(copied, "an error on the last page");
-  assert.equal(drawn.get("detail-output-next").disabled, true);
+  assert.equal(required(drawn.get("detail-output-next")).disabled, true);
   assert.equal(await start("prev"), 0);
   entry.sessionId = "replacement";
   await finish("late result from an old session");
@@ -121,7 +142,7 @@ test("saved output paging keeps its focused controls and copies only the verifie
   assert.equal(copied, "an error on the last page");
 });
 
-test("Copilot help offers a verified Close and the underlying terminal", () => {
+await test("Copilot help offers a verified Close and the underlying terminal", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "local/t2", app: "copilot", status: "idle" };
@@ -131,20 +152,20 @@ test("Copilot help offers a verified Close and the underlying terminal", () => {
   }).meta.picker;
   let action;
   view.sendQuickApproval = (_cx, request, key) => {
-    action = [request.prompt.picker.kind, key];
+    action = [field(request.prompt, "picker", "kind"), key];
   };
   view.openUnderlyingTerminal = (target) => {
     action = target.address;
   };
   globalThis.drawn = new Map();
-  view.renderPickerCard({}, active, picker);
-  drawn.get("pk-esc").click({}, {});
+  view.renderPickerCard({}, active, required(picker));
+  required(drawn.get("pk-esc")).click({}, {});
   assert.deepEqual(action, ["copilot-help", "escape"]);
-  drawn.get("model-sign-in-terminal").click({}, {});
+  required(drawn.get("model-sign-in-terminal")).click({}, {});
   assert.equal(action, active.address);
 });
 
-test("a Node-hosted Grok tab snapshots both its native executable identity and its real harness", () => {
+await test("a Node-hosted Grok tab snapshots both its native executable identity and its real harness", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "host/t1", app: "node", processId: 42, status: "idle", program: { key: "node", agent: true } };
@@ -158,12 +179,12 @@ test("a Node-hosted Grok tab snapshots both its native executable identity and i
   assert.equal(request.app, "node");
   assert.equal(request.agentKey, "grok");
   assert.equal(request.pid, 42);
-  assert.ok(request.foregroundProgram.includes("/node_modules/@xai-official/grok/bin/grok"));
+  assert.ok(request.foregroundProgram?.includes("/node_modules/@xai-official/grok/bin/grok"));
   terminal.foreground = { pid: 43, name: "node", argv: ["node", "server.js"] };
   assert.equal(view.actionSnapshot(active).agentKey, null);
 });
 
-test("interaction cards expose named choices and open the terminal for an unreadable selection", () => {
+await test("interaction cards expose named choices and open the terminal for an unreadable selection", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "t4", app: "pi", status: "working" };
@@ -182,8 +203,8 @@ test("interaction cards expose named choices and open the terminal for an unread
     lines: options.map((item) => item.text),
   });
   const button = drawn.get("pk-opt-1");
-  assert.equal(button.label, "Start a new branch");
-  button.click({}, {});
+  assert.equal(required(button).label, "Start a new branch");
+  required(button).click({}, {});
   assert.deepEqual(selected, { kind: "option", index: 1 });
   for (const id of ["pk-up", "pk-down", "pk-enter"]) assert.equal(drawn.has(id), false);
 
@@ -194,7 +215,7 @@ test("interaction cards expose named choices and open the terminal for an unread
   view.renderPickerCard({}, active, { kind: "terminal-only", title: "Choose a branch", options: [], selectedOptionIdx: -1 });
   const native = [...drawn.values()].filter((el) => el.click);
   assert.equal(native.length, 1);
-  native[0].click();
+  required(native[0]).click({}, {});
   assert.equal(selected, "t4");
   for (const [footer, label] of [
     ["Enter to select · Esc to close", "Cancel"],
@@ -205,17 +226,17 @@ test("interaction cards expose named choices and open the terminal for an unread
       expectPicker: true,
       status: "idle",
     }).meta;
-    view.renderPickerCard({}, active, parsed.picker);
+    view.renderPickerCard({}, active, required(parsed.picker));
     assert.equal(drawn.get("pk-esc")?.label ?? null, label);
     if (label) {
-      drawn.get("pk-esc").click({}, {});
+      required(drawn.get("pk-esc")).click({}, {});
       assert.deepEqual(selected, { kind: "key", key: "escape" });
     }
   }
-  delete globalThis.drawn;
+  Reflect.deleteProperty(globalThis, "drawn");
 });
 
-test("a saved slash draft cannot consume keys used to select an answer", () => {
+await test("a saved slash draft cannot consume keys used to select an answer", () => {
   const view = new Chat();
   const target = { address: "t4" };
   view.composerFocused = true;
@@ -229,17 +250,17 @@ test("a saved slash draft cannot consume keys used to select an answer", () => {
   assert.equal(view.handleMenuAction("complete", target, {}), false);
 });
 
-test("Escape dispatches the visible safe cancellation before closing an overlay and does not reject a request in a stack", (t) => {
+await test("Escape dispatches the visible safe cancellation before closing an overlay and does not reject a request in a stack", (t) => {
   const active = { address: "work/t1", app: "codex", status: "working" };
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
-  const sent = [];
+  const sent: unknown[] = [];
   globalThis.drawn = new Map();
   globalThis.closedChat = [];
   t.after(() => {
-    delete globalThis.drawn;
-    delete globalThis.closedChat;
-    delete globalThis.testPlacement;
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "closedChat");
+    Reflect.deleteProperty(globalThis, "testPlacement");
   });
   Object.assign(view, {
     currentAddress: active.address,
@@ -256,20 +277,21 @@ test("Escape dispatches the visible safe cancellation before closing an overlay 
     renderComposer() {},
     renderTurnIndex() {},
     syncLiveParts() {},
-    sendQuickApproval: (_cx, request, key) => sent.push([request.address, key]),
+    sendQuickApproval: (_cx: object, request: { address: string }, key: string) => sent.push([request.address, key]),
   });
   const cx = {
     notify() {},
+    handled: false,
     stop_propagation() {
       this.handled = true;
     },
   };
-  const key = (prompt, placement, held = false) => {
+  const key = (prompt: object, placement: typeof testPlacement, held = false) => {
     globalThis.testPlacement = placement;
     setEntry(view, active.address, { termParsed: { meta: prompt } });
     view.render(cx);
     cx.handled = false;
-    drawn.get("agent-chat-root").keyDown({ key: "escape", keystroke: "escape", is_held: held }, cx);
+    required(drawn.get("agent-chat-root")).keyDown({ key: "escape", keystroke: "escape", is_held: held }, cx);
     return cx.handled;
   };
   const picker = parseTerminalOutput("Select Model and Effort\n› 1. First\n  2. Second\nenter select · esc back", {
@@ -295,14 +317,14 @@ test("Escape dispatches the visible safe cancellation before closing an overlay 
   assert.equal(sent.length, 2);
 });
 
-test("a new control surface transfers a visible editor or its original stack terminal exactly once", (t) => {
+await test("a new control surface transfers a visible editor or its original stack terminal exactly once", (t) => {
   const active = { address: "t1", app: "pi" };
   const view = new Chat();
-  const calls = [],
-    tasks = [];
+  const calls: unknown[] = [],
+    tasks: (() => void)[] = [];
   const cx = {
     timer: {
-      after(_ms, task) {
+      after(_ms: number, task: () => void) {
         tasks.push(task);
       },
     },
@@ -319,10 +341,10 @@ test("a new control surface transfers a visible editor or its original stack ter
   });
   globalThis.testPlacement = { stack: "chat", terminal: "t1", active: true };
   t.after(() => {
-    delete globalThis.testPlacement;
+    Reflect.deleteProperty(globalThis, "testPlacement");
   });
   view.syncControlFocus(active, true, cx);
-  tasks.shift()();
+  required(tasks.shift())();
   view.syncControlFocus(active, true, cx);
   assert.deepEqual(calls, ["root"]);
   assert.equal(tasks.length, 0);
@@ -332,7 +354,7 @@ test("a new control surface transfers a visible editor or its original stack ter
   choices = true;
   view.composerFocused = true;
   view.syncControlFocus(active, true, cx);
-  tasks.shift()();
+  required(tasks.shift())();
   assert.deepEqual(calls, ["root", "root"]);
   view.syncControlFocus(active, false, cx);
   view.composerFocused = false;
@@ -347,7 +369,7 @@ test("a new control surface transfers a visible editor or its original stack ter
   globalThis.testPlacement.active = true;
   view.syncControlFocus(active, true, cx);
   shown = false;
-  tasks.shift()();
+  required(tasks.shift())();
   assert.deepEqual(calls, ["root", "root"]);
   // The empty first frame may be replaced before the composer receives its
   // first focus event. Preserve the handover to the now-visible picker.
@@ -362,7 +384,7 @@ test("a new control surface transfers a visible editor or its original stack ter
   assert.deepEqual(calls, ["root", "root", "root"]);
 });
 
-test("the composer exposes keyboard actions and the platform send shortcut", (t) => {
+await test("the composer exposes keyboard actions and the platform send shortcut", (t) => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "t7", app: "pi", status: "idle", program: { key: "pi", agent: true } };
@@ -379,47 +401,47 @@ test("the composer exposes keyboard actions and the platform send shortcut", (t)
   };
   globalThis.drawn = new Map();
   t.after(() => {
-    delete globalThis.drawn;
-    delete globalThis.testWindow;
-    delete globalThis.fileDrop;
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "testWindow");
+    Reflect.deleteProperty(globalThis, "fileDrop");
   });
   for (const [platform, shortcut] of [
     ["macos", "⌘ Enter"],
     ["windows", "Ctrl+Enter"],
-  ]) {
+  ] satisfies [string, string][]) {
     globalThis.testWindow = { platform };
     view.renderComposer({}, active, null, {});
-    assert.equal(drawn.get("chat-send-btn").hint, `Send message (${shortcut})`);
+    assert.equal(required(drawn.get("chat-send-btn")).hint, `Send message (${shortcut})`);
     for (const [id, label] of [
       ["attach-files", "Add file references"],
       ["chat-slash-btn", "Agent commands"],
       ["chat-send-btn", "Send message"],
-    ]) {
-      assert.equal(drawn.get(id).label, label);
-      assert.equal(drawn.get(id).tabStop, true);
+    ] satisfies [string, string][]) {
+      assert.equal(required(drawn.get(id)).label, label);
+      assert.equal(required(drawn.get(id)).tabStop, true);
     }
   }
-  const stages = [];
+  const stages: unknown[] = [];
   view.attachFiles = (target, _cx, paths) => stages.push([target.address, paths]);
-  drawn.get("attach-files").click({}, {});
+  required(drawn.get("attach-files")).click({}, {});
   fileDrop({ paths: ["/tmp/mock.png"] }, {});
   assert.deepEqual(stages, [
     [active.address, undefined],
     [active.address, ["/tmp/mock.png"]],
   ]);
-  drawn.get("chat-send-btn").click({}, {});
+  required(drawn.get("chat-send-btn")).click({}, {});
   assert.deepEqual([sent, focused], [1, 1]);
   hasText = false;
   view.renderComposer({}, { ...active, status: "working" }, null, {});
-  assert.equal(drawn.get("chat-send-btn").disabled, true);
-  assert.equal(drawn.get("chat-send-btn").label, "Send message");
-  assert.equal(drawn.get("chat-stop-btn").label, "Interrupt agent");
-  assert.equal(drawn.get("chat-stop-btn").tabStop, true);
-  drawn.get("chat-send-btn").click({}, {});
+  assert.equal(required(drawn.get("chat-send-btn")).disabled, true);
+  assert.equal(required(drawn.get("chat-send-btn")).label, "Send message");
+  assert.equal(required(drawn.get("chat-stop-btn")).label, "Interrupt agent");
+  assert.equal(required(drawn.get("chat-stop-btn")).tabStop, true);
+  required(drawn.get("chat-send-btn")).click({}, {});
   assert.equal(sent, 1);
 });
 
-test("a pending write cannot follow a different session resumed in the same CLI process and turn", async () => {
+await test("a pending write cannot follow a different session resumed in the same CLI process and turn", async () => {
   const target = { address: "t1", app: "pi", processId: 120, status: "idle" };
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
@@ -432,7 +454,7 @@ test("a pending write cannot follow a different session resumed in the same CLI 
   await assert.rejects(view.verifiedAction(snapshot, { kind: "message", text: "draft for first session" }, null), /changed/);
 });
 
-test("every picker harness hands its menu to the composer", () => {
+await test("every picker harness hands its menu to the composer", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", status: "idle", app: "pi" };
@@ -450,7 +472,7 @@ test("every picker harness hands its menu to the composer", () => {
     renderHeader() {},
     renderMessages() {},
     syncLiveParts() {},
-    renderComposer(_t, _active, entry) {
+    renderComposer(_t: object, _active: object, entry: { termParsed?: { meta?: { picker?: object } } }) {
       shown = entry?.termParsed?.meta?.picker ?? null;
     },
   });
@@ -463,7 +485,7 @@ test("every picker harness hands its menu to the composer", () => {
   }
 });
 
-test("the composer stays visible while a native picker is open", (t) => {
+await test("the composer stays visible while a native picker is open", (t) => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", app: "pi", processId: 31, status: "idle" };
@@ -474,7 +496,7 @@ test("the composer stays visible while a native picker is open", (t) => {
   view.composer = { value: () => "/model", selected_range: () => ({ start: 6, end: 6 }) };
   globalThis.drawn = new Map();
   t.after(() => {
-    delete globalThis.drawn;
+    Reflect.deleteProperty(globalThis, "drawn");
   });
   const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "" };
   const pickerEntry = { termParsed: { meta: { picker, approvalLines: [] } } };
@@ -493,14 +515,14 @@ test("the composer stays visible while a native picker is open", (t) => {
   assert.equal(drawn.has("attach-files"), false);
 });
 
-test("escape reaches the picker card while its search field holds focus", async () => {
+await test("escape reaches the picker card while its search field holds focus", async () => {
   const source = await readFile(new URL("../mods/agent-chat/main.ts", import.meta.url), "utf8");
   assert.match(source, /keystroke: "escape", action: "agent-chat-dismiss-picker", context: "AgentChatPicker > Input"/);
-  assert.equal(source.match(/\.key_context\("AgentChatPicker"\)/g).length, 2);
-  assert.equal(source.match(/\.on_action\("agent-chat-dismiss-picker"/g).length, 2);
+  assert.equal(required(source.match(/\.key_context\("AgentChatPicker"\)/g)).length, 2);
+  assert.equal(required(source.match(/\.on_action\("agent-chat-dismiss-picker"/g)).length, 2);
 });
 
-test("dismissing the picker sends escape only when the card offers a cancel", () => {
+await test("dismissing the picker sends escape only when the card offers a cancel", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", app: "pi", processId: 41, status: "blocked" };
@@ -514,7 +536,7 @@ test("dismissing the picker sends escape only when the card offers a cancel", ()
     cancelLabel: "Cancel",
   };
   setEntry(view, active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
-  const sent = [];
+  const sent: unknown[] = [];
   view.sendQuickApproval = (_cx, request, key) => sent.push([request.address, key]);
   assert.equal(view.dismissPicker(active, {}), true);
   assert.deepEqual(sent, [["test/t1", "escape"]]);

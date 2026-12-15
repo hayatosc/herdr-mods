@@ -1,6 +1,8 @@
+import { required } from "./required.ts";
+import type { Task, Tick } from "./native-types.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadNativeView, seed } from "./native-view.mjs";
+import { loadNativeView, seed } from "./native-view.ts";
 
 const Chat = await loadNativeView(`
   export class View {}
@@ -31,30 +33,46 @@ const Chat = await loadNativeView(`
   export const closeOverlay = id => globalThis.fixture?.closed?.push(id);
   export const hc = args => globalThis.fixture.hc(args), exec = async () => ({ code: 1, stdout: "", stderr: "no exec" });
 `);
-const { DrawerBar } = await import("../mods/agent-chat/ui/command-drawer.ts");
+type Fixture = {
+  overlays: {
+    kind: string;
+    width: number;
+    layout: { children: { content: { terminal?: string; props: { part: string; typed: string; terminal: string } } }[] };
+  }[];
+  closed: string[];
+  runs: unknown[];
+  terminals: object[];
+  hc: (args: string[]) => unknown;
+  terminalRows?: () => unknown;
+};
+declare const fixture: Fixture;
+
+const { DrawerBar }: { DrawerBar: new (props: object, cx: object) => { close: () => void } } = await import(
+  new URL("../mods/agent-chat/ui/command-drawer.ts", import.meta.url).href
+);
 
 const memory = () => {
-  const items = new Map();
+  const items = new Map<string, string>();
   return {
-    getItem: (key) => items.get(key) ?? null,
-    setItem: (key, value) => items.set(key, value),
-    removeItem: (key) => items.delete(key),
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => items.set(key, value),
+    removeItem: (key: string) => items.delete(key),
   };
 };
 
 function chat(status = "idle") {
-  globalThis.localStorage = memory();
-  const tasks = [];
+  Reflect.set(globalThis, "localStorage", memory());
+  const tasks: Promise<void>[] = [];
   const cx = {
     notify() {},
     bind_keys() {},
     focus_handle: () => ({ focus() {}, is_focused: () => false }),
     new: () => ({}),
     timer: { after() {} },
-    spawn: (fn) => tasks.push(fn(cx)),
+    spawn: (fn: Task) => tasks.push(fn(cx)),
     sleep: async () => {},
   };
-  const calls = [];
+  const calls: string[][] = [];
   const term = {
     address: "t1",
     rows: 30,
@@ -64,20 +82,22 @@ function chat(status = "idle") {
     report: { app: "claude", state: status },
     status,
   };
-  globalThis.fixture = {
+  const fixture: Fixture = {
     overlays: [],
     runs: [],
     closed: [],
     terminals: [term],
-    hc: async (args) => {
+    hc: async (args: string[]) => {
       calls.push(args);
       return { code: 0, stdout: "" };
     },
   };
+  Object.assign(globalThis, { fixture });
   const view = new Chat();
   view.init({}, cx);
   tasks.length = 0;
   const active = {
+    seq: 0,
     address: "t1",
     app: "claude",
     status,
@@ -98,18 +118,18 @@ function chat(status = "idle") {
   return { view, cx, tasks, calls, active, conv, term };
 }
 
-test("a slash typed into an empty composer opens the harness's own editor at the chat's width and leaves no draft", () => {
+await test("a slash typed into an empty composer opens the harness's own editor at the chat's width and leaves no draft", () => {
   const { view, cx } = chat();
   view.composer.set_value("/");
   view.composer.emit("change", cx);
   const [drawer] = fixture.overlays;
-  assert.equal(drawer.kind, "dialog");
-  assert.equal(drawer.width, 720);
+  assert.equal(required(drawer).kind, "dialog");
+  assert.equal(required(drawer).width, 720);
   assert.deepEqual(
-    drawer.layout.children.map((node) => node.content.terminal ?? node.content.props.part),
+    required(drawer).layout.children.map((node) => node.content.terminal ?? node.content.props.part),
     ["drawer", "t1"],
   );
-  assert.equal(drawer.layout.children[0].content.props.typed, "/");
+  assert.equal(required(required(drawer).layout.children[0]).content.props.typed, "/");
   assert.equal(view.composer.value(), "");
 
   // A slash inside a draft, or a key the drawer cannot type, stays ordinary text.
@@ -125,7 +145,7 @@ test("a slash typed into an empty composer opens the harness's own editor at the
   assert.equal(view.composer.value(), "/Model");
 });
 
-test("a sent slash command reaches the harness as typed text, without a chat bubble, and shows its editor", async () => {
+await test("a sent slash command reaches the harness as typed text, without a chat bubble, and shows its editor", async () => {
   const { view, cx, tasks, calls, active, conv } = chat();
   view.composer.set_value("/model gpt-6.2");
   view.messageTarget = view.actionSnapshot(active);
@@ -138,11 +158,11 @@ test("a sent slash command reaches the harness as typed text, without a chat bub
   assert.ok(!calls.some((args) => args[0] === "get"), "the process is verified in-process");
   assert.deepEqual(conv.receipts, []);
   assert.equal(fixture.overlays.length, 1);
-  assert.equal(fixture.overlays[0].layout.children[0].content.props.typed, "");
+  assert.equal(required(required(fixture.overlays[0]).layout.children[0]).content.props.typed, "");
   assert.equal(view.composer.value(), "");
 });
 
-test("a reset command clears the conversation instead of opening the editor", async () => {
+await test("a reset command clears the conversation instead of opening the editor", async () => {
   const { view, cx, tasks, active, conv } = chat();
   const epoch = conv.epoch;
   view.composer.set_value("/clear");
@@ -154,7 +174,7 @@ test("a reset command clears the conversation instead of opening the editor", as
   assert.equal(fixture.overlays.length, 0);
 });
 
-test("a message sent while the agent works goes straight to the harness", async () => {
+await test("a message sent while the agent works goes straight to the harness", async () => {
   const { view, cx, tasks, calls, active } = chat("working");
   view.composer.set_value("also check the tests");
   view.messageTarget = view.actionSnapshot(active);
@@ -167,17 +187,17 @@ test("a message sent while the agent works goes straight to the harness", async 
   assert.equal(view.composer.value(), "");
 });
 
-test("the drawer types what the composer received through herdr-core and closes once the command starts a turn or the process changes", () => {
+await test("the drawer types what the composer received through herdr-core and closes once the command starts a turn or the process changes", () => {
   const { term, calls } = chat();
-  const timers = [];
-  const cx = { timer: { after: (_ms, fn) => timers.push(fn) }, spawn: (fn) => fn(cx) };
+  const timers: Tick[] = [];
+  const cx = { timer: { after: (_ms: number, fn: Tick) => timers.push(fn) }, spawn: (fn: Task) => fn(cx) };
   new DrawerBar({ terminal: "t1", overlay: "o7", typed: "/m" }, cx);
   assert.deepEqual(calls, [["keys", "t1", "/", "m"]]);
   assert.deepEqual(fixture.runs, []);
-  timers.shift()(cx);
+  required(timers.shift())(cx);
   assert.deepEqual(fixture.closed, []);
   term.status = "working";
-  timers.shift()(cx);
+  required(timers.shift())(cx);
   assert.deepEqual(fixture.closed, ["o7"]);
   assert.deepEqual(fixture.runs.at(-1), ["agent-chat.focus", {}]);
 
@@ -185,13 +205,13 @@ test("the drawer types what the composer received through herdr-core and closes 
   new DrawerBar({ terminal: "t1", overlay: "o8" }, cx);
   assert.equal(calls.length, 1);
   term.foreground = { ...term.foreground, pid: 6 };
-  timers.shift()(cx);
+  required(timers.shift())(cx);
   assert.deepEqual(fixture.closed, ["o7", "o8"]);
 });
 
-test("rendering a status change reads the attached view on the next tick, never inside render", () => {
+await test("rendering a status change reads the attached view on the next tick, never inside render", () => {
   const { view, active, conv } = chat();
-  const ticks = [];
+  const ticks: Tick[] = [];
   let rendering = false,
     notified = 0;
   const cx = {
@@ -201,7 +221,7 @@ test("rendering a status change reads the attached view on the next tick, never 
     },
     spawn() {},
     bind_keys() {},
-    timer: { after: (_ms, fn) => ticks.push(fn) },
+    timer: { after: (_ms: number, fn: Tick) => ticks.push(fn) },
     focus_handle: () => ({ focus() {}, is_focused: () => false }),
     new: () => ({}),
   };
@@ -216,21 +236,21 @@ test("rendering a status change reads the attached view on the next tick, never 
   assert.ok(notified > 0);
 });
 
-test("a transcript restored at startup starts its reader after the first render, never from inside it", () => {
+await test("a transcript restored at startup starts its reader after the first render, never from inside it", () => {
   const { view, conv } = chat();
-  const ticks = [],
-    spawned = [];
+  const ticks: Tick[] = [],
+    spawned: Task[] = [];
   let rendering = false;
   const cx = {
     notify() {
       assert.ok(!rendering, "notify during render");
     },
     bind_keys() {},
-    spawn: (fn) => {
+    spawn: (fn: Task) => {
       assert.ok(!rendering, "spawn during render");
       spawned.push(fn);
     },
-    timer: { after: (_ms, fn) => ticks.push(fn) },
+    timer: { after: (_ms: number, fn: Tick) => ticks.push(fn) },
     focus_handle: () => ({ focus() {}, is_focused: () => false }),
     new: () => ({}),
   };

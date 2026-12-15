@@ -1,3 +1,5 @@
+import { required } from "./required.ts";
+import type { Action } from "../mods/agent-chat/screen/terminal-action.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
@@ -6,9 +8,9 @@ import { pickerRowAvailable, sendVerifiedAction } from "../mods/agent-chat/scree
 // Reduced from Copilot CLI 1.0.117 with two models on a local test provider.
 const rule = "─".repeat(64);
 const ready = " ← open sidebar · Interactive · Manual Approval · / commands · ? help · tab next tab      QA Third";
-const parse = (screen, extra) => parseTerminalOutput(screen, { agentKey: "copilot", status: "idle", ...extra }).meta;
+const parse = (screen: string, extra = {}) => parseTerminalOutput(screen, { agentKey: "copilot", status: "idle", ...extra }).meta;
 function modelScreen(selected = 0, scope = "Session only. Copilot Fusion chooses a model; it does not change Autopilot") {
-  const row = (idx, label) => ((selected === idx ? " ❯ " : "   ") + label).padEnd(63) + "┃";
+  const row = (idx: number, label: string) => ((selected === idx ? " ❯ " : "   ") + label).padEnd(63) + "┃";
   return [
     rule,
     " " + scope,
@@ -43,13 +45,13 @@ const permission = [
   "1-3 to select · ↑/↓ to navigate · enter to confirm · esc to cancel",
 ].join("\n");
 
-function terminal(initial, move = () => initial) {
+function terminal(initial: string, move = () => initial) {
   let screen = initial;
-  const sent = [];
+  const sent: string[][] = [];
   const controls = {
     selected: () => true,
-    identify: (name) => name,
-    hc: async ([op, , ...keys]) => {
+    identify: (name: string | null | undefined) => name ?? "",
+    hc: async ([op, , ...keys]: string[]) => {
       if (op === "get")
         return {
           code: 0,
@@ -68,37 +70,37 @@ function terminal(initial, move = () => initial) {
   const request = { app: "copilot", address: "t1", pid: 42, prompt: parse(initial) };
   return {
     sent,
-    set: (value) => {
+    set: (value: string) => {
       screen = value;
     },
-    run: (action) => sendVerifiedAction(request, action, controls),
+    run: (action: Action) => sendVerifiedAction(request, action, controls),
   };
 }
 
-test("Copilot /model exposes session-scoped choices, explicit current and unavailable rows", () => {
+await test("Copilot /model exposes session-scoped choices, explicit current and unavailable rows", () => {
   const grid = modelScreen();
   const { picker, activeModel } = parse(grid);
   assert.equal(activeModel, "QA Third");
-  assert.equal(picker.kind, "copilot-model");
+  assert.equal(required(picker).kind, "copilot-model");
   assert.deepEqual(
-    picker.options.map((row) => [row.group, row.text, row.available]),
+    required(picker).options.map((row) => [row.group, row.text, row.available]),
     [
       ["Recent models", "QA Third", true],
       ["New models", "QA Second", true],
       ["Unavailable models", "claude-sonnet-5", false],
     ],
   );
-  assert.equal(picker.cancelLabel, "Cancel");
+  assert.equal(required(picker).cancelLabel, "Cancel");
   const truecolor = grid.replace(rule + "\n ❯  Search models…\n" + rule, "▄".repeat(64) + "\n  ❯  Search models…\n" + "▀".repeat(64));
-  assert.equal(parse(truecolor).picker.kind, "copilot-model");
+  assert.equal(parse(truecolor).picker?.kind, "copilot-model");
   assert.notEqual(parse(truecolor.replace("▀".repeat(64), rule)).picker?.kind, "copilot-model");
-  assert.equal(parse(grid.replace("Search models…", "QA Second")).picker.searchQuery, "QA Second");
+  assert.equal(parse(grid.replace("Search models…", "QA Second")).picker?.searchQuery, "QA Second");
   for (const screen of [
     modelScreen(0, "Choose the default model for future sessions."),
     grid.slice(grid.indexOf("   New models")),
     grid.replace(" ❯ QA Third", "   QA Third"),
   ]) {
-    assert.equal(parse(screen).picker.kind, "terminal-only");
+    assert.equal(parse(screen).picker?.kind, "terminal-only");
   }
   assert.equal(pickerRowAvailable(parse(grid.replace("New models", "Local and self-hosted")).picker, 1), false);
   assert.equal(pickerRowAvailable(parse(grid.replace("QA Second", "QA Secon…")).picker, 1), false);
@@ -109,7 +111,7 @@ test("Copilot /model exposes session-scoped choices, explicit current and unavai
   assert.notEqual(parse(grid, { agentKey: "shell" }).picker?.kind, "copilot-model");
 });
 
-test("Copilot rechecks the chosen model after moving and never selects unavailable or persistent settings", async () => {
+await test("Copilot rechecks the chosen model after moving and never selects unavailable or persistent settings", async () => {
   const good = terminal(modelScreen(), () => modelScreen(1));
   await good.run({ kind: "option", index: 1 });
   assert.deepEqual(good.sent, [["down"], ["enter"]]);
@@ -131,16 +133,17 @@ test("Copilot rechecks the chosen model after moving and never selects unavailab
   assert.deepEqual(t.sent, []);
 });
 
-test("Copilot /permissions preserves choice consequences and sends only the live matching digit", async () => {
+await test("Copilot /permissions preserves choice consequences and sends only the live matching digit", async () => {
   const picker = parse(permission, { status: "blocked", statusKind: "permission" }).picker;
+  assert.ok(picker);
   assert.equal(picker.kind, "copilot-permissions");
   assert.equal(
-    picker.options[1].description,
+    picker.options[1]?.description,
     "Approve requests an LLM safety check deems safe; handle others according to the execution mode",
   );
-  assert.match(picker.notice, /probabilistic LLM review/);
-  assert.equal(parse(permission.replace("navigate · enter", "navigate ·\n enter")).picker.kind, picker.kind);
-  assert.equal(parse(permission.slice(permission.indexOf("  2."))).picker.kind, "terminal-only");
+  assert.match(picker.notice ?? "", /probabilistic LLM review/);
+  assert.equal(parse(permission.replace("navigate · enter", "navigate ·\n enter")).picker?.kind, picker.kind);
+  assert.equal(parse(permission.slice(permission.indexOf("  2."))).picker?.kind, "terminal-only");
   assert.equal(parse(permission).activeModel, null);
   for (let i = 0; i < 3; i++) {
     const t = terminal(permission);
@@ -160,7 +163,7 @@ test("Copilot /permissions preserves choice consequences and sends only the live
   }
 });
 
-test("Copilot keyboard help and provider credentials stay in the native terminal", async () => {
+await test("Copilot keyboard help and provider credentials stay in the native terminal", async () => {
   const form = [
     "Add provider or model",
     " › Provider name",
@@ -175,7 +178,7 @@ test("Copilot keyboard help and provider credentials stay in the native terminal
     "  TIMELINE   ┃\n    ctrl+x      something   ┃\n↑/↓ scroll · esc close",
   ]) {
     const meta = parse(screen);
-    assert.equal(meta.picker.kind, "terminal-only");
+    assert.equal(meta.picker?.kind, "terminal-only");
     assert.doesNotMatch(meta.rawClean, /private-qa-endpoint|private-value/);
     const t = terminal(screen);
     await assert.rejects(t.run({ kind: "message", text: "my next message" }), /changed/);
@@ -183,12 +186,13 @@ test("Copilot keyboard help and provider credentials stay in the native terminal
   }
 });
 
-test("Copilot's full keyboard reference can close only while the same help is visible", async () => {
+await test("Copilot's full keyboard reference can close only while the same help is visible", async () => {
   const help =
     " GLOBAL       ┃\n   /help         show full help    ┃\n   ?          show quick help  ┃\n   ctrl+c     cancel      ┃\n↑/↓ scroll · esc close";
   const picker = parse(help).picker;
+  assert.ok(picker);
   assert.equal(picker.kind, "copilot-help");
-  assert.match(picker.notice, /ctrl\+c  cancel/);
+  assert.match(picker.notice ?? "", /ctrl\+c  cancel/);
   assert.equal(picker.cancelLabel, "Close");
   const t = terminal(help);
   await t.run({ kind: "key", key: "escape" });
@@ -199,7 +203,7 @@ test("Copilot's full keyboard reference can close only while the same help is vi
   assert.deepEqual(t.sent, [["escape"]]);
 });
 
-test("manual Copilot commands can put an idle terminal into a native dialog", async () => {
+await test("manual Copilot commands can put an idle terminal into a native dialog", async () => {
   const screens = [
     "╭─────────────╮\n│ Scheduled prompts │\n│ esc close   │\n╰─────────────╯",
     "╭─────────────╮\n│ Manage IDE Connection │\n│ ↑/↓ to navigate · enter/space to toggle · esc to cancel │\n│      │\n╰─────────────╯",
@@ -208,7 +212,7 @@ test("manual Copilot commands can put an idle terminal into a native dialog", as
     "No unstaged changes in your working directory.\nb branch diff · w hide whitespace · esc exit",
   ];
   for (const screen of screens) {
-    assert.equal(parse(screen).picker.kind, "terminal-only");
+    assert.equal(parse(screen).picker?.kind, "terminal-only");
     const t = terminal(screen);
     await assert.rejects(t.run({ kind: "message", text: "user draft" }), /changed/);
     assert.deepEqual(t.sent, []);
@@ -216,10 +220,10 @@ test("manual Copilot commands can put an idle terminal into a native dialog", as
   }
 });
 
-test("Copilot Vim normal mode retains the model and does not receive a chat draft", async () => {
+await test("Copilot Vim normal mode retains the model and does not receive a chat draft", async () => {
   const normal = "-- NORMAL -- · " + ready.trim().replace("/ commands · ", "");
   const insert = "-- INSERT -- · " + ready.trim();
-  assert.equal(parse(normal).picker.kind, "terminal-only");
+  assert.equal(parse(normal).picker?.kind, "terminal-only");
   assert.equal(parse(normal).activeModel, "QA Third");
   assert.equal(parse(insert).picker, null);
   assert.equal(parse(insert).activeModel, "QA Third");

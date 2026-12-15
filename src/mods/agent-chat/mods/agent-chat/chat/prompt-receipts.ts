@@ -6,7 +6,12 @@ export function countPrompt(messages: Message[], text: string) {
   return messages.filter((msg) => msg.role === "user" && normalized(msg.text) === query).length;
 }
 
-export function createPromptReceipt(entry: Entry | null, text: string, id: string, at = Date.now()) {
+export function createPromptReceipt(
+  entry: Pick<Entry, "messages" | "sessionMessages" | "sessionId" | "source"> | null,
+  text: string,
+  id: string,
+  at = Date.now(),
+) {
   const displayed = entry?.messages ?? [];
   const receipt: Receipt = { id, at, text, occurrence: countPrompt(displayed, text) + 1, sessionId: entry?.sessionId };
   if (entry?.source === "session") {

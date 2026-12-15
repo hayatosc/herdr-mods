@@ -1,3 +1,5 @@
+import { required } from "./required.ts";
+import type { Action } from "../mods/agent-chat/screen/terminal-action.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
@@ -51,9 +53,9 @@ const claude = [
   "s to use this session only · Enter to save · Esc to cancel",
 ];
 
-const parse = (lines, app) => parseTerminalOutput(lines.join("\n"), { agentKey: app }).meta;
+const parse = (lines: string[], app: string) => parseTerminalOutput(lines.join("\n"), { agentKey: app }).meta;
 
-test("window usage comes from the harness's live footer, not percentages in conversation or limits", () => {
+await test("window usage comes from the harness's live footer, not percentages in conversation or limits", () => {
   for (const agent of ["pi", "claude", "codex", "antigravity", "opencode", "custom"]) {
     assert.equal(parse(["The suite passed 92% (test data).", "The example uses 23%/128k in the UI."], agent).context, null);
   }
@@ -65,7 +67,7 @@ test("window usage comes from the harness's live footer, not percentages in conv
   assert.equal(parse(["0.0%/128k (auto)    beta/v2", "The next turn has started."], "pi").context, null);
 });
 
-test("Pi's context, cache-hit percentage, cost, routed model and unknown usage stay independent", () => {
+await test("Pi's context, cache-hit percentage, cost, routed model and unknown usage stay independent", () => {
   for (const [stats, expected] of [
     ["27.5%/128k (auto)", "27.5%/128k"],
     ["↑4.2k ↓123 R1.2k W3 CH92.0% $0.000 (sub) 3.0%/200k", "3.0%/200k"],
@@ -79,7 +81,7 @@ test("Pi's context, cache-hit percentage, cost, routed model and unknown usage s
   }
 });
 
-test("a live window reading wins over totals and a changed model or provider invalidates older usage", () => {
+await test("a live window reading wins over totals and a changed model or provider invalidates older usage", () => {
   const live = { activeModel: "Alpha", modelProvider: "first", context: "12%/128k" };
   const full = sessionTelemetry(live, { model: "alpha", provider: "first", context: "52K tokens total" });
   assert.equal(full.context, live.context);
@@ -91,34 +93,34 @@ test("a live window reading wins over totals and a changed model or provider inv
   assert.equal(sessionTelemetry({ activeModel: "Beta" }, { model: "Alpha", context: "$0.120" }).context, null);
 });
 
-async function dispatch(shown, fresh, app, choice, moved = fresh) {
-  const writes = [];
-  const hc = async (args) => {
+async function dispatch(shown: string[], fresh: string[], app: string, choice: number | Action, moved = fresh) {
+  const writes: string[][] = [];
+  const hc = async (args: string[]) => {
     if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ foreground: { pid: 1, name: app } }) };
     if (args[0] === "read") return { code: 0, stdout: JSON.stringify({ text: (writes.length ? moved : fresh).join("\n") }) };
     writes.push(args);
-    return { code: 0 };
+    return { code: 0, stdout: "" };
   };
   const request = { address: "fixture/t2", app, pid: 1, prompt: parse(shown, app) };
-  const action = typeof choice === "number" ? { kind: "option", index: choice } : choice;
-  await sendVerifiedAction(request, action, { hc, selected: () => true, identify: (app) => app });
+  const action: Action = typeof choice === "number" ? { kind: "option", index: choice } : choice;
+  await sendVerifiedAction(request, action, { hc, selected: () => true, identify: (app: string | null | undefined) => app ?? "" });
   return writes.flatMap((args) => args.slice(2));
 }
 
-test("Pi keeps provider, checked model, viewport cursor and wrapped rows independent", async () => {
+await test("Pi keeps provider, checked model, viewport cursor and wrapped rows independent", async () => {
   const { picker, activeModel } = parse(pi, "pi");
   assert.equal(parse(pi, "pi").modelProvider, "first/provider");
   assert.equal(activeModel, "alpha/v1");
   assert.deepEqual(
-    picker.options.map((o) => [o.provider, o.text, o.current]),
+    required(picker).options.map((o) => [o.provider, o.text, o.current]),
     [
       ["first/provider", "alpha/v1", true],
       ["second/provider", "beta/v2", false],
       ["second/provider", "gamma", false],
     ],
   );
-  assert.equal(picker.selectedOptionIdx, 1);
-  assert.deepEqual([picker.position, picker.total], [6, 18]);
+  assert.equal(required(picker).selectedOptionIdx, 1);
+  assert.deepEqual([required(picker).position, required(picker).total], [6, 18]);
   const moved = pi.map((line) => line.replace("→   beta/v2", "    beta/v2").replace("    gamma", "→   gamma").replace("(6/18)", "(7/18)"));
   assert.deepEqual(await dispatch(pi, pi, "pi", 2, moved), ["down", "enter"]);
   assert.deepEqual(await dispatch(pi, pi, "pi", { kind: "page", key: "down" }), ["down", "down", "down"]);
@@ -127,7 +129,7 @@ test("Pi keeps provider, checked model, viewport cursor and wrapped rows indepen
   assert.equal(parse(["0.0%/128k (auto)    beta/v2"], "pi").activeModel, "beta/v2");
 });
 
-test("Codex opens model then effort and applies the choice to this session", async () => {
+await test("Codex opens model then effort and applies the choice to this session", async () => {
   assert.equal(parse(codex, "codex").model, "GPT-6.2-Sol");
   assert.deepEqual(await dispatch(codex, codex, "codex", 1), ["enter"]);
   const moved = reasoning.map((line) => line.replace("› 1.", "  1.").replace("  3.", "› 3."));
@@ -141,12 +143,15 @@ test("Codex opens model then effort and applies the choice to this session", asy
   assert.equal(parse(["GPT-6.2-Astra high · /tmp/project"], "codex").activeModel, "GPT-6.2-Astra high");
 });
 
-test("Claude applies a session-only choice and ignores wrapped option descriptions", async () => {
-  const { picker } = parse(claude, "claude");
-  assert.equal(picker.options.length, 3);
+await test("Claude applies a session-only choice and ignores wrapped option descriptions", async () => {
+  const {
+    picker,
+    approvalLines: [],
+  } = parse(claude, "claude");
+  assert.equal(required(picker).options.length, 3);
   const moved = claude.map((line) => line.replace("❯ 1.", "  1.").replace("  3.", "❯ 3."));
   assert.deepEqual(await dispatch(claude, claude, "claude", 2, moved), ["down", "down", "s"]);
-  assert.equal(picker.adjustment, "effort");
+  assert.equal(required(picker).adjustment, "effort");
   assert.deepEqual(await dispatch(claude, claude, "claude", { kind: "key", key: "right" }), ["right"]);
   const adjusted = claude.map((line) => line.replace("Medium effort", "High effort"));
   await assert.rejects(dispatch(claude, adjusted, "claude", { kind: "key", key: "enter" }), /changed/);
@@ -154,7 +159,7 @@ test("Claude applies a session-only choice and ignores wrapped option descriptio
   assert.equal(parse(["I considered using gpt-6 or claude-sonnet-4."], "claude").model, null);
 });
 
-test("a dismissed native model picker cannot become the next approval", () => {
+await test("a dismissed native model picker cannot become the next approval", () => {
   const closed = [
     ...claude,
     "Selection cancelled.",
@@ -186,7 +191,7 @@ const agy = [
   "                                              Gemini 4 Neon · medium",
 ];
 
-test("Antigravity 1.5.25 keeps Planner and Executor fields out of the model list", async () => {
+await test("Antigravity 1.5.25 keeps Planner and Executor fields out of the model list", async () => {
   const live = [
     "    ▄▀▀▄  Antigravity CLI 1.5.25",
     "   ▀▀▀▀▀  account@example.test (Google AI Pro)",
@@ -213,18 +218,18 @@ test("Antigravity 1.5.25 keeps Planner and Executor fields out of the model list
   ];
   const seen = parse(live, "agy");
   assert.equal(seen.model, "Orchestrator (Neon)");
-  assert.equal(seen.picker.options.length, 6);
-  assert.equal(seen.picker.adjustment, "Planner");
-  assert.equal(seen.picker.details.length, 2);
+  assert.equal(seen.picker?.options.length, 6);
+  assert.equal(seen.picker?.adjustment, "Planner");
+  assert.equal(seen.picker?.details?.length, 2);
   assert.deepEqual(await dispatch(live, live, "antigravity", { kind: "key", key: "tab" }), ["tab"]);
 });
 
-test("Antigravity changes the highlighted model and planner before applying its persistent selection", async () => {
+await test("Antigravity changes the highlighted model and planner before applying its persistent selection", async () => {
   const seen = parse(agy, "antigravity");
-  assert.equal(seen.picker.adjustment, "Planner");
-  assert.equal(seen.picker.selectedOptionIdx, 1);
+  assert.equal(seen.picker?.adjustment, "Planner");
+  assert.equal(seen.picker?.selectedOptionIdx, 1);
   assert.deepEqual(
-    seen.picker.options.map((o) => o.text),
+    seen.picker?.options.map((o) => o.text),
     ["Gemini 4 Neon", "Orchestrator", "Claude Opus 5.5"],
   );
   assert.deepEqual(await dispatch(agy, agy, "antigravity", 2), ["down"]);
@@ -242,7 +247,7 @@ test("Antigravity changes the highlighted model and planner before applying its 
   assert.equal(parse(["└  Model set to Orchestrator (Carbon)"], "agy").activeModel, "Orchestrator (Carbon)");
 });
 
-test("Antigravity's signed-out screen blocks chat and offers terminal sign-in", async () => {
+await test("Antigravity's signed-out screen blocks chat and offers terminal sign-in", async () => {
   const login = [
     " Welcome to the Antigravity CLI. You are currently not signed in.",
     "",
@@ -252,13 +257,13 @@ test("Antigravity's signed-out screen blocks chat and offers terminal sign-in", 
     "",
     "↑/↓ Navigate · enter Select",
   ];
-  assert.equal(parse(login, "antigravity").picker.kind, "sign-in");
+  assert.equal(parse(login, "antigravity").picker?.kind, "sign-in");
   await assert.rejects(dispatch(login, login, "antigravity", { kind: "message", text: "/model" }), /changed/);
   await assert.rejects(dispatch(login, login, "antigravity", { kind: "key", key: "enter" }), /changed/);
   assert.equal(parse([...login, "Signed in.", ">"], "antigravity").picker, null);
 });
 
-test("OpenCode crops the modal against underlying chat and skips non-selectable provider headings", async () => {
+await test("OpenCode crops the modal against underlying chat and skips non-selectable provider headings", async () => {
   const dialog = [
     "     Search models                esc",
     "",
@@ -273,9 +278,9 @@ test("OpenCode crops the modal against underlying chat and skips non-selectable 
     "     favorite ctrl+f",
   ];
   const p = parse(dialog, "opencode").picker;
-  assert.equal(p.selectedOptionIdx, 0);
+  assert.equal(required(p).selectedOptionIdx, 0);
   assert.deepEqual(
-    p.options.map((o) => [o.text, o.provider, o.current]),
+    required(p).options.map((o) => [o.text, o.provider, o.current]),
     [
       ["Iris Small", "Loopback QA", false],
       ["Iris Large", "Loopback QA", false],
@@ -288,9 +293,9 @@ test("OpenCode crops the modal against underlying chat and skips non-selectable 
   assert.equal(parse(["  ┃  Build · Iris Large Loopback QA"], "opencode").activeModel, "Iris Large Loopback QA");
 });
 
-test("OpenCode pairing and update panels own input and pairing details stay in the terminal", () => {
+await test("OpenCode pairing and update panels own input and pairing details stay in the terminal", () => {
   const pad = " ".repeat(20);
-  const row = (text, right = "") => pad + text.padEnd(50, " ") + right;
+  const row = (text: string, right = "") => pad + text.padEnd(50, " ") + right;
   const grid = [
     row("Pair", "esc"),
     row(""),
@@ -300,15 +305,15 @@ test("OpenCode pairing and update panels own input and pairing details stay in t
     "/repo   shift+tab agents  ctrl+p commands",
   ].join("\n");
   const pair = parseTerminalOutput(grid, { agentKey: "opencode", status: "idle" }).meta;
-  assert.equal(pair.picker.kind, "terminal-only");
+  assert.equal(pair.picker?.kind, "terminal-only");
   assert.ok(!pair.rawClean.includes("local test value"));
   const update = [row("Update", "esc"), row("A new version of OpenCode is available."), row("Review the update")].join("\n");
-  assert.equal(parseTerminalOutput(update, { agentKey: "opencode", status: "idle" }).meta.picker.title, "Update OpenCode");
+  assert.equal(parseTerminalOutput(update, { agentKey: "opencode", status: "idle" }).meta.picker?.title, "Update OpenCode");
   assert.equal(parseTerminalOutput(row("Update", "esc") + "\nordinary output", { agentKey: "opencode" }).meta.picker, null);
 });
 
-test("Pi extension paging only moves toward offscreen options from a verified position", async () => {
-  const dialog = (start, selected, total = 7) => [
+await test("Pi extension paging only moves toward offscreen options from a verified position", async () => {
+  const dialog = (start: number, selected: number, total = 7) => [
     "──────────",
     "Choose a branch",
     "",
@@ -327,7 +332,7 @@ test("Pi extension paging only moves toward offscreen options from a verified po
   for (const [lines, key] of [
     [first, "up"],
     [last, "down"],
-  ]) {
+  ] satisfies [string[], string][]) {
     assert.equal(pickerPageSteps(parse(lines, "pi").picker, key), 0);
     await assert.rejects(dispatch(lines, lines, "pi", { kind: "page", key }), /changed/);
   }
@@ -336,7 +341,7 @@ test("Pi extension paging only moves toward offscreen options from a verified po
   await assert.rejects(dispatch(middle, dialog(3, 5), "pi", { kind: "page", key: "up" }), /changed/);
 });
 
-test("duplicate visible OpenCode labels without an ordinal cannot confirm the wrong model", async () => {
+await test("duplicate visible OpenCode labels without an ordinal cannot confirm the wrong model", async () => {
   const dialog = [
     "     Search models                esc",
     "",
@@ -347,26 +352,27 @@ test("duplicate visible OpenCode labels without an ordinal cannot confirm the wr
     "     favorite ctrl+f",
   ];
   const picker = parse(dialog, "opencode").picker;
+  assert.ok(picker);
   assert.equal(picker.options.length, 2);
   assert.equal(pickerRowAvailable(picker, 1), false);
   await assert.rejects(dispatch(dialog, dialog, "opencode", 1), /changed/);
 });
 
-test("Claude does not replace a session-only choice with a new persistent confirm binding during navigation", async () => {
+await test("Claude does not replace a session-only choice with a new persistent confirm binding during navigation", async () => {
   const changed = claude.map((line) => line.replace("s to use this session only · Enter to save", "Enter to confirm"));
   await assert.rejects(dispatch(claude, changed, "claude", 0), /changed/);
   const moved = changed.map((line) => line.replace("❯ 1.", "  1.").replace("  3.", "❯ 3."));
   await assert.rejects(dispatch(claude, claude, "claude", 2, moved), /changed/);
 });
 
-test("the native Cancel or Go back key follows each live footer and refuses a remapped Pi cancel", async () => {
-  const esc = { kind: "key", key: "escape" };
+await test("the native Cancel or Go back key follows each live footer and refuses a remapped Pi cancel", async () => {
+  const esc: Action = { kind: "key", key: "escape" };
   for (const [lines, app] of [
     [pi, "pi"],
     [claude, "claude"],
     [codex, "codex"],
     [agy, "antigravity"],
-  ]) {
+  ] satisfies [string[], string][]) {
     assert.equal(promptDismissKey(parse(lines, app), "working"), "escape");
     assert.deepEqual(await dispatch(lines, lines, app, esc), ["escape"]);
   }
@@ -376,9 +382,9 @@ test("the native Cancel or Go back key follows each live footer and refuses a re
   await assert.rejects(dispatch(pi, changed, "pi", esc), /changed/);
   await assert.rejects(dispatch(changed, changed, "pi", esc), /changed/);
 });
-test("native slash dialogs block chat input until the command panel closes", () => {
-  const meta = (agentKey, rows) => parseTerminalOutput(rows.join("\n"), { agentKey, status: "idle" }).meta;
-  const header = (title) => "        " + title.padEnd(47) + "esc";
+await test("native slash dialogs block chat input until the command panel closes", () => {
+  const meta = (agentKey: string, rows: string[]) => parseTerminalOutput(rows.join("\n"), { agentKey, status: "idle" }).meta;
+  const header = (title: string) => "        " + title.padEnd(47) + "esc";
   for (const [title, row] of [
     ["Search agents", "    ┃ ▪ build  Default agent"],
     ["Search sessions in fixture", "        all projects ctrl+a"],
@@ -387,7 +393,7 @@ test("native slash dialogs block chat input until the command panel closes", () 
     ["Connect an integration", "        Search"],
     ["Status", "        No MCP servers"],
     ["Help", "        Press ctrl+p to see all available actions and commands"],
-  ]) {
+  ] satisfies [string, string][]) {
     const frame = [header(title), "", row];
     assert.equal(meta("opencode", frame).picker?.kind, "terminal-only", title);
     assert.equal(meta("opencode", [title, "Run another task."]).picker, null);
@@ -399,8 +405,8 @@ test("native slash dialogs block chat input until the command panel closes", () 
     "(1–26 of 30 lines)",
     "↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close",
   ]);
-  assert.equal(quota.picker.kind, "terminal-only");
-  assert.equal(quota.picker.title, "Models & Quota");
+  assert.equal(quota.picker?.kind, "terminal-only");
+  assert.equal(quota.picker?.title, "Models & Quota");
   const modelStatus = "Gemini 4 Neon · high";
   const category = [
     "Submit Feedback",
@@ -419,9 +425,9 @@ test("native slash dialogs block chat input until the command panel closes", () 
   ];
   const rewind = ["Rewind Conversation", "  > Current", "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel", modelStatus];
   const categoryPicker = meta("antigravity", category).picker;
-  assert.equal(categoryPicker.kind, "antigravity-feedback");
+  assert.equal(required(categoryPicker).kind, "antigravity-feedback");
   assert.deepEqual(
-    categoryPicker.options.map(({ ordinal, text }) => [ordinal, text]),
+    required(categoryPicker).options.map(({ ordinal, text }) => [ordinal, text]),
     [
       [1, "Code doesn't work"],
       [2, "Other"],
@@ -449,7 +455,7 @@ test("native slash dialogs block chat input until the command panel closes", () 
     "? for shortcuts                                            " + modelStatus,
   ];
   assert.equal(meta("antigravity", codeSearchUsage).picker?.title, "Code search");
-  const staleSearch = [...codeSearchUsage.slice(0, -1), ">", codeSearchUsage.at(-1)];
+  const staleSearch = [...codeSearchUsage.slice(0, -1), ">", codeSearchUsage.at(-1) ?? ""];
   assert.equal(meta("antigravity", staleSearch).picker, null);
   const editor = meta("antigravity", ["  1  {", "  2  private buffer", " NOR   ~/.gemini/keybindings.json [+]    ● 1  1 sel  1:9"]);
   assert.equal(editor.picker?.title, "Terminal editor");
@@ -460,12 +466,12 @@ test("native slash dialogs block chat input until the command panel closes", () 
     ["Settings", "←/→ Change  enter Select  esc Clear Search/Exit"],
     ["Artifacts", "p preview  enter open  ctrl+g open in editor  esc Dismiss"],
     ["Antigravity CLI   general    commands    shortcuts   (←/→ or tab to cycle)", "←/→ Switch View  esc Close"],
-  ]) {
+  ] satisfies [string, string][]) {
     assert.equal(meta("antigravity", [title, "Keyboard: ↑/↓ Navigate  " + hint]).picker?.kind, "terminal-only", title);
   }
 });
 
-test("Antigravity command receipts and a dismissible composer announcement stay out of chat history", () => {
+await test("Antigravity command receipts and a dismissible composer announcement stay out of chat history", () => {
   const lines = [
     "> /model",
     "  ⎿  Exited /model command",
@@ -478,15 +484,17 @@ test("Antigravity command receipts and a dismissible composer announcement stay 
   ];
   const { messages, meta } = parseTerminalOutput(lines.join("\n"), { agentKey: "agy" });
   assert.deepEqual(
-    messages.map((m) => [m.role, m.text ?? m.markdown]),
+    messages.map((m) => [m.role, m.role === "user" ? m.text : m.markdown]),
     [["user", "/model"]],
   );
   assert.equal(meta.rawClean, lines.join("\n"));
   const quoted = parseTerminalOutput(["● Example output", " ┃ Release news", " ┃ esc to dismiss"].join("\n"), { agentKey: "agy" });
-  assert.match(quoted.messages[0].markdown, /Release news/);
+  const message = required(quoted.messages[0]);
+  assert.equal(message.role, "assistant");
+  assert.match(message.markdown, /Release news/);
 });
 
-test("Pi recognizes a live model menu above a collapsed subagent fleet, but never behind its inspector", () => {
+await test("Pi recognizes a live model menu above a collapsed subagent fleet, but never behind its inspector", () => {
   const closing = pi.lastIndexOf("─────────────────────────────");
   const menu = [
     ...pi.slice(0, closing + 1),
@@ -504,7 +512,7 @@ test("Pi recognizes a live model menu above a collapsed subagent fleet, but neve
   }
 });
 
-test("effort sliders move horizontally and only confirm the verified level with the native scope", async () => {
+await test("effort sliders move horizontally and only confirm the verified level with the native scope", async () => {
   const claudeScreen = [
     "▔".repeat(65),
     " Effort",
@@ -526,8 +534,8 @@ test("effort sliders move horizontally and only confirm the verified level with 
   for (const [agent, before, target, moved, key] of [
     ["claude", claudeScreen, 1, claudeScreen.map((l) => l.replace("─▲─────────", "──────────▲")), "s"],
     ["antigravity", agyScreen, 2, agyScreen.map((l) => l.replace("◉──────────○", "●━━━━━━━━━━◉")), "enter"],
-  ]) {
-    assert.equal(parse(before, agent).picker.kind, agent + "-effort");
+  ] satisfies [string, string[], number, string[], string][]) {
+    assert.equal(parse(before, agent).picker?.kind, agent + "-effort");
     assert.deepEqual(await dispatch(before, before, agent, target, moved), ["right", key]);
     await assert.rejects(dispatch(before, before, agent, target, before), /changed/);
     const other = moved.map((l) =>
@@ -537,7 +545,7 @@ test("effort sliders move horizontally and only confirm the verified level with 
   }
 });
 
-test("OpenCode effort aliases select the current model's actual variants over a painted conversation", async () => {
+await test("OpenCode effort aliases select the current model's actual variants over a painted conversation", async () => {
   const before = [
     " Earlier background",
     "                 Select variant                   esc",
@@ -550,7 +558,7 @@ test("OpenCode effort aliases select the current model's actual variants over a 
   ];
   const moved = before.map((l) => l.replace("┃ ▪", "  ▪").replace("                 deep", "             ┃   deep"));
   assert.deepEqual(
-    parse(before, "opencode").picker.options.map((o) => o.text),
+    parse(before, "opencode").picker?.options.map((o) => o.text),
     ["Default", "low", "deep"],
   );
   assert.deepEqual(await dispatch(before, before, "opencode", 2, moved), ["down", "down", "enter"]);

@@ -130,7 +130,7 @@ export type Result = SessionInfo &
     outputPage?: Page;
   };
 export type Session = Progress & {
-  raw: SessionInfo;
+  raw: SessionInfo & { messages?: Message[]; candidates?: unknown[] | undefined };
   id: string | null;
   path: string | null;
   dir: string | null;

@@ -14,8 +14,8 @@ export function checkedAttachmentPath(path: unknown) {
 
 // The picker and OS drops originate on the desktop. hc and local agents run
 // inside the selected WSL distribution, whose drive mounts are configurable.
-export async function localAttachmentPath(path: string, wsl: boolean, exec: Exec) {
-  checkedAttachmentPath(path);
+export async function localAttachmentPath(value: unknown, wsl: boolean | string, exec: Exec) {
+  const path = checkedAttachmentPath(value);
   if (!wsl || !/^(?:[a-z]:[\\/]|[\\/]{2})/iu.test(path)) return path;
   const result = await exec("wslpath", ["-u", "--", path], { timeout: 5000 });
   const guest = result.stdout?.replace(/\r?\n$/u, "");

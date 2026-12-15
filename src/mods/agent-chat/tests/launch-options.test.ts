@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { launchSessionOptions } from "../mods/agent-chat/agents/launch-options.ts";
 
-test("Codex resume is the first subcommand, including after global options", () => {
+await test("Codex resume is the first subcommand, including after global options", () => {
   for (const args of [
     ["codex", "-c", "model=x"],
     ["codex", "-m", "resume"],
@@ -20,7 +20,7 @@ test("Codex resume is the first subcommand, including after global options", () 
     assert.equal(launchSessionOptions("codex", args).isResumed, true, args.join(" "));
 });
 
-test("resume flags belong to the foreground harness and exclude literal prompt arguments", () => {
+await test("resume flags belong to the foreground harness and exclude literal prompt arguments", () => {
   for (const agent of ["antigravity", "opencode", "claude"]) {
     assert.equal(launchSessionOptions(agent, [agent, "-c"]).isResumed, true);
     assert.equal(launchSessionOptions(agent, [agent, "--", "-c", "--resume"]).isResumed, false);
@@ -33,7 +33,7 @@ test("resume flags belong to the foreground harness and exclude literal prompt a
   assert.equal(launchSessionOptions("opencode", ["opencode", "-r"]).isResumed, false);
 });
 
-test("Pi and OpenCode forward only the selectors used to identify their own session", () => {
+await test("Pi and OpenCode forward only the selectors used to identify their own session", () => {
   assert.deepEqual(
     launchSessionOptions("pi", ["pi", "--model", "-c", "--session-dir=archive", "--session", "a", "-r", "--", "--session-id", "b"]),
     { isResumed: false, piSessionArgs: ["--session-dir", "archive", "--session", "a", "-r"] },
@@ -48,14 +48,14 @@ test("Pi and OpenCode forward only the selectors used to identify their own sess
   });
 });
 
-test("only a launch command's exact resume UUID becomes a lookup hint", () => {
+await test("only a launch command's exact resume UUID becomes a lookup hint", () => {
   const id = "019ae312-52cc-7000-8000-999999999999";
   for (const [agent, args] of [
     ["codex", ["codex", "resume", "--all", "-m", "model", id, "initial prompt"]],
     ["claude", ["claude", "-r", id]],
     ["claude", ["claude", "--resume=" + id.toUpperCase()]],
     ["antigravity", ["agy", "--conversation", id]],
-  ])
+  ] satisfies [string, string[]][])
     assert.equal(launchSessionOptions(agent, args).launchSessionId, id);
   for (const [agent, args] of [
     ["codex", ["codex", "resume", "--last", id]],
@@ -64,11 +64,11 @@ test("only a launch command's exact resume UUID becomes a lookup hint", () => {
     ["claude", ["claude", "-r", id, "--fork-session"]],
     ["claude", ["claude", "-r", "title"]],
     ["antigravity", ["agy", "--conversation", "abbreviated"]],
-  ])
+  ] satisfies [string, string[]][])
     assert.equal(launchSessionOptions(agent, args).launchSessionId, undefined);
 });
 
-test("Copilot scopes legacy profiles and exact session selectors to local launches", () => {
+await test("Copilot scopes legacy profiles and exact session selectors to local launches", () => {
   const id = "00112233-4455-6677-8899-aabbccddeeff";
   assert.deepEqual(launchSessionOptions("copilot", ["copilot", "--config-dir=team", "-r", id.toUpperCase()]), {
     isResumed: true,

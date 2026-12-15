@@ -1,10 +1,11 @@
+import { required } from "./required.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
 
 const rule = "─".repeat(86);
-function dialog(title, rows, footer = " ↑↓ navigate  enter select  escape/ctrl+c cancel") {
+function dialog(title: string[], rows: string[], footer = " ↑↓ navigate  enter select  escape/ctrl+c cancel") {
   return [
     "Previous conversation",
     rule,
@@ -22,12 +23,13 @@ function dialog(title, rows, footer = " ↑↓ navigate  enter select  escape/ct
 }
 const keep = dialog([" Which branch?"], [" → Keep the current branch", "   Start a new branch", "   Cancel review"]);
 const start = dialog([" Which branch?"], ["   Keep the current branch", " → Start a new branch", "   Cancel review"]);
-const parse = (screen, status) => parseTerminalOutput(screen, { agentKey: "pi", status });
+const parse = (screen: string, status = "idle") => parseTerminalOutput(screen, { agentKey: "pi", status });
 
-test("Pi's native extension selector stays actionable while the agent is working", () => {
+await test("Pi's native extension selector stays actionable while the agent is working", () => {
   for (const state of ["idle", "working", "blocked"]) {
     const parsed = parse(keep, state);
     const picker = parsed.meta.picker;
+    assert.ok(picker);
     assert.equal(picker.kind, "pi-choice");
     assert.equal(picker.title, "Which branch?");
     assert.equal(picker.selectedOptionIdx, 0);
@@ -38,16 +40,17 @@ test("Pi's native extension selector stays actionable while the agent is working
     assert.doesNotMatch(JSON.stringify(parsed.messages), /Keep the current branch|enter select/);
   }
   const confirm = parse(dialog([" Confirm release?", " Publish the note?"], [" → Yes", "   No"]), "working");
-  assert.equal(confirm.meta.picker.title, "Confirm release? Publish the note?");
+  assert.equal(confirm.meta.picker?.title, "Confirm release? Publish the note?");
 });
 
-test("Pi choices track wrapped labels, scrolling, cancellation and the live footer", () => {
+await test("Pi choices track wrapped labels, scrolling, cancellation and the live footer", () => {
   const page = dialog(
     [" Which branch?"],
     ["   Branch 4", " with long label", " → Branch 5", "   Branch 6", "  (6/25)"],
     " ↑↓ navigate  enter select\n escape/ctrl+c cancel",
   );
   const picker = parse(page, "working").meta.picker;
+  assert.ok(picker);
   assert.deepEqual(
     picker.options.map((o) => [o.text, o.ordinal]),
     [
@@ -62,14 +65,14 @@ test("Pi choices track wrapped labels, scrolling, cancellation and the live foot
   assert.equal(parse(keep.replace(" → ", "   "), "idle").meta.picker, null);
 });
 
-test("Pi's searchable subagent selector survives an extension status below its token meter", () => {
+await test("Pi's searchable subagent selector survives an extension status below its token meter", () => {
   const status = "RTK disabled: rtk binary not found in PATH";
   const screen = dialog(["Select subagent"], [">", "", "→ researcher [builtin]", "  scout [builtin]", "  (1/13)"]) + "\n" + status;
   const { meta } = parse(screen, "idle");
   assert.equal(meta.context, "0.0%/0");
   assert.equal(meta.picker?.kind, "pi-choice");
   assert.deepEqual(
-    meta.picker.options.map((row) => [row.text, row.ordinal]),
+    meta.picker?.options.map((row) => [row.text, row.ordinal]),
     [
       ["researcher [builtin]", 1],
       ["scout [builtin]", 2],
@@ -77,6 +80,7 @@ test("Pi's searchable subagent selector survives an extension status below its t
   );
   assert.equal(parse(screen.replace("\n>\n", "\n> sc\n"), "idle").meta.picker?.kind, "terminal-only");
   const literal = parse(dialog(["Choose"], ["  > compare", "→ other"]), "idle").meta.picker;
+  assert.ok(literal);
   assert.deepEqual(
     literal.options.map((row) => row.text),
     ["> compare", "other"],
@@ -93,17 +97,19 @@ test("Pi's searchable subagent selector survives an extension status below its t
   const reply = parseTerminalOutput(restored, { agentKey: "pi", status: "idle", expectPicker: true });
   assert.equal(reply.meta.picker, null);
   assert.equal(reply.meta.context, "0.8%/128k");
-  assert.match(reply.messages.at(-1).markdown, /the selector is closed\.$/);
+  const message = required(reply.messages.at(-1));
+  assert.equal(message.role, "assistant");
+  assert.match(message.markdown, /the selector is closed\.$/);
 });
 
-test("Pi submits the clicked extension label only after seeing its cursor on the live grid", async () => {
+await test("Pi submits the clicked extension label only after seeing its cursor on the live grid", async () => {
   let screen = keep;
-  const sent = [];
+  const sent: string[][] = [];
   const request = { address: "local-pi", app: "pi", pid: 34, prompt: parse(keep, "working").meta };
   const controls = {
     selected: () => true,
-    identify: (name) => name,
-    hc: async (args) => {
+    identify: (name: string | null | undefined) => name ?? "",
+    hc: async (args: string[]) => {
       if (args[0] === "get")
         return { code: 0, stdout: JSON.stringify({ status: { state: "working", app: "pi" }, foreground: { pid: 34, name: "pi" } }) };
       if (args[0] === "read") return { code: 0, stdout: JSON.stringify({ text: screen }) };
@@ -122,7 +128,7 @@ test("Pi submits the clicked extension label only after seeing its cursor on the
   assert.equal(sent.length, 2);
 });
 
-test("clipped Pi choices and remapped shortcuts require the native terminal", () => {
+await test("clipped Pi choices and remapped shortcuts require the native terminal", () => {
   // Pi 1.5.2 at 37 columns x 28 rows. The list position and cwd are the
   // last painted lines; no confirm/cancel binding can be established.
   const clipped = [
@@ -139,19 +145,19 @@ test("clipped Pi choices and remapped shortcuts require the native terminal", ()
   ].join("\n");
   for (const screen of [clipped, keep.replace("enter select  escape/ctrl+c cancel", "ctrl+x select  f7 cancel")]) {
     const prompt = parse(screen, "working").meta.picker;
-    assert.equal(prompt.kind, "terminal-only");
-    assert.deepEqual(prompt.options, []);
-    assert.equal(prompt.selectedOptionIdx, -1);
-    assert.match(prompt.notice, /Open the terminal/);
+    assert.equal(required(prompt).kind, "terminal-only");
+    assert.deepEqual(required(prompt).options, []);
+    assert.equal(required(prompt).selectedOptionIdx, -1);
+    assert.match(required(prompt).notice ?? "", /Open the terminal/);
   }
   assert.equal(parse(clipped + "\nA new reply", "idle").meta.picker, null);
   assert.equal(parse(clipped.replace("(1/25)", "Finished."), "idle").meta.picker, null);
   assert.equal(parse(clipped.replace(" → ", "   "), "idle").meta.picker, null);
 });
 
-test("Pi command screens claim the composer even when the CLI still reports done", () => {
+await test("Pi command screens claim the composer even when the CLI still reports done", () => {
   const rule = "─".repeat(60);
-  const frame = (rows) => ["A previous reply", rule, ...rows, rule, "/project", "0.3%/128k (auto)           model"].join("\n");
+  const frame = (rows: string[]) => ["A previous reply", rule, ...rows, rule, "/project", "0.3%/128k (auto)           model"].join("\n");
   const thinking = parse(
     frame([
       "Thinking Level",
@@ -163,12 +169,12 @@ test("Pi command screens claim the composer even when the CLI still reports done
     ]),
     "done",
   ).meta.picker;
-  assert.equal(thinking.kind, "pi-thinking");
+  assert.equal(required(thinking).kind, "pi-thinking");
   assert.deepEqual(
-    thinking.options.map((x) => x.text),
+    required(thinking).options.map((x) => x.text),
     ["off", "high"],
   );
-  assert.equal(thinking.currentLabel, "Current level");
+  assert.equal(required(thinking).currentLabel, "Current level");
   for (const rows of [
     [">", "→ Auto-compact      true", "(1/35)", "Type to search · Enter/Space to change · Esc to cancel"],
     ["Resume Session (Current Folder)", 'tab scope · re:<pattern> regex · "phrase" exact', ">", "› first session"],
@@ -189,7 +195,7 @@ test("Pi command screens claim the composer even when the CLI still reports done
     frame(["Login to Radius", "Enter Radius API key", "> test-input-marker", "(escape/ctrl+c to cancel, enter to submit)"]),
     "done",
   );
-  assert.equal(auth.meta.picker.kind, "sign-in");
+  assert.equal(auth.meta.picker?.kind, "sign-in");
   assert.equal(auth.meta.approvalKind, null);
   assert.ok(!JSON.stringify(auth).includes("test-input-marker"));
 });

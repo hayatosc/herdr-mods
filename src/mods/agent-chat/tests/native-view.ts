@@ -1,8 +1,9 @@
+import type { Target, NativeChat } from "./native-types.ts";
 import { register } from "node:module";
 
-const moduleUrl = (source) => "data:text/javascript," + encodeURIComponent(source);
+const moduleUrl = (source: string) => "data:text/javascript," + encodeURIComponent(source);
 
-export async function loadNativeView(host) {
+export async function loadNativeView(host: string): Promise<new () => NativeChat> {
   if (!/\bterminalRows\b/.test(host))
     host += "\nexport const terminalRows = (...args) => globalThis.fixture?.terminalRows?.(...args) ?? null;";
   host += "\nexport const Button = { new: id => { globalThis.testNativeButtons?.add(id); return h_flex().id(id); } };";
@@ -25,18 +26,19 @@ export async function loadNativeView(host) {
     }
   `),
   );
-  return (await import("../mods/agent-chat/main.ts")).default;
+  const module: { default: new () => NativeChat } = await import(new URL("../mods/agent-chat/main.ts", import.meta.url).href);
+  return module.default;
 }
 
 /** Binds `target` to a conversation in `view` and gives it `entry` as its current state. */
-export function seed(view, target, entry = null, fields = {}) {
+export function seed(view: NativeChat, target: string | Target, entry: object | null = null, fields: object = {}) {
   const { conv } = view.store.sync(typeof target === "string" ? { address: target } : target);
   if (entry) conv.entry = entry;
   return Object.assign(conv, fields);
 }
 
 /** Replaces the current state of the conversation at `address`, creating one when absent. */
-export function setEntry(view, address, entry) {
+export function setEntry(view: NativeChat, address: string, entry: object | null) {
   const conv = view.store.get(address) ?? view.store.sync({ address }).conv;
   conv.entry = entry;
   return conv;

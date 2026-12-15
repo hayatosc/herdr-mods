@@ -1,26 +1,27 @@
+import { required } from "./required.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { recentOutput, terminalView, userMarkdown, visibleMessageAt } from "../mods/agent-chat/chat/transcript-state.ts";
 
-test("a multiline user prompt keeps visible line breaks, code indentation and UTF-16 search offsets", () => {
+await test("a multiline user prompt keeps visible line breaks, code indentation and UTF-16 search offsets", () => {
   const text = ["文字😀", "second line", "", "> ~~~sh", "> echo hi", "> ~~~", "", "needle"].join("\n");
   const start = text.indexOf("needle");
   const result = userMarkdown(text, { start, end: start + 6 });
   assert.equal(result.text, text.replace("文字😀\n", "文字😀  \n"));
-  assert.equal(result.text.slice(result.range.start, result.range.end), "needle");
+  assert.equal(result.text.slice(required(result.range).start, required(result.range).end), "needle");
 });
 
 const tail = [{ id: "reply", role: "assistant", text: "A partial response" }];
 const user = { id: "request", role: "user", text: "Question" };
 const noSession = { ok: false, noSession: true };
 
-test("a running turn without a matching log waits for history instead of publishing a partial reply", () => {
+await test("a running turn without a matching log waits for history instead of publishing a partial reply", () => {
   for (const [status, turn] of [
     ["working", 0],
     ["blocked", 0],
     ["done", 0],
     ["idle", 2],
-  ]) {
+  ] satisfies [string, number][]) {
     assert.deepEqual(terminalView(tail, status, noSession, [], turn), {
       messages: [],
       pendingHistory: true,
@@ -30,7 +31,7 @@ test("a running turn without a matching log waits for history instead of publish
   assert.deepEqual(terminalView(tail, "idle", noSession, [], 0), { messages: [], pendingHistory: false });
 });
 
-test("a paired request or local send receipt lets a terminal response appear while waiting for a log", () => {
+await test("a paired request or local send receipt lets a terminal response appear while waiting for a log", () => {
   const paired = [user, ...tail];
   assert.deepEqual(terminalView(paired, "working", noSession, [], 1), {
     messages: paired,
@@ -45,7 +46,7 @@ test("a paired request or local send receipt lets a terminal response appear whi
   }
 });
 
-test("a zoomed viewport anchors the visible message across a history prepend", () => {
+await test("a zoomed viewport anchors the visible message across a history prepend", () => {
   const rows = ["a", "b", "c"].map((id) => ({ id }));
   const heights = new Map([
     ["a", 80],
@@ -61,7 +62,7 @@ test("a zoomed viewport anchors the visible message across a history prepend", (
   assert.equal(visibleMessageAt(rows, heights, 10000, 2, 12), "c");
 });
 
-test("a missing height uses the first unmeasured row as the viewport anchor", () => {
+await test("a missing height uses the first unmeasured row as the viewport anchor", () => {
   const rows = ["a", "b", "c"].map((id) => ({ id }));
   assert.equal(
     visibleMessageAt(
@@ -77,7 +78,7 @@ test("a missing height uses the first unmeasured row as the viewport anchor", ()
   assert.equal(visibleMessageAt([], new Map(), 0), null);
 });
 
-test("recent terminal output retains twenty lines and truncates before a split Unicode character", () => {
+await test("recent terminal output retains twenty lines and truncates before a split Unicode character", () => {
   const lines = Array.from({ length: 23 }, (_, i) => `line ${i}`);
   lines[22] = "x".repeat(418) + "🧭" + "y".repeat(42);
   const recent = recentOutput(lines.join("\n") + "\n").split("\n");

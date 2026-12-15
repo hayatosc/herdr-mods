@@ -4,7 +4,7 @@ import type { Range, Lookup } from "../core/types.ts";
 export function terminalView<T extends { role: string }>(
   messages: T[],
   status: string | null,
-  sessionLookup: Lookup | null,
+  sessionLookup: (Pick<Lookup, "noSession"> & { ok?: boolean; error?: string }) | null,
   receipts: unknown[],
   turn: number,
 ) {
@@ -13,7 +13,7 @@ export function terminalView<T extends { role: string }>(
   return { messages: [], pendingHistory: turn > 0 || status === "working" || status === "blocked" || status === "done" };
 }
 
-export function recentOutput(text: string) {
+export function recentOutput(text: string | null) {
   const tail = (text || "").trimEnd().split("\n").slice(-20);
   return tail
     .map((line) => {
