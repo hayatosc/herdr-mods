@@ -24,6 +24,7 @@ Re-verify an entry against the installed guide when the app version changes.
 - **Copies stay alive while hidden** (another tab, a collapsed column, behind zoom), and their timers keep running. Poll gently, and stop streams when `window()?.visible` is false. `window()` is null during `check`. (guide)
 - **`init()` runs during `herdr-app check`.** Guard `exec`, `hc`, `writeTextFile` and helper processes with `if (checking()) return;`. (guide)
 - **`close(cx)` has at most 250 ms**, shared across copies on quit. Start cleanup there and await it directly; on quit only `exec(...)` and `run("terminal.kill", ...)` reliably go out. (guide)
+- **Split expensive preparation across `exec` calls.** On Windows Herdr 0.1.21 with WSL, sizing the entire 190 KiB session extractor synchronously left the first transcript read pending before the Python probe. Generating one chunk per call restored history on both cold and warm starts. (`agent-chat` `agents/python-helper.ts`, checked live)
 - **Late async results can land after the context changed.** Tag each request with the conversation, repo or folder it was for, plus an epoch, and drop results that no longer match. `src/mods/agent-chat/mods/agent-chat/core/conversation.js` follows this pattern. (repo)
 
 ## Performance

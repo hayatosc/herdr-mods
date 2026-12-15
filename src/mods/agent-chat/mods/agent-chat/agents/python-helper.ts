@@ -30,9 +30,11 @@ function commandUnits(args: string[]) {
   return ["python3", "-I", "-B", "-X", "utf8", ...args].reduce((size, arg) => size + wireUnits(arg), 0);
 }
 
-function uploadChunks(source: string, key: string) {
+// Size one chunk between exec calls. Sizing the entire extractor synchronously
+// can stall Herdr before the first Python probe, even on a cache hit.
+function* uploadChunks(source: string, key: string) {
   const budget = TRANSPORT_BUDGET - commandUnits(["-c", HELPER_PY, "inspect-upload", key, key + "-" + "x".repeat(32) + ".part"]);
-  const chunks = [];
+  if (!source.length) yield { encoded: '""', last: true };
   for (let start = 0; start < source.length;) {
     let end = Math.min(start + budget, source.length);
     for (;;) {
@@ -41,14 +43,13 @@ function uploadChunks(source: string, key: string) {
       const encoded = JSON.stringify(source.slice(start, end));
       const units = wireUnits(encoded);
       if (units <= budget) {
-        chunks.push(encoded);
+        yield { encoded, last: end === source.length };
         start = end;
         break;
       }
       end = start + Math.floor(((end - start) * budget) / units);
     }
   }
-  return chunks.length ? chunks : ['""'];
 }
 
 async function findPython(machine: Machine) {
@@ -96,7 +97,6 @@ async function python(machine: Machine, args: string[], timeout: number) {
 export function pythonHelper(name: string, source: string, timeout: number) {
   const key = `${name}-${versionTag(source)}`;
   const installs = new Map<Machine, Promise<string>>();
-  let chunks: string[] | undefined;
 
   async function step(machine: Machine, action: string, ...args: string[]) {
     const res = await python(machine, ["-c", HELPER_PY, action, key, ...args], timeout);
@@ -119,8 +119,10 @@ export function pythonHelper(name: string, source: string, timeout: number) {
   }
 
   async function install(machine: Machine) {
-    chunks ??= uploadChunks(source, key);
-    const first = [chunks.length === 1 ? "complete" : "partial", chunks[0] ?? ""];
+    const chunks = uploadChunks(source, key);
+    const initial = chunks.next();
+    if (initial.done) throw new Error("Missing helper source");
+    const first = [initial.value.last ? "complete" : "partial", initial.value.encoded];
     let staged = await step(machine, "inspect", ...first);
     // Existing caches still require a byte-for-byte source comparison. A
     // collision in versionTag can never authorize an unrelated program.
@@ -132,9 +134,8 @@ export function pythonHelper(name: string, source: string, timeout: number) {
     if (!token) throw new Error("Missing upload token");
     try {
       let uploaded = staged;
-      for (let i = 1; i < chunks.length; i++) {
-        const last = i === chunks.length - 1;
-        uploaded = await step(machine, last ? "inspect-upload" : "append", token, chunks[i] ?? "");
+      for (const { encoded, last } of chunks) {
+        uploaded = await step(machine, last ? "inspect-upload" : "append", token, encoded);
       }
       if (!uploaded || typeof uploaded === "string" || uploaded.source !== source)
         throw new Error("Helper upload did not match its embedded source");
@@ -152,10 +153,12 @@ export function pythonHelper(name: string, source: string, timeout: number) {
     if (commandUnits(args) <= TRANSPORT_BUDGET) return python(machine, args, runTimeout);
 
     const parts = uploadChunks(request, key);
-    const token = await step(machine, "begin", "partial", parts[0] ?? "");
+    const initial = parts.next();
+    if (initial.done) throw new Error("Missing request");
+    const token = await step(machine, "begin", "partial", initial.value.encoded);
     if (typeof token !== "string") throw new Error("Missing request token");
     try {
-      for (const part of parts.slice(1)) await step(machine, "append", token, part);
+      for (const { encoded } of parts) await step(machine, "append", token, encoded);
       return await python(machine, ["-c", HELPER_PY, "run-file", key, digest, token], runTimeout);
     } finally {
       await step(machine, "discard", token).catch(() => {});
