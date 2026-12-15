@@ -368,7 +368,8 @@ export class ConversationSync {
       }
     });
     let applied = 0,
-      lastHead = null;
+      lastHead = null,
+      generation = conv.lane.applied;
     // An immediate read already holds a sequence number. Applying a feed entry
     // would take a later number and the lane would drop that read as stale.
     const waitForImmediateRead = async () => {
@@ -376,15 +377,17 @@ export class ConversationSync {
       await cx.sleep(FEED_LIVE_MS);
       return true;
     };
+    // A page read before a newer read landed is not the transcript.
+    const newerReadLanded = () => conv.lane.applied !== generation;
     try {
       for (;;) {
         if (!conv.owns(token)) return conv.alive ? "again" : "gone";
-        if (!this.hooks.visible(conv) || conv.lane.force || conv.lane.again) return "again";
+        if (!this.hooks.visible(conv) || conv.lane.force || conv.lane.again || newerReadLanded()) return "again";
         if (await waitForImmediateRead()) continue;
         const ended = feed.ended;
         const text = await this.host.readTextFile(base + ".head", { on });
         if (!conv.owns(token)) return conv.alive ? "again" : "gone";
-        if (!this.hooks.visible(conv) || conv.lane.force || conv.lane.again) return "again";
+        if (!this.hooks.visible(conv) || conv.lane.force || conv.lane.again || newerReadLanded()) return "again";
         if (await waitForImmediateRead()) continue;
         const head = text === lastHead ? null : parseFeed(text);
         lastHead = text;
@@ -395,6 +398,7 @@ export class ConversationSync {
             lastHead = null;
             continue;
           }
+          if (newerReadLanded()) return "again";
           const entries = log?.id === id ? (log.entries ?? []).filter((entry) => entry.seq > applied) : [];
           if (!entries.length || entries[0]?.seq !== applied + 1) return "again";
           for (const entry of entries) {
@@ -405,6 +409,7 @@ export class ConversationSync {
             if ((result?.delta || result?.unchanged) && (entry.prevRev ?? null) !== (conv.session?.rev ?? null)) return "again";
             applied = entry.seq;
             conv.lane.applied = ++conv.lane.issued;
+            generation = conv.lane.applied;
             conv.lane.lastReadAt = Date.now();
             const outcome = this.applySession(conv, current, { ...lookup, prevRev: entry.prevRev ?? null }, result, cx);
             if (outcome !== "ok" && outcome !== "idle") return outcome;
