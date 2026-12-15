@@ -96,12 +96,18 @@ await test("folders above a change show it, up to the repository root", () => {
     "/repo/x/w.js": "A",
     "/repo/top.js": "M",
   };
-  assert.deepEqual(folderMarks(marks, "/repo/"), {
+  const marked = (input: Record<string, string>, top: string) => Object.fromEntries(Object.entries(folderMarks(input, top)));
+  assert.deepEqual(marked(marks, "/repo/"), {
     "/repo/src": "M",
     "/repo/src/lib": "M",
     "/repo/docs": "D",
     "/repo/x": "U",
     "/repo/x/y": "U",
   });
-  assert.deepEqual(folderMarks({ "/repo/new/one.txt": "A", "/repo/new/two.txt": "A" }, "/repo"), { "/repo/new": "A" });
+  assert.deepEqual(marked({ "/repo/new/one.txt": "A", "/repo/new/two.txt": "A" }, "/repo"), { "/repo/new": "A" });
+  const reserved = folderMarks({ "__proto__/a.js": "A", "constructor/b.js": "D" }, "");
+  assert.equal(Object.hasOwn(reserved, "__proto__"), true);
+  assert.equal(reserved["__proto__"], "A");
+  assert.equal(reserved.constructor, "D");
+  assert.equal(reserved.toString, undefined);
 });

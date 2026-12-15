@@ -58,7 +58,7 @@ export const untab = (text: string) => text.replace(/[^\t]*\t/g, (s) => s.slice(
 
 /** `git diff --numstat -z` → { path: { add, del, binary } }. */
 export function parseNumstat(out: string) {
-  const stats: Record<string, { add: number; del: number; binary: boolean }> = {};
+  const stats: Record<string, { add: number; del: number; binary: boolean }> = Object.create(null);
   for (const entry of out.split("\0")) {
     const [a, d, ...parts] = entry.split("\t");
     if (!parts.length) continue;
