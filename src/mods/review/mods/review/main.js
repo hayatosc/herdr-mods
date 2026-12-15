@@ -45,8 +45,8 @@ import {
   within,
   worktreeChange,
   wrapPoints,
-} from "./diff.js";
-import { languageOf, sliceSpans, tokenize } from "./highlight.js";
+} from "./diff.ts";
+import { languageOf, sliceSpans, tokenize } from "./highlight.ts";
 import { checksSummary, commitRange, templateArgv } from "./parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.ts";
 import { ago, contentRows } from "./content.ts";

@@ -1,4 +1,4 @@
-import { MAX_ROWS, untab } from "./diff.js";
+import { MAX_ROWS, untab } from "./diff.ts";
 type Row = { kind: string; old?: number; new?: number; text: string; raw: string };
 export function contentRows(text: string): Row[] {
   const lines = text.replace(/\n$/, "").split("\n");

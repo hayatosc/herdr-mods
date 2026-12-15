@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { iconFor } from "../mods/review/icons.ts";
-import { wrapPoints } from "../mods/review/diff.js";
-import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.js";
+import { wrapPoints } from "../mods/review/diff.ts";
+import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.ts";
 import { checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv } from "../mods/review/parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "../mods/review/tree.ts";
 

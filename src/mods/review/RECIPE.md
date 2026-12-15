@@ -212,10 +212,10 @@ palette:
     index.
   - The PR comes from `gh pr view --json …` plus one `gh api graphql` query
     for review threads.
-- `diff.js`: rows, split pairing, wrapping, comment anchors, the message, and
+- `diff.ts`: rows, split pairing, wrapping, comment anchors, the message, and
   status folding.
 - `tree.ts`: the file tree and fuzzy scores.
-- `highlight.js`: the line highlighter.
+- `highlight.ts`: the line highlighter.
 - `parse.js`: git/gh output parsers, commit ranges and editor templates.
 - `icons.ts`, `material-icons.js` and `material/`: the same Material Icon
   Theme subset as Files Plus (MIT, `material/LICENSE`). `material/` is not in

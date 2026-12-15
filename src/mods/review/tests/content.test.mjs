@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { contentRows, ago } from "../mods/review/content.ts";
-import { MAX_ROWS } from "../mods/review/diff.js";
+import { MAX_ROWS } from "../mods/review/diff.ts";
 test("full file display retains raw tabs and only numbers real lines", () => {
   const [line, blank] = contentRows("\tx\n\n");
   assert.equal(line.text, "    x");

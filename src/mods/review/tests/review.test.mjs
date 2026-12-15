@@ -18,7 +18,7 @@ import {
   splitRows,
   within,
   worktreeChange,
-} from "../mods/review/diff.js";
+} from "../mods/review/diff.ts";
 
 const DIFF = `diff --git a/a.js b/a.js
 index 1..2 100644

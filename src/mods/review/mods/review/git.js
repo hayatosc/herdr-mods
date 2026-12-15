@@ -1,5 +1,5 @@
 import { exec, readTextFile } from "herdr";
-import { EMPTY_TREE, SNAPSHOT_SH, parseNameStatus, parseNumstat } from "./diff.js";
+import { EMPTY_TREE, SNAPSHOT_SH, parseNameStatus, parseNumstat } from "./diff.ts";
 import { LOG_FORMAT, PR_FIELDS, THREADS_QUERY, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl } from "./parse.js";
 
 // Reads write nothing under .git but objects: no index refresh, lock or fsmonitor cookie.
