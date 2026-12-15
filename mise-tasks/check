@@ -18,8 +18,7 @@ if ! command -v "$herdr" >/dev/null; then
 fi
 
 collect_mods
-wanted=("$@")
-for name in "${wanted[@]}"; do
+for name in "$@"; do
   if [[ ! " ${MOD_NAMES[*]} " =~ \ $name\  ]]; then
     echo "error: no mod named '$name' (mise run status lists them)" >&2
     exit 1
@@ -31,7 +30,7 @@ done
 
 failed=0
 for name in "${MOD_NAMES[@]}"; do
-  if [[ ${#wanted[@]} -gt 0 && ! " ${wanted[*]} " =~ \ $name\  ]]; then continue; fi
+  if [[ $# -gt 0 && " $* " != *" $name "* ]]; then continue; fi
   echo "== $name"
   path="$MODS_DIR/$name"
   if is_wsl; then path="$(wslpath -w "$path")"; fi

@@ -1,12 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 function fixture(t) {
-  const cwd = mkdtempSync(join(tmpdir(), "herdr test "));
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "herdr test ")));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const file of ["scripts/lib.sh", "mise-tasks/status", "mise-tasks/deploy", "mise-tasks/check", "mise-tasks/undeploy"])
     cpSync(file, join(cwd, file));
