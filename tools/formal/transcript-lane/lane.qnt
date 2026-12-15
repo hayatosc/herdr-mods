@@ -4,6 +4,7 @@
 // afterImmediateWait is the wait at 07287f085e14d33dd34e3824ea5e414cc3c5e0c7:
 // the entry waits, then a still-pending full page is applied.
 // afterGenerationCheck drops a page that was pending when lane.applied moved.
+// followFeed does that: it returns "again" when lane.applied changes during an await.
 // One step is the code between awaits. A passing run is not a proof.
 
 module lane {
