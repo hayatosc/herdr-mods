@@ -8,7 +8,7 @@ import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.ts";
 import { checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv } from "../mods/review/parse.ts";
 import { fuzzyScore, parentsOf, treeRows } from "../mods/review/tree.ts";
 
-test("treeRows groups files, joins single-child chains and sums changes", () => {
+await test("treeRows groups files, joins single-child chains and sums changes", () => {
   const entries = [
     { path: "src/lib/a.js", change: { status: "M", add: 2, del: 1 } },
     { path: "src/lib/b.js" },
@@ -27,9 +27,10 @@ test("treeRows groups files, joins single-child chains and sums changes", () => 
       [0, "README.md"],
     ],
   );
-  const src = all.find((r) => r.dir === "src/lib");
+  const src = all.find((r) => "dir" in r && r.dir === "src/lib");
+  assert.ok(src);
   assert.deepEqual([src.add, src.del, src.changed], [2, 1, true]);
-  assert.equal(all.find((r) => r.dir === "docs/x/y").changed, false);
+  assert.equal(all.find((r) => "dir" in r && r.dir === "docs/x/y")?.changed, false);
 
   const closed = treeRows(entries, (_dir, changed) => changed);
   assert.deepEqual(
@@ -40,7 +41,7 @@ test("treeRows groups files, joins single-child chains and sums changes", () => 
   assert.deepEqual(parentsOf("top.txt"), []);
 });
 
-test("fuzzyScore prefers basename substrings, then tight subsequences", () => {
+await test("fuzzyScore prefers basename substrings, then tight subsequences", () => {
   assert.equal(fuzzyScore("", "anything"), 0);
   assert.equal(fuzzyScore("zz", "src/main.js"), -1);
   assert.ok(fuzzyScore("main", "src/main.js") < fuzzyScore("src", "src/main.js"));
@@ -48,15 +49,15 @@ test("fuzzyScore prefers basename substrings, then tight subsequences", () => {
   assert.ok(fuzzyScore("mjs", "m.js") < fuzzyScore("mjs", "my/long/path/js"));
 });
 
-test("wrapPoints breaks at a column count and counts wide characters twice", () => {
+await test("wrapPoints breaks at a column count and counts wide characters twice", () => {
   assert.deepEqual(wrapPoints("abcdefgh", 3), [0, 3, 6]);
   assert.deepEqual(wrapPoints("short", 80), [0]);
   assert.deepEqual(wrapPoints("", 4), [0]);
   assert.deepEqual(wrapPoints("日本語テキスト", 4), [0, 2, 4, 6]);
 });
 
-test("tokenize finds keywords, strings, comments, numbers, types and calls", () => {
-  const kinds = (text, lang) =>
+await test("tokenize finds keywords, strings, comments, numbers, types and calls", () => {
+  const kinds = (text: string, lang: string | null) =>
     tokenize(text, lang)
       .filter((s) => s.kind)
       .map((s) => [s.kind, s.text]);
@@ -97,8 +98,8 @@ test("tokenize finds keywords, strings, comments, numbers, types and calls", () 
   assert.equal(languageOf("notes.txt"), null);
 });
 
-test("sliceSpans cuts spans to a character range", () => {
-  const spans = [
+await test("sliceSpans cuts spans to a character range", () => {
+  const spans: ReturnType<typeof tokenize> = [
     { text: "abc", kind: "keyword" },
     { text: "de", kind: null },
     { text: "fgh", kind: "string" },
@@ -111,7 +112,7 @@ test("sliceSpans cuts spans to a character range", () => {
   assert.deepEqual(sliceSpans(spans, 3, 5), [{ text: "de", kind: null }]);
 });
 
-test("git output parsers", () => {
+await test("git output parsers", () => {
   const log = parseLog("aaa\x1fa1\x1ffix: one\x1fAda\x1f2 days ago\x1e\nbbb\x1fb1\x1fadd\x1fBo\x1f3 days ago\x1e\n");
   assert.deepEqual(log[1], { hash: "bbb", short: "b1", subject: "add", author: "Bo", when: "3 days ago" });
   assert.equal(log.length, 2);
@@ -131,7 +132,7 @@ test("git output parsers", () => {
   assert.equal(parseGrep("a\x001\x00x\na\x002\x00y\n", 1).length, 1);
 });
 
-test("commitRange orders the pick newest first", () => {
+await test("commitRange orders the pick newest first", () => {
   const log = [
     { hash: "c", short: "c1" },
     { hash: "b", short: "b1" },
@@ -142,12 +143,12 @@ test("commitRange orders the pick newest first", () => {
   assert.equal(commitRange(log, "x", "b"), null);
 });
 
-test("templateArgv splits on quotes and fills placeholders", () => {
+await test("templateArgv splits on quotes and fills placeholders", () => {
   assert.deepEqual(templateArgv('code -g "{file}:{line}"', { file: "/a b/c.js", line: 7 }), ["code", "-g", "/a b/c.js:7"]);
   assert.deepEqual(templateArgv("nvim +{line} '{file}' {other}", { file: "x", line: 1 }), ["nvim", "+1", "x", "{other}"]);
 });
 
-test("parsePr builds cards from reviews, comments and threads", () => {
+await test("parsePr builds cards from reviews, comments and threads", () => {
   const view = {
     number: 9,
     title: "T",
@@ -219,21 +220,22 @@ test("parsePr builds cards from reviews, comments and threads", () => {
     ],
   );
   const finding = pr.cards[0];
+  assert.ok(finding);
   assert.deepEqual([finding.resolved, finding.path, finding.line, finding.replies.length], [true, "a.js", 5, 1]);
   assert.deepEqual(repoOfUrl(pr.url), { owner: "o", name: "r" });
   assert.equal(repoOfUrl("nope"), null);
 });
 
-test("fuzzyScore never scores a match below zero", () => {
+await test("fuzzyScore never scores a match below zero", () => {
   assert.ok(fuzzyScore("tree", "src/mods/review/mods/review/tree.js") >= 0);
   assert.ok(fuzzyScore("tree", "a/tree.js") < fuzzyScore("tree", "tree/a.js"));
 });
 
-test("iconFor points at the review mod's own vendored Material icons", () => {
+await test("iconFor points at the review mod's own vendored Material icons", () => {
   const mod = fileURLToPath(new URL("../mods/review/", import.meta.url));
   assert.equal(iconFor("main.ts"), "mods/review/material/typescript.svg");
   assert.equal(iconFor("src", { dir: true, open: true }), "mods/review/material/folder-src-open.svg");
-  for (const [name, options] of [["package.json"], ["x.zzz"], [".github", { dir: true }]]) {
+  for (const [name, options] of [["package.json"], ["x.zzz"], [".github", { dir: true }]] as const) {
     for (const dark of [true, false]) {
       const path = iconFor(name, { ...options, dark });
       assert.ok(existsSync(mod + path.replace("mods/review/", "")), `${path} is vendored`);

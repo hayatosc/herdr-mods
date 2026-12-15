@@ -221,7 +221,7 @@ palette:
   Theme subset as Files Plus (MIT, `material/LICENSE`). `material/` is not in
   the repository: `scripts/material-icons.py` writes it into both mods at
   deploy time (see the Files Plus recipe).
-- The pure modules are covered by `tests/*.test.mjs`.
+- The pure modules are covered by `tests/*.test.ts`.
 
 ## Watch out
 

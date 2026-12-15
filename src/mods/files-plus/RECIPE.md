@@ -130,10 +130,10 @@ mise run test
 mise run check files-plus
 ```
 
-`tests/files-plus.test.mjs` runs the listing script against a temporary Git
+`tests/files-plus.test.ts` runs the listing script against a temporary Git
 repository and checks that every icon the mapping names was written.
-`tests/bat.test.mjs` checks the ANSI parsing and which files go to bat, and
+`tests/bat.test.ts` checks the ANSI parsing and which files go to bat, and
 runs `BAT_SH` on TSX and Vue files when bat is installed.
-`tests/preview.test.mjs` builds real ZIP, Office, SQLite, notebook, CSV, PDF,
+`tests/preview.test.ts` builds real ZIP, Office, SQLite, notebook, CSV, PDF,
 font, WAV and ELF files and runs `INSPECT_PY` on them, and checks image
 headers, base64 transport and the syntax mapping.

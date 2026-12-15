@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -73,103 +73,107 @@ with wave.open(f"{d}/tone.wav", "wb") as w:
 open(f"{d}/program.bin", "wb").write(b"\x7fELF" + bytes(range(60)))
 `;
 
-let dir;
-function inspect(name, hint) {
-  const r = spawnSync("python3", ["-I", "-B", "-X", "utf8", "-c", INSPECT_PY, join(dir, name), hint], { encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-  return JSON.parse(r.stdout);
-}
+await describe("preview fixtures", () => {
+  let dir: string;
+  function inspect(name: string, hint: string | null) {
+    assert.ok(hint);
+    const r = spawnSync("python3", ["-I", "-B", "-X", "utf8", "-c", INSPECT_PY, join(dir, name), hint], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const result: unknown = JSON.parse(r.stdout);
+    assert.ok(result && typeof result === "object" && "markdown" in result && typeof result.markdown === "string");
+    return { markdown: result.markdown };
+  }
 
-test.before(() => {
-  dir = mkdtempSync(join(tmpdir(), "files-plus-preview-"));
-  const r = spawnSync("python3", ["-I", "-c", FIXTURES, dir], { encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-});
-test.after(() => rmSync(dir, { recursive: true, force: true }));
-
-test("archives list their entries; compressed text shows its start", () => {
-  const zip = inspect("a.zip", inspectHint("zip")).markdown;
-  assert.match(zip, /ZIP archive.*2 entries/);
-  assert.match(zip, /\| src\/main.py \| 9 B \|/);
-  assert.match(inspect("a.tar.gz", inspectHint("gz")).markdown, /tar archive[\s\S]*dir\/hello.txt/);
-  assert.match(inspect("notes.txt.gz", inspectHint("gz")).markdown, /compressed notes/);
-});
-
-test("Office and OpenDocument files become readable Markdown", () => {
-  assert.match(inspect("doc.docx", "zip").markdown, /## Report\n\nHello world/);
-  const book = inspect("book.xlsx", "zip").markdown;
-  assert.match(book, /sheets: Data/);
-  assert.match(book, /\| name \| score \|\n\|---\|---\|\n\| ann \| 42 \|/);
-  assert.match(inspect("deck.pptx", "zip").markdown, /2 slides\n\n## Slide 1\n\nFirst\n\n## Slide 2\n\nSecond/);
-  assert.match(inspect("text.odt", "zip").markdown, /## Title\n\nBody/);
-});
-
-test("databases, notebooks and delimited text render as tables and cells", () => {
-  const db = inspect("app.db", "sqlite").markdown;
-  assert.match(db, /## users/);
-  assert.match(db, /\| 1 \| ann \| <2 bytes> \|/);
-  const nb = inspect("nb.ipynb", "notebook").markdown;
-  assert.match(nb, /# Notebook/);
-  assert.match(nb, /```python\nprint\('x'\)\n```\n\n```\nx\n```/);
-  assert.match(inspect("data.csv", "csv").markdown, /\| name \| city \|\n\|---\|---\|\n\| ann \| Tokyo \|\n\| bob\\\|x \| Osaka \|/);
-  assert.match(inspect("data.tsv", "tsv").markdown, /\| a \| b \|/);
-});
-
-test("PDFs report pages, title and text; fonts their names; binaries a hex dump", () => {
-  const pdf = inspect("doc.pdf", "pdf");
-  assert.match(pdf.markdown, /\*\*PDF\*\* · 1 page · .* · My Paper/);
-  assert.match(pdf.markdown, /Hello PDF\nSec ond/);
-  const font = inspect("font.ttf", "font").markdown;
-  assert.match(font, /TrueType font/);
-  assert.match(font, /\*\*Family:\*\* Test Sans/);
-  assert.match(font, /\*\*Glyphs:\*\* 321/);
-  const bin = inspect("program.bin", "auto").markdown;
-  assert.match(bin, /\*\*ELF executable\*\*/);
-  assert.match(bin, /00000000  7f 45 4c 46/);
-});
-
-test("media shows streams through ffprobe, or says how to get them", () => {
-  const media = inspect("tone.wav", "media").markdown;
-  assert.match(media, /WAV|Install ffmpeg/);
-});
-
-test("images cross exec as base64 with a stamp, and their headers give size and format", () => {
-  const png = Buffer.from("89504e470d0a1a0a0000000d49484452000002800000016808060000000000", "hex");
-  writeFileSync(join(dir, "shot.png"), png);
-  const r = spawnSync("sh", ["-c", FETCH_SH, "fetch", join(dir, "shot.png")], { encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-  const fetched = parseFetch(r.stdout);
-  assert.equal(fetched.size, png.length);
-  assert.ok(fetched.stamp);
-  assert.deepEqual(Buffer.from(decodeBase64(fetched.base64)), png);
-  assert.deepEqual(imageInfo(decodeBase64(fetched.base64)), { format: "PNG", width: 640, height: 360 });
-  assert.equal(spawnSync("sh", ["-c", FETCH_SH, "fetch", join(dir, "missing.png")]).status, 3);
-
-  const gif = Uint8Array.from([...Buffer.from("GIF89a"), 0x20, 0x01, 0x10, 0x00]);
-  assert.deepEqual(imageInfo(gif), { format: "GIF", width: 288, height: 16 });
-  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0x01, 0xe0, 0x02, 0x80, 3, 0, 0, 0]);
-  assert.deepEqual(imageInfo(jpeg), { format: "JPEG", width: 640, height: 480 });
-  const webp = new Uint8Array(30);
-  webp.set(Buffer.from("RIFF"), 0);
-  webp.set(Buffer.from("WEBPVP8X"), 8);
-  webp.set([99, 0, 0, 49, 0, 0], 24);
-  assert.deepEqual(imageInfo(webp), { format: "WebP", width: 100, height: 50 });
-  assert.deepEqual(svgInfo(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">')), {
-    format: "SVG",
-    width: 24,
-    height: 12,
+  test.before(() => {
+    dir = mkdtempSync(join(tmpdir(), "files-plus-preview-"));
+    const r = spawnSync("python3", ["-I", "-c", FIXTURES, dir], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
   });
-  assert.equal(imageInfo(Uint8Array.from([1, 2, 3])), null);
-});
+  test.after(() => rmSync(dir, { recursive: true, force: true }));
 
-test("base64 decoding ignores line breaks and padding", () => {
+  void test("archives list their entries; compressed text shows its start", () => {
+    const zip = inspect("a.zip", inspectHint("zip")).markdown;
+    assert.match(zip, /ZIP archive.*2 entries/);
+    assert.match(zip, /\| src\/main.py \| 9 B \|/);
+    assert.match(inspect("a.tar.gz", inspectHint("gz")).markdown, /tar archive[\s\S]*dir\/hello.txt/);
+    assert.match(inspect("notes.txt.gz", inspectHint("gz")).markdown, /compressed notes/);
+  });
+
+  void test("Office and OpenDocument files become readable Markdown", () => {
+    assert.match(inspect("doc.docx", "zip").markdown, /## Report\n\nHello world/);
+    const book = inspect("book.xlsx", "zip").markdown;
+    assert.match(book, /sheets: Data/);
+    assert.match(book, /\| name \| score \|\n\|---\|---\|\n\| ann \| 42 \|/);
+    assert.match(inspect("deck.pptx", "zip").markdown, /2 slides\n\n## Slide 1\n\nFirst\n\n## Slide 2\n\nSecond/);
+    assert.match(inspect("text.odt", "zip").markdown, /## Title\n\nBody/);
+  });
+
+  void test("databases, notebooks and delimited text render as tables and cells", () => {
+    const db = inspect("app.db", "sqlite").markdown;
+    assert.match(db, /## users/);
+    assert.match(db, /\| 1 \| ann \| <2 bytes> \|/);
+    const nb = inspect("nb.ipynb", "notebook").markdown;
+    assert.match(nb, /# Notebook/);
+    assert.match(nb, /```python\nprint\('x'\)\n```\n\n```\nx\n```/);
+    assert.match(inspect("data.csv", "csv").markdown, /\| name \| city \|\n\|---\|---\|\n\| ann \| Tokyo \|\n\| bob\\\|x \| Osaka \|/);
+    assert.match(inspect("data.tsv", "tsv").markdown, /\| a \| b \|/);
+  });
+
+  void test("PDFs report pages, title and text; fonts their names; binaries a hex dump", () => {
+    const pdf = inspect("doc.pdf", "pdf");
+    assert.match(pdf.markdown, /\*\*PDF\*\* · 1 page · .* · My Paper/);
+    assert.match(pdf.markdown, /Hello PDF\nSec ond/);
+    const font = inspect("font.ttf", "font").markdown;
+    assert.match(font, /TrueType font/);
+    assert.match(font, /\*\*Family:\*\* Test Sans/);
+    assert.match(font, /\*\*Glyphs:\*\* 321/);
+    const bin = inspect("program.bin", "auto").markdown;
+    assert.match(bin, /\*\*ELF executable\*\*/);
+    assert.match(bin, /00000000  7f 45 4c 46/);
+  });
+
+  void test("media shows streams through ffprobe, or says how to get them", () => {
+    const media = inspect("tone.wav", "media").markdown;
+    assert.match(media, /WAV|Install ffmpeg/);
+  });
+
+  void test("images cross exec as base64 with a stamp, and their headers give size and format", () => {
+    const png = Buffer.from("89504e470d0a1a0a0000000d49484452000002800000016808060000000000", "hex");
+    writeFileSync(join(dir, "shot.png"), png);
+    const r = spawnSync("sh", ["-c", FETCH_SH, "fetch", join(dir, "shot.png")], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const fetched = parseFetch(r.stdout);
+    assert.equal(fetched.size, png.length);
+    assert.ok(fetched.stamp);
+    assert.deepEqual(Buffer.from(decodeBase64(fetched.base64)), png);
+    assert.deepEqual(imageInfo(decodeBase64(fetched.base64)), { format: "PNG", width: 640, height: 360 });
+    assert.equal(spawnSync("sh", ["-c", FETCH_SH, "fetch", join(dir, "missing.png")]).status, 3);
+
+    const gif = Uint8Array.from([...Buffer.from("GIF89a"), 0x20, 0x01, 0x10, 0x00]);
+    assert.deepEqual(imageInfo(gif), { format: "GIF", width: 288, height: 16 });
+    const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0x01, 0xe0, 0x02, 0x80, 3, 0, 0, 0]);
+    assert.deepEqual(imageInfo(jpeg), { format: "JPEG", width: 640, height: 480 });
+    const webp = new Uint8Array(30);
+    webp.set(Buffer.from("RIFF"), 0);
+    webp.set(Buffer.from("WEBPVP8X"), 8);
+    webp.set([99, 0, 0, 49, 0, 0], 24);
+    assert.deepEqual(imageInfo(webp), { format: "WebP", width: 100, height: 50 });
+    assert.deepEqual(svgInfo(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">')), {
+      format: "SVG",
+      width: 24,
+      height: 12,
+    });
+    assert.equal(imageInfo(Uint8Array.from([1, 2, 3])), null);
+  });
+});
+await test("base64 decoding ignores line breaks and padding", () => {
   const bytes = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 37) % 256));
   const wrapped = bytes.toString("base64").replace(/.{76}/g, "$&\n");
   assert.deepEqual(Buffer.from(decodeBase64(wrapped)), bytes);
   for (const n of [0, 1, 2, 3]) assert.deepEqual(Buffer.from(decodeBase64(bytes.subarray(0, n).toString("base64"))), bytes.subarray(0, n));
 });
 
-test("images fit their box: raster images never grow, vectors fill it", () => {
+await test("images fit their box: raster images never grow, vectors fill it", () => {
   assert.deepEqual(fitSize({ width: 2000, height: 1000 }, { width: 400, height: 400 }), { width: 400, height: 200 });
   assert.deepEqual(fitSize({ width: 100, height: 50 }, { width: 400, height: 400 }), { width: 100, height: 50 });
   assert.deepEqual(fitSize({ width: 24, height: 24 }, { width: 300, height: 200 }, true), { width: 200, height: 200 });
@@ -177,8 +181,8 @@ test("images fit their box: raster images never grow, vectors fill it", () => {
   assert.equal(fitSize({ width: 10, height: 10 }, null), null);
 });
 
-test("every file previews somewhere, and code uses a syntax Herdr's highlighter has", () => {
-  const kind = (name) => previewKind(name).kind;
+await test("every file previews somewhere, and code uses a syntax Herdr's highlighter has", () => {
+  const kind = (name: string) => previewKind(name).kind;
   for (const name of ["a.png", "b.JPG", "c.webp", "d.ico"]) assert.equal(kind(name), "image");
   assert.equal(kind("logo.svg"), "svg");
   assert.equal(kind("README.md"), "markdown");
@@ -201,12 +205,12 @@ test("every file previews somewhere, and code uses a syntax Herdr's highlighter 
     ["notes", "txt"],
     ["Gemfile", "rb"],
     ["tsconfig.json", "json"],
-  ]) {
+  ] as const) {
     assert.equal(languageFor(name), language, name);
   }
 });
 
-test("the preview program parses as Python", () => {
+await test("the preview program parses as Python", () => {
   const r = spawnSync("python3", ["-I", "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { input: INSPECT_PY, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
 });

@@ -22,7 +22,7 @@ src/mods/<name>/
     link.ts       Optional terminal link handler (exports handleLink)
     mod.json      Placement, size, focusable, link_handlers
   layouts/        Optional companion layout (<name>.json)
-  tests/          The mod's Node (*.test.mjs) and Python tests
+  tests/          The mod's Node (*.test.ts, legacy *.test.mjs) and Python tests
   RECIPE.md       Brief to rebuild the mod from scratch (for sharing)
   preview.png     Screenshot captured with `herdr-app shot`
   keys.json       Optional keybindings to merge manually

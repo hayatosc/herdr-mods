@@ -48,7 +48,7 @@ export function parseGrep(out: string, limit = 200) {
 }
 
 /** The commits a pick spans: base (the older one's parent, or null for a root) and the newer tip. */
-export function commitRange(log: ReturnType<typeof parseLog>, from: string, to: string) {
+export function commitRange(log: readonly { hash: string; short: string }[], from: string, to: string) {
   const a = log.findIndex((c) => c.hash === from),
     b = log.findIndex((c) => c.hash === to);
   if (a < 0 || b < 0) return null;

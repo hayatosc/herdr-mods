@@ -9,17 +9,19 @@ import { iconFor } from "../mods/files-plus/icons.ts";
 
 const MOD = new URL("../mods/files-plus/", import.meta.url).pathname;
 
-function list(root, rels) {
+function list(root: string, rels: string[]) {
   const r = spawnSync("sh", ["-c", LIST_SH, "files", root, ...rels], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   return parseListing(r.stdout, rels);
 }
 
-function names(listing, rel) {
-  return sortEntries(listing.folders.get(rel)).map((e) => (e.dir ? e.name + "/" : e.name));
+function names(listing: ReturnType<typeof list>, rel: string) {
+  const entries = listing.folders.get(rel);
+  assert.ok(entries);
+  return sortEntries(entries).map((e) => (e.dir ? e.name + "/" : e.name));
 }
 
-test("one shell lists every requested folder and asks Git which entries are ignored", () => {
+await test("one shell lists every requested folder and asks Git which entries are ignored", () => {
   const root = mkdtempSync(join(tmpdir(), "files-plus-"));
   try {
     assert.equal(spawnSync("git", ["init", "-q", root]).status, 0);
@@ -44,7 +46,7 @@ test("one shell lists every requested folder and asks Git which entries are igno
   }
 });
 
-test("outside a repository there is no top and nothing is ignored; a missing root is reported", () => {
+await test("outside a repository there is no top and nothing is ignored; a missing root is reported", () => {
   const root = mkdtempSync(join(tmpdir(), "files-plus-plain-"));
   try {
     writeFileSync(join(root, "notes.txt"), "");
@@ -58,13 +60,13 @@ test("outside a repository there is no top and nothing is ignored; a missing roo
   }
 });
 
-test("parentOf names the folder a relative path is listed in", () => {
+await test("parentOf names the folder a relative path is listed in", () => {
   assert.equal(parentOf("a.txt"), "");
   assert.equal(parentOf("src/lib/a.txt"), "src/lib");
 });
 
-test("file and folder icons follow Material Icon Theme's names, extensions and light variants", () => {
-  const icon = (name, options) => iconFor(name, options).replace("mods/files-plus/material/", "");
+await test("file and folder icons follow Material Icon Theme's names, extensions and light variants", () => {
+  const icon = (name: string, options?: Parameters<typeof iconFor>[1]) => iconFor(name, options).replace("mods/files-plus/material/", "");
   assert.equal(icon("package.json"), "nodejs.svg");
   assert.equal(icon("Dockerfile"), "docker.svg");
   assert.equal(icon("main.ts"), "typescript.svg");
@@ -76,7 +78,7 @@ test("file and folder icons follow Material Icon Theme's names, extensions and l
   assert.equal(icon("src", { dir: true }), "folder-src.svg");
   assert.equal(icon("src", { dir: true, open: true }), "folder-src-open.svg");
   assert.equal(icon("whatever", { dir: true }), "folder.svg");
-  for (const [name, options] of [["package.json"], ["main.rs"], [".github", { dir: true, open: true }], ["x.zzz"]]) {
+  for (const [name, options] of [["package.json"], ["main.rs"], [".github", { dir: true, open: true }], ["x.zzz"]] as const) {
     for (const dark of [true, false]) {
       const path = iconFor(name, { ...options, dark });
       assert.ok(existsSync(join(MOD, path.replace("mods/files-plus/", ""))), `${path} is vendored`);
@@ -84,7 +86,7 @@ test("file and folder icons follow Material Icon Theme's names, extensions and l
   }
 });
 
-test("folders above a change show it, up to the repository root", () => {
+await test("folders above a change show it, up to the repository root", () => {
   const marks = {
     "/repo/src/a.js": "A",
     "/repo/src/lib/b.js": "M",

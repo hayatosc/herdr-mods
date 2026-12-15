@@ -36,7 +36,7 @@ index 1..2 100644
  twelve
 `;
 
-test("diffRows numbers both sides from hunk headers", () => {
+await test("diffRows numbers both sides from hunk headers", () => {
   const rows = diffRows(DIFF);
   assert.deepEqual(
     rows.map((r) => [r.kind, r.old, r.new]),
@@ -56,13 +56,13 @@ test("diffRows numbers both sides from hunk headers", () => {
   assert.deepEqual(hunkStarts(rows), [0, 6]);
 });
 
-test("splitRows pairs removals with the additions after them", () => {
+await test("splitRows pairs removals with the additions after them", () => {
   const pairs = splitRows(diffRows(DIFF));
   const shape = pairs.map((p) => (p.hunk ? "@" : `${p.left?.kind ?? "_"}${p.right?.kind ?? "_"}`));
   assert.deepEqual(shape, ["@", "  ", "-+", "-_", "  ", "@", "  ", "_+", "  "]);
 });
 
-test("anchorFor prefers the new side and keeps the verbatim lines", () => {
+await test("anchorFor prefers the new side and keeps the verbatim lines", () => {
   const rows = diffRows(DIFF);
   assert.deepEqual(anchorFor(rows, 1, 4, "a.js"), {
     file: "a.js",
@@ -79,13 +79,16 @@ test("anchorFor prefers the new side and keeps the verbatim lines", () => {
     lines: "-two\n-three",
   });
   assert.equal(anchorFor(rows, 0, 0, "a.js"), null);
-  assert.deepEqual(anchorFor(rows, 1, 4, "a.js", "old").lines, " one\n-two\n-three");
+  assert.deepEqual(anchorFor(rows, 1, 4, "a.js", "old")?.lines, " one\n-two\n-three");
 });
 
-test("comments locate back to their row and format for the agent", () => {
+await test("comments locate back to their row and format for the agent", () => {
   const rows = diffRows(DIFF);
-  const added = { ...anchorFor(rows, 8, 8, "a.js"), text: "why?\n\n  " };
-  const removed = { ...anchorFor(rows, 2, 3, "a.js"), text: "keep this" };
+  const add = anchorFor(rows, 8, 8, "a.js"),
+    del = anchorFor(rows, 2, 3, "a.js");
+  assert.ok(add && del);
+  const added = { ...add, text: "why?\n\n  " };
+  const removed = { ...del, text: "keep this" };
   assert.equal(rowOfComment(rows, added), 8);
   assert.equal(rowOfComment(rows, removed), 3);
   assert.equal(location(removed), "a.js:2-3 (removed)");
@@ -95,7 +98,7 @@ test("comments locate back to their row and format for the agent", () => {
   );
 });
 
-test("git output parsers", () => {
+await test("git output parsers", () => {
   assert.deepEqual(parseNumstat("3\t1\ta b.js\0-\t-\timg.png\0"), {
     "a b.js": { add: 3, del: 1, binary: false },
     "img.png": { add: 0, del: 0, binary: true },
@@ -106,7 +109,7 @@ test("git output parsers", () => {
   ]);
 });
 
-test("turn and path helpers", () => {
+await test("turn and path helpers", () => {
   assert.equal(foldStatuses(["idle", "done"]), "resting");
   assert.equal(foldStatuses(["blocked", "idle"]), "neither");
   assert.equal(foldStatuses(["blocked", "working"]), "working");
@@ -117,11 +120,12 @@ test("turn and path helpers", () => {
   assert.ok(worktreeChange("/r/app", "/r/app/src/x.js"));
 });
 
-test("the snapshot script includes untracked files and leaves the index alone", (t) => {
+await test("the snapshot script includes untracked files and leaves the index alone", (t) => {
   if (spawnSync("git", ["--version"]).status !== 0) return t.skip("git missing");
   const dir = mkdtempSync(join(tmpdir(), "review-test-"));
   try {
-    const git = (...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir, encoding: "utf8" });
+    const git = (...args: string[]) =>
+      spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir, encoding: "utf8" });
     git("init", "-q");
     writeFileSync(join(dir, "a.txt"), "a\n");
     git("add", "a.txt");
