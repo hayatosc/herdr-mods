@@ -614,3 +614,101 @@ await test("a shown transcript follows its feed in order, restarts it on a broke
   assert.equal(feeds.length, 2);
   for (const feed of feeds) feed.end();
 });
+
+await test("a feed entry that arrives while a forced read is in flight cannot discard that read", async () => {
+  const target = { address: "lab/t1", app: "claude", status: "working", processId: 42, cwd: "/repo" };
+  const files = new Map();
+  let releaseHead: (value: string | null) => void = () => {};
+  let holdHead = false;
+  const readTextFile = (path: string) => {
+    if (holdHead && path.endsWith(".head")) return new Promise<string | null>((resolve) => (releaseHead = resolve));
+    return Promise.resolve(files.get(path) ?? null);
+  };
+  const { conv, sync, tasks } = harness(target, { readTextFile });
+  const sleeps: (() => void)[] = [];
+  const cx = { spawn: (fn: Task) => tasks.push(fn(cx)), notify() {}, sleep: () => new Promise<void>((resolve) => sleeps.push(resolve)) };
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  let releaseForce: (value: unknown) => void = () => {};
+  const forceRead = new Promise((resolve) => {
+    releaseForce = resolve;
+  });
+  const feeds: { payload: Payload; end: () => void }[] = [];
+  const fixture: Host = {
+    exec: python((payload) => {
+      if (payload.feed) return new Promise((resolve) => feeds.push({ payload, end: () => resolve({ ok: true, feedEnded: true }) }));
+      if (payload.prevRev === null && conv.session) return forceRead;
+      return {
+        ok: true,
+        sessionId: "s",
+        sessionPath: "/s.jsonl",
+        rev: "r1",
+        messages: [reply("a", "Hi")],
+        watchSig: "sig-1",
+        watchPaths: ["/s.jsonl"],
+        stateDir: "/home/u/.state",
+      };
+    }),
+  };
+  Object.assign(globalThis, { fixture });
+  sync.requestRead(conv, cx);
+  await settle();
+  assert.equal(feeds.length, 1);
+  assert.equal(sleeps.length, 1);
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["a"],
+  );
+
+  // The next head read is already in flight when the forced reload starts.
+  holdHead = true;
+  required(sleeps.shift())();
+  await settle();
+  sync.requestRead(conv, cx, true);
+  await settle();
+  const { id, key } = required(required(feeds[0]).payload.feed);
+  const staleHead = JSON.stringify({
+    id,
+    seq: 1,
+    entries: [
+      {
+        seq: 1,
+        prevRev: "r1",
+        result: { ok: true, delta: true, sessionId: "s", rev: "r2", dropHead: 0, keepCount: 1, messages: [reply("stale", "Old")] },
+      },
+    ],
+  });
+  files.set(`${conv.stateDir}/feed-${key}.head`, staleHead);
+  holdHead = false;
+  releaseHead(staleHead);
+  await settle();
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["a"],
+    "the feed entry waits for the forced read instead of taking its place",
+  );
+  releaseForce({
+    ok: true,
+    sessionId: "s",
+    sessionPath: "/s.jsonl",
+    rev: "r9",
+    messages: [reply("fresh", "Reloaded")],
+    watchSig: "sig-1",
+    watchPaths: ["/s.jsonl"],
+    stateDir: "/home/u/.state",
+  });
+  await settle();
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["fresh"],
+  );
+  required(feeds[0]).end();
+  while (sleeps.length) required(sleeps.shift())();
+  await settle();
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["fresh"],
+    "the same feed entry does not replace the forced read once it lands",
+  );
+});
