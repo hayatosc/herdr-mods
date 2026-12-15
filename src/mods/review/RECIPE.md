@@ -12,7 +12,6 @@ or ranges and send every comment to the agent in one message.
 
 ```sh
 mise run deploy review
-mise run check review
 ```
 
 The mod has no place of its own (`"place": "none"`). Open it from the command

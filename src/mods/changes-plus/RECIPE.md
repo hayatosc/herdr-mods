@@ -7,8 +7,8 @@ files with a commit box. Clicking a file opens it in the
 ## Install and use
 
 ```sh
-mise run deploy changes-plus review
-mise run check changes-plus
+mise run deploy changes-plus
+mise run deploy review
 ```
 
 The mod has no place of its own (`"place": "none"`). The Agent Chat layout

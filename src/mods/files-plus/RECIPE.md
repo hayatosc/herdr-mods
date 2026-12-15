@@ -8,7 +8,6 @@ entries and path actions.
 
 ```sh
 mise run deploy files-plus
-mise run check files-plus
 ```
 
 The mod has no place of its own (`"place": "none"`). The Agent Chat layout

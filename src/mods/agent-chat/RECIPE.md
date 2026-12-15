@@ -8,7 +8,7 @@ From the repository root:
 
 ```sh
 mise run install-layout agent-chat
-mise run check agent-chat
+mise run deploy review
 ```
 
 In Herdr's command palette, choose **Agent Chat: Switch to Chat layout**. Shells and other terminal programs keep their native view and keyboard input. Selecting a running agent opens its conversation. Use **Terminal** to keep that agent in its terminal view, and **Chat** to switch back.
