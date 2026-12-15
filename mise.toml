@@ -5,13 +5,49 @@ uv = "0.13.10"
 shellcheck = "0.11.0"
 watchexec = "2.8.0"
 
-[tasks.lint]
-description = "Run Ruff, ShellCheck and type-aware Oxlint"
-depends = ["typecheck"]
+[tasks.format]
+run = [
+  'node_modules/.bin/oxfmt --write "{src,scripts,templates}/**/*.{ts,js,mjs}"',
+  'uv run --locked ruff format src scripts',
+]
+
+[tasks.style]
+run = [
+  'node_modules/.bin/oxfmt --check "{src,scripts,templates}/**/*.{ts,js,mjs}"',
+  'uv run --locked ruff format --check src scripts',
+]
+
+[tasks.static]
+description = "Run portable lint and mod contract checks"
 run = [
   "uv run --locked ruff check",
   "shellcheck -x mise-tasks/* scripts/*.sh",
   "node_modules/.bin/oxlint --deny-warnings src scripts templates",
+  "node scripts/contracts.ts",
+  "node_modules/.bin/knip",
+]
+
+[tasks.lint]
+depends = ["typecheck"]
+run = "mise run static"
+
+[tasks.ci]
+description = "Verify without an installed Herdr app"
+run = [
+  "mise run style",
+  "uv run --locked ty check",
+  "node_modules/.bin/tsrs -p scripts",
+  "node_modules/.bin/tsrs -p tsconfig.portable.json",
+  "mise run static",
+  "mise run test",
+]
+
+[tasks.verify]
+description = "Verify against the installed Herdr API without deploying"
+run = [
+  "mise run style",
+  "mise run lint",
+  "mise run test",
 ]
 
 [tasks.test]

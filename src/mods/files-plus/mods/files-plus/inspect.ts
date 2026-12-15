@@ -1,10 +1,3 @@
-// sh picks a Python 3 and passes INSPECT_PY as $0.
-export const RUN_PY_SH = `for p in /usr/bin/python3 python3 python; do
-  if command -v "$p" >/dev/null 2>&1; then exec "$p" -I -B -X utf8 -c "$0" "$@"; fi
-done
-echo "Python 3 is not installed on this machine" >&2
-exit 127`;
-
 const RICH = new Map(Object.entries({
   pdf: "pdf",
   zip: "zip", jar: "zip", war: "zip", ear: "zip", whl: "zip", apk: "zip", aab: "zip", epub: "zip", nupkg: "zip",

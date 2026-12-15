@@ -1,0 +1,18 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: jdx/mise-action@v3
+      - uses: pnpm/action-setup@v5
+      - run: mise exec -- pnpm install --frozen-lockfile
+      - run: mise run ci
+      - run: git diff --exit-code

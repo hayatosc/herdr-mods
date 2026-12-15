@@ -4,6 +4,7 @@
   "plugins": ["typescript", "oxc"],
   "categories": { "correctness": "off" },
   "rules": {
+    "no-unused-vars": ["error", {"args": "none"}],
     "no-dupe-keys": "error",
     "no-dupe-class-members": "error",
     "no-duplicate-case": "error",

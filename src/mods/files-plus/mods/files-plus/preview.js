@@ -1,9 +1,9 @@
 // What a file previews as, and the byte work behind image previews. No herdr imports, so tests can run it.
 import { inspectHint } from "./inspect.ts";
 
-export const RASTER = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff"]);
+const RASTER = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff"]);
 const MARKDOWN = new Set(["md", "markdown", "mdx", "mdown", "rmd", "qmd"]);
-export const IMAGE_LIMIT = 16 * 1024 * 1024;
+const IMAGE_LIMIT = 16 * 1024 * 1024;
 
 export const extensionOf = (name) => {
   const base = name.slice(name.lastIndexOf("/") + 1);

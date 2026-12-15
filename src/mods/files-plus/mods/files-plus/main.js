@@ -5,6 +5,7 @@ import { v_flex, h_flex, Editor, EditorState, TextView, Scrollbar, v_virtual_lis
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, shared, setShared, terminals, appHome, checking } from "herdr";
 import * as fs from "fs/promises";
 import { LIST_SH, PER_FOLDER, folderMarks, parseListing, parentOf, sortEntries } from "./listing.ts";
+import {paneFolder} from '../../../../shared/pane.ts';
 import { iconFor } from "./icons.js";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 import { languageFor, wantsBat } from "./languages.js";
@@ -68,7 +69,7 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
 function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const shown = pane?.mod ? shared(PANE_FOLDERS)?.[pane.pane] : null;
+  const shown = pane?.mod ? paneFolder(shared(PANE_FOLDERS),pane.pane) : null;
   if (shown?.cwd) return { cwd: shown.cwd, on: shown.on ?? null, space: space?.id };
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };

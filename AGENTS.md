@@ -36,6 +36,8 @@ src/mods/<name>/
 
 ## Standard Workflow
 
+Write new logic in TypeScript. Move legacy logic into typed modules incrementally, with focused tests. Run `mise run format` and `mise run verify` before pushing. CI runs the portable subset via `mise run ci`; it does not replace the installed runtime check.
+
 1. **Scaffold**: `mise run new <name>` creates `src/mods/<name>/mods/<name>/` from `templates/` and deploys it.
 2. **Develop**: Edit `main.ts` (or existing `main.js`) and `mod.json`. Run `mise run typecheck` to refresh local API declarations and check TS with tsrs. Run `mise run dev` in a terminal to auto-deploy on every save.
 3. **Test**: `mise run test` runs the Node and Python test suites with the versions pinned in `mise.toml`; the Python suite uses `uv run` in the project `.venv`.

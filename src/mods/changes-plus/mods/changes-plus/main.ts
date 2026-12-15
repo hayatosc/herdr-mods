@@ -1,5 +1,8 @@
 // The uncommitted changes of the focused pane's repository with a commit box. A file opens
 // in the review mod. Started from Herdr's shipped `changes` mod.
+import {paneFolder} from '../../../../shared/pane.ts';
+import {changes} from './status.ts';
+import type {FileChange} from './status.ts';
 import type { Context, Task } from "gpui-kit";
 import type { ExecResult } from "herdr";
 import { View, div } from "gpui-kit";
@@ -18,8 +21,6 @@ type Scan = { task?: Task; started?: number; pollAt?: number; watchAt?: number; 
 type Request = { after: number; visiting: boolean; urgent: boolean; allowInactive: boolean };
 type Watch = { root: string; pending?: ReturnType<typeof watchFolder> };
 type Visit = { key: string; on: Machine; dirtyAt: number; pollAt: number; watchAt: number; lastStatus?: number; catchUp: boolean; watch?: Watch | null };
-type Stat = { add: number; del: number; binary?: boolean };
-type FileChange = Stat & { path: string; fresh: boolean; status: "A" | "D" | "M" | "U" };
 const slot = Symbol.for("herdr.repoStatus.v2");
 const registry: typeof globalThis & { [slot]?: Map<string, Scan> } = globalThis;
 const scans = registry[slot] ??= new Map<string, Scan>();
@@ -64,13 +65,6 @@ async function repoStatus(root: string, on: Machine, { after, visiting, urgent, 
     return { ...scan, started: scan.started, watchAt: scan.watchAt, pollAt: scan.pollAt };
   }
   return null;
-}
-
-function paneFolder(folders: unknown, id: string | number) {
-  if (!folders || typeof folders !== "object") return null;
-  const item: unknown = Reflect.get(folders, id);
-  if (!item || typeof item !== "object" || !("cwd" in item) || typeof item.cwd !== "string") return null;
-  return { cwd: item.cwd, on: "on" in item && typeof item.on === "string" ? item.on : null };
 }
 
 function location() {
@@ -224,25 +218,8 @@ export default class Changes extends View {
         const entries = status.stdout.split("\0").filter(Boolean), shown = entries.slice(0, 1000);
         const tracked = shown.some(entry => !entry.startsWith("??"));
         const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
-        const stats: Record<string, Stat> = {};
         const results = !tracked ? [] : hasHead ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])] : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
-        for (const result of results) {
-          if (result.code !== 0) throw new Error(result.stderr);
-          for (const entry of result.stdout.split("\0")) {
-            const [a, d, ...parts] = entry.split("\t");
-            if (!parts.length) continue;
-            const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
-            stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
-          }
-        }
-        const files: FileChange[] = [];
-        for (const entry of shown) {
-          const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
-          const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
-          const s = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
-          const stat = stats[path] ?? { add: 0, del: 0 };
-          files.push({ path, status: s, fresh, ...stat });
-        }
+        const files=changes(shown,results);
         if (!this.current(context)) return;
         this.root = root; this.on = on; this.files = files; this.limited = entries.length > 1000; this.error = null;
       } catch (e) { if (this.current(context)) this.error = String(e); }

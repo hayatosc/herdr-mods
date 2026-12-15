@@ -119,7 +119,7 @@ export class ConversationStore {
 }
 
 /** Converts parsed PTY turns into the block shape session transcripts use. */
-export function terminalMessagesToBlocks(parsed) {
+function terminalMessagesToBlocks(parsed) {
   return (parsed ?? []).map(m => {
     if (m.role === "user") return { id: m.id, role: "user", text: m.text, attachments: 0 };
     const blocks = [];

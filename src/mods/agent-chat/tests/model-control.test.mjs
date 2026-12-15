@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { loadNativeView, seed, setEntry } from "./native-view.mjs";
+import { loadNativeView, setEntry } from "./native-view.mjs";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 import test from "node:test";
 

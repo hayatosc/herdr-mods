@@ -10,7 +10,7 @@ const runPython = pythonHelper("sessions", SESSION_EXTRACTOR_PY, 8000);
 // Herdr transports the request as a single command-line argument. Never pass
 // the full screen: 32 normalized fragments of at most 80 UTF-16 units leave
 // room for metadata even after JSON quoting on Windows.
-export function piScreenSamples(text, opts = {}) {
+function piScreenSamples(text, opts = {}) {
   const normalize = line => line.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").slice(0, 80)
     .replace(/[\uD800-\uDBFF]$/, "");
   const unique = new Set();

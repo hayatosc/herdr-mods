@@ -7,5 +7,6 @@ cd "$REPO_ROOT"
 uv run --locked ty check
 mkdir -p .herdr-types
 cp "$APP_HOME"/{herdr,gpui-kit}.d.ts .herdr-types/
+node scripts/api.ts
 node_modules/.bin/tsrs --noEmit
 node_modules/.bin/tsrs -p scripts

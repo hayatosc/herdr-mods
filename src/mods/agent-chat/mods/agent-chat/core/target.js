@@ -141,7 +141,7 @@ export function findNode(node, id) {
   return null;
 }
 
-export function cleanTitle(raw) {
+function cleanTitle(raw) {
   return (raw ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 }
 

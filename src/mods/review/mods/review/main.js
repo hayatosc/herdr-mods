@@ -6,12 +6,13 @@ import {
   agents, checking, focused, hc, nextCommand, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder, window,
 } from "herdr";
 import {
-  EMPTY_TREE, MAX_ROWS, anchorFor, diffRows, displayColumns, foldStatuses, formatReview, hunkStarts, lineOf, location,
-  rowOfComment, splitRows, untab, within, worktreeChange, wrapPoints,
+  EMPTY_TREE, anchorFor, diffRows, displayColumns, foldStatuses, formatReview, hunkStarts, lineOf, location,
+  rowOfComment, splitRows, within, worktreeChange, wrapPoints,
 } from "./diff.js";
 import { languageOf, sliceSpans, tokenize } from "./highlight.js";
 import { checksSummary, commitRange, templateArgv } from "./parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.ts";
+import {ago,contentRows} from './content.ts';
 import { Repo } from "./git.js";
 import { iconFor } from "./icons.js";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
@@ -92,23 +93,6 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const agentLabel = (a) => a.pane_name || a.program?.name || a.title || a.address;
 const isMarkdown = (path) => /\.(md|markdown|mdx)$/i.test(path ?? "");
 const byPlace = (a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start;
-
-function ago(iso) {
-  const t = Date.parse(iso);
-  if (!t) return "";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  for (const [n, unit] of [[86400 * 365, "y"], [86400 * 30, "mo"], [86400, "d"], [3600, "h"], [60, "m"]]) {
-    if (s >= n) return `${Math.floor(s / n)}${unit} ago`;
-  }
-  return "just now";
-}
-
-function contentRows(text) {
-  const lines = text.replace(/\n$/, "").split("\n");
-  const rows = lines.slice(0, MAX_ROWS).map((line, i) => ({ kind: " ", old: i + 1, new: i + 1, text: untab(line) || " ", raw: " " + line }));
-  if (lines.length > MAX_ROWS) rows.push({ kind: "", text: `… file truncated at ${MAX_ROWS} lines`, raw: "" });
-  return rows;
-}
 
 export default class Review extends View {
   init(_props, cx) {

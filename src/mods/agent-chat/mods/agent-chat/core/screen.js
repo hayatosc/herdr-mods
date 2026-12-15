@@ -7,12 +7,12 @@
 const ROWS_PER_CALL = 128;
 
 export const HISTORY_LINES = 400;
-export const REVALIDATE_MS = 3000;
+const REVALIDATE_MS = 3000;
 // Consecutive mismatches against hc read before a view is distrusted; one can be a race with new output.
 const DISTRUST_AFTER = 2;
 const DISTRUST_MS = 30000;
 
-export function hcReadText(stdout) {
+function hcReadText(stdout) {
   try {
     const text = JSON.parse(stdout)?.text;
     if (typeof text === "string") return text;
@@ -23,7 +23,7 @@ export function hcReadText(stdout) {
 }
 
 /** Both sources compare equal once trailing blanks are gone. */
-export function normalizeScreen(text) {
+function normalizeScreen(text) {
   const lines = String(text ?? "").split("\n").map(line => line.replace(/\s+$/u, ""));
   while (lines.length && !lines.at(-1)) lines.pop();
   return lines.join("\n");

@@ -36,7 +36,7 @@ import {
   CHAT_KEY, MENTION_KEY, checkedAttachmentPath, localAttachmentPath, matchingFiles, panelMention, parseFileMention, projectFiles,
 } from "./chat/files.js";
 import { ComposerState } from "./chat/composer-state.js";
-import { parseTerminalOutput, terminalResetBaseline } from "./screen/terminal-parser.js";
+import { terminalResetBaseline } from "./screen/terminal-parser.js";
 import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.js";
 import { foregroundProgram } from "./agents/agent-detect.js";
 import { icon, programIcon, actionButton, chatButton } from "./ui.js";
@@ -46,11 +46,12 @@ import { LivePartView } from "./ui/live-part-view.js";
 import { RADIUS, TEXT } from "../../../../shared/look.ts";
 import {
   cachedUserMarkdown, assistantCopyText, hasAnswerField, summarizeActivities, messageViewKey, planStartsOpen,
-  SPIN, READ_LINES, STATUS_LABEL,
+  SPIN, STATUS_LABEL,
 } from "./chat/chat-helpers.js";
 import { findNode, machineOf, targetDisplayName } from "./core/target.js";
 import { controlEpoch, pendingBlockedRequest } from "./core/sync.js";
-import { hcReadText, readView } from "./core/screen.js";
+import {nearBottom,scrollWheel} from './chat/scroll.ts';
+import { readView } from "./core/screen.js";
 
 const MENU_KEYS = {
   up: "previous", "ctrl-p": "previous",
@@ -432,12 +433,7 @@ export default class AgentChat extends View {
   }
 
   isNearBottom() {
-    const scroll = this.scroll;
-    const off = scroll.offset();
-    const vp = scroll.viewport_size();
-    const cs = scroll.content_size();
-    if (!vp.height || !cs.height) return true;
-    return off.y + vp.height >= cs.height - 32;
+    return nearBottom(this.scroll);
   }
 
   scrollToBottomNow(addr = this.currentAddress) {
@@ -512,21 +508,7 @@ export default class AgentChat extends View {
   }
 
   handleScrollWheel(e, cx) {
-    const wasFollowing = this.stickToBottom;
-    const dy = e?.delta_lines?.y ?? e?.delta?.y ?? 0;
-    if (dy) {
-      this.restorePosition = null;
-      this.scrollSettleGen++;
-    }
-    if (dy > 0) {
-      // Scrolling up detaches auto-follow so older messages stay readable.
-      this.stickToBottom = false;
-      this.pendingScrollBottom = false;
-      this.scrollLockUntil = 0;
-    } else if (dy < 0 && this.isNearBottom()) {
-      this.stickToBottom = true;
-    }
-    if (wasFollowing !== this.stickToBottom) cx.notify();
+    if (scrollWheel(this,e?.delta_lines?.y ?? e?.delta?.y ?? 0)) cx.notify();
   }
 
   isChatShown() {

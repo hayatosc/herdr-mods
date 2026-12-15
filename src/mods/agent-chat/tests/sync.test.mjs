@@ -168,7 +168,7 @@ test("a streaming Pi keeps its confirmed transcript while its log does not name 
 
 test("the attached view is the screen: it applies synchronously and only a changed view is parsed again", () => {
   const target = { address: "t1", app: "claude", status: "idle", processId: 42, rows: 2 };
-  const { conv, sync, changes, tasks, cx } = harness(target, { visible: () => false });
+  const { conv, sync, changes, cx } = harness(target, { visible: () => false });
   conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
   let rows = [["Ready", false], ["", false]];
   const reads = [];

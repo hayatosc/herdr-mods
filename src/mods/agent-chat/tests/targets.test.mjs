@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadNativeView, seed, setEntry } from "./native-view.mjs";
 import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
 
 const Chat = await loadNativeView(`
   export class View {}

@@ -9,5 +9,5 @@
     "erasableSyntaxOnly": true,
     "noEmit": true
   },
-  "include": ["bundle.ts"]
+  "include": ["*.ts"]
 }

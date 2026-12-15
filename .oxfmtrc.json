@@ -1,0 +1,4 @@
+{
+  "printWidth": 140,
+  "ignorePatterns": ["**/material-icons.js", "**/gpui-kit.d.ts", "**/jsconfig.json", "**/node_modules/**"]
+}

@@ -24,7 +24,6 @@ export function assistantCopyText(msg) {
 }
 
 export const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-export const READ_LINES = "400";
 
 export const STATUS_LABEL = {
   working: "Working",
