@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.quint/rust-evaluator-v0.8.0
           key: quint-rust-evaluator-v0.8.0
