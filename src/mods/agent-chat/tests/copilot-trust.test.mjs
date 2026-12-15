@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
-import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
+import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
 
 function trustScreen(folder = "/tmp/example work", selected = 0) {
   // GitHub Copilot CLI 1.0.117 as returned by hc read --lines 0.

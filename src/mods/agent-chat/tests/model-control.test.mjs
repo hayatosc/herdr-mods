@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { loadNativeView, setEntry } from "./native-view.mjs";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 import test from "node:test";
 
 // Exercise the native view's real init and nested header. Herdr's check
@@ -494,7 +494,7 @@ test("the composer stays visible while a native picker is open", (t) => {
 });
 
 test("escape reaches the picker card while its search field holds focus", async () => {
-  const source = await readFile(new URL("../mods/agent-chat/main.js", import.meta.url), "utf8");
+  const source = await readFile(new URL("../mods/agent-chat/main.ts", import.meta.url), "utf8");
   assert.match(source, /keystroke: "escape", action: "agent-chat-dismiss-picker", context: "AgentChatPicker > Input"/);
   assert.equal(source.match(/\.key_context\("AgentChatPicker"\)/g).length, 2);
   assert.equal(source.match(/\.on_action\("agent-chat-dismiss-picker"/g).length, 2);

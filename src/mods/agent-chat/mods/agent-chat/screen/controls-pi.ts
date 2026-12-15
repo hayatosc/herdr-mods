@@ -1,17 +1,18 @@
+import type { Choice, Dialog, MenuBuilder } from "./types.ts";
 // Native Pi 1.5 command dialogs share the editor's closing rule and footer.
 // Work within the current framed widget so text from a preceding turn cannot
 // turn into a button. Tree and fork also put a rule inside the widget.
 const rule = /^\s*[─━═▔-]{6,}\s*$/u;
 
-export function piCommandDialog(lines, end, modelMenu) {
-  if (!end || rule.test(lines[end - 1])) return null;
+export function piCommandDialog(lines: string[], end: number, modelMenu: MenuBuilder): Dialog | null {
+  if (!end || rule.test(lines[end - 1] ?? "")) return null;
   let start = end - 1;
-  while (start >= 0 && !rule.test(lines[start])) start--;
+  while (start >= 0 && !rule.test(lines[start] ?? "")) start--;
   if (start < 0) return null;
   const body = lines.slice(start + 1, end);
   const text = body.map((s) => s.trim());
-  const footer = text.at(-1);
-  const native = (title, privateFields = false) => ({
+  const footer = text.at(-1) ?? "";
+  const native = (title: string, privateFields = false) => ({
     start,
     privateFields,
     picker: { kind: privateFields ? "sign-in" : "terminal-only", title, lines: [], options: [], selectedOptionIdx: -1 },
@@ -29,14 +30,14 @@ export function piCommandDialog(lines, end, modelMenu) {
   if (/Enter to select.*cancel$/i.test(footer) && text.includes("Thinking Level")) {
     const editor = text.findIndex((s) => /^>(?: |$)/u.test(s));
     if (editor < 0) return native("Pi thinking level");
-    const options = [];
+    const options: Choice[] = [];
     const rows = body.slice(editor + 1, -1).filter((s) => s.trim());
-    const query = text[editor].replace(/^> ?/, "");
-    const empty = query && rows.length === 1 && rows[0].trim() === "No matching commands";
+    const query = (text[editor] ?? "").replace(/^> ?/, "");
+    const empty = query && rows.length === 1 && (rows[0] ?? "").trim() === "No matching commands";
     for (const line of empty ? [] : rows) {
       const match = /^\s*(→)?\s*(✓)?\s*(off|minimal|low|medium|high|xhigh|max)\s{2,}(.+)$/u.exec(line);
       if (!match) return native("Pi thinking level");
-      options.push({ text: match[3], description: match[4].trim(), selected: Boolean(match[1]), current: Boolean(match[2]) });
+      options.push({ text: match[3] ?? "", description: (match[4] ?? "").trim(), selected: Boolean(match[1]), current: Boolean(match[2]) });
     }
     if (!empty && options.filter((opt) => opt.selected).length !== 1) return native("Pi thinking level");
     const picker = modelMenu(

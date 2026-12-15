@@ -1,3 +1,4 @@
+import type { Choice, Dialog, MenuBuilder } from "./types.ts";
 // Grok Build 1.0 fullscreen TUI. Completion menus sit above the native
 // editor. A highlighted row and its editor must belong to the same frame.
 const closing = /^\s*╰─+\s+(.+?)\s+─+╯\s*$/u;
@@ -6,13 +7,13 @@ const opening = /^\s*╭─+(?:\s+.+?\s+─+)?╮\s*$/u;
 const rule = /^\s*─{5,}\s*$/u;
 const minimalFooter = /^\s*INSERT · (\S+) · ([\d.]+[kKmM]?\s*\/\s*[\d.]+[kKmM]?) \(\d+%\) · ctrl\+o transcript\s*$/u;
 
-function endOf(lines) {
+function endOf(lines: string[]) {
   let end = lines.length;
-  while (end && !lines[end - 1].trim()) end--;
+  while (end && !(lines[end - 1] ?? "").trim()) end--;
   return end;
 }
 
-function composer(lines, end) {
+function composer(lines: string[], end: number) {
   let bottom = end - 1;
   const last = lines[bottom]?.trim() ?? "";
   const welcome =
@@ -20,15 +21,15 @@ function composer(lines, end) {
     lines.some((line) => /│.*\bGrok Build\s+\d+\.\d+\.\d+\s+│\s*$/u.test(line)) &&
     lines.some((line) => /│.*\bResume session\s+ctrl\+r\s+│\s*$/u.test(line));
   if (shortcuts.test(last) || last === "Ctrl+x:shortcuts" || welcome) bottom--;
-  while (bottom > 0 && !lines[bottom].trim()) bottom--;
+  while (bottom > 0 && !(lines[bottom] ?? "").trim()) bottom--;
   const caption = closing.exec(lines[bottom] ?? "");
   const unnamed = welcome && /^\s*╰─{4,}╯\s*$/u.test(lines[bottom] ?? "");
   if (!caption && !unnamed) return null;
   let start = bottom - 1;
-  while (start >= 0 && /^\s*│.*│\s*$/u.test(lines[start])) start--;
+  while (start >= 0 && /^\s*│.*│\s*$/u.test(lines[start] ?? "")) start--;
   if (!opening.test(lines[start] ?? "")) return null;
-  const input = /^\s*│\s*❯\s*(.*?)\s*│\s*$/u.exec(lines[start + 1]);
-  const [labels, vim] = (caption?.[1] ?? "").split(/\s+─/u);
+  const input = /^\s*│\s*❯\s*(.*?)\s*│\s*$/u.exec(lines[start + 1] ?? "");
+  const [labels = "", vim] = (caption?.[1] ?? "").split(/\s+─/u);
   return {
     start,
     model: labels.split(" · ")[0] || null,
@@ -38,35 +39,35 @@ function composer(lines, end) {
   };
 }
 
-export function grokModel(lines) {
+export function grokModel(lines: string[]) {
   const end = endOf(lines);
   return composer(lines, end)?.model ?? minimalFooter.exec(lines[end - 1] ?? "")?.[1] ?? null;
 }
 
-export function grokContext(lines) {
+export function grokContext(lines: string[]) {
   const end = endOf(lines),
     minimal = minimalFooter.exec(lines[end - 1] ?? "");
   if (minimal) return minimal[2] + " tokens";
   if (!composer(lines, end)) return null;
   for (let i = lines.length - 1; i >= 0; i--) {
-    const match = /^\s*\S.*\s{2,}(\d+(?:\.\d+)?[kKmM]?\s*\/\s*\d+(?:\.\d+)?[kKmM]?)\s*│\s*\[Dashboard\]\s*$/.exec(lines[i]);
+    const match = /^\s*\S.*\s{2,}(\d+(?:\.\d+)?[kKmM]?\s*\/\s*\d+(?:\.\d+)?[kKmM]?)\s*│\s*\[Dashboard\]\s*$/.exec(lines[i] ?? "");
     if (match) return match[1] + " tokens";
   }
   return null;
 }
 
-function nativeOnly(start, title, notice, kind = "terminal-only") {
+function nativeOnly(start: number, title: string, notice: string | null, kind: string = "terminal-only"): Dialog {
   return { start, picker: { kind, title, notice, options: [], lines: [], selectedOptionIdx: -1 } };
 }
 
-export function grokPermission(lines) {
+export function grokPermission(lines: string[]) {
   const end = endOf(lines);
   if (!/^\s*[\d/]+:select\s+│\s+Tab:next option\s+│\s+→:scope\s+│\s+Ctrl\+c:cancel\s+│\s+Esc:scrollback\s*$/u.test(lines[end - 1] ?? ""))
     return null;
   let bottom = end - 2;
-  while (bottom >= 0 && !lines[bottom].trim()) bottom--;
+  while (bottom >= 0 && !(lines[bottom] ?? "").trim()) bottom--;
   let start = bottom;
-  while (start >= 0 && /^\s*┃/.test(lines[start])) start--;
+  while (start >= 0 && /^\s*┃/.test(lines[start] ?? "")) start--;
   const body = lines.slice(start + 1, bottom + 1).map((line) => line.replace(/^\s*┃\s*/u, ""));
   const choices = body.findIndex((line) => /^\d\s+\([●○]\)\s/.test(line));
   const scope = body.slice(0, choices);
@@ -79,14 +80,14 @@ export function grokPermission(lines) {
     body.filter((line) => /\(●\)/u.test(line)).length !== 1
   )
     return null;
-  return { start: start + 1, lines: [...body, lines[end - 1].trim()], kind: "grok-permission" };
+  return { start: start + 1, lines: [...body, (lines[end - 1] ?? "").trim()], kind: "grok-permission" };
 }
 
-export function grokPicker(lines, end, modelMenu, status) {
+export function grokPicker(lines: string[], end: number, modelMenu: MenuBuilder, status: string | null): Dialog | null {
   // Grok also paints floating windows over its still-visible ready composer.
   // Both the close glyph and the lower border belong to the same window.
   for (let i = end - 2; i >= 0; i--) {
-    const frame = /┌─[^┌┐]* \[✗\] ─┐/u.exec(lines[i]);
+    const frame = /┌─[^┌┐]* \[✗\] ─┐/u.exec(lines[i] ?? "");
     if (!frame) continue;
     const left = frame.index,
       right = left + frame[0].length - 1;
@@ -95,7 +96,7 @@ export function grokPicker(lines, end, modelMenu, status) {
       continue;
     return nativeOnly(i, "Grok dialog", "Open the terminal to use or dismiss this dialog.");
   }
-  const last = lines[end - 1]?.trim();
+  const last = lines[end - 1]?.trim() ?? "";
   if (last === "ctrl+q  quit" && lines.some((line) => line.trim() === "Connecting…")) {
     return nativeOnly(0, "Connecting to Grok Build", "Open the terminal to check the connection.");
   }
@@ -110,11 +111,11 @@ export function grokPicker(lines, end, modelMenu, status) {
   if (frame.vim && frame.vim !== "INSERT")
     return nativeOnly(start, "Grok Vim mode", "Open the terminal and enter Insert mode to continue writing.");
   let above = start - 1;
-  while (above >= 0 && !lines[above].trim()) above--;
+  while (above >= 0 && !(lines[above] ?? "").trim()) above--;
   if (!shortcuts.test(last ?? "") && /^\s*└─+┘\s*$/u.test(lines[above] ?? "")) {
     let top = above - 1;
-    while (top >= 0 && /^\s*│.*│\s*$/u.test(lines[top])) top--;
-    if (top >= 0 && /^\s*┌─/.test(lines[top])) {
+    while (top >= 0 && /^\s*│.*│\s*$/u.test(lines[top] ?? "")) top--;
+    if (top >= 0 && /^\s*┌─/.test(lines[top] ?? "")) {
       const dialog = lines.slice(top, above);
       if (dialog.some((line) => /│\s+Context usage\s+Usage limit\s+Session info\s+│/.test(line))) {
         const content = dialog
@@ -149,14 +150,14 @@ export function grokPicker(lines, end, modelMenu, status) {
     );
   const effort = input === "/effort <level>";
   if (!rule.test(lines[above] ?? "") || (!effort && input !== "/model <model> [window] [effort]")) return fallback();
-  while (top >= 0 && /^\s+\S/.test(lines[top]) && !/^\s*─/.test(lines[top])) top--;
+  while (top >= 0 && /^\s+\S/.test(lines[top] ?? "") && !/^\s*─/.test(lines[top] ?? "")) top--;
   const count = /^\s*─{5,}(\d+)─\s*$/u.exec(lines[top] ?? "");
   if (!count) return fallback();
-  const options = [];
+  const options: Choice[] = [];
   for (const line of lines.slice(top + 1, above)) {
     const row = /^ {4}(❯ | {2})(\S.*?)\s*$/u.exec(line);
     if (!row) return fallback();
-    const text = row[2].replace(/ \(current\)$/, "");
+    const text = (row[2] ?? "").replace(/ \(current\)$/, "");
     options.push({ text, selected: row[1] === "❯ ", current: text !== row[2], available: !text.includes("…") });
   }
   if (options.length !== Number(count[1]) || options.filter((row) => row.selected).length !== 1) return fallback();

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTerminalOutput, reconcileLiveControls } from "../mods/agent-chat/screen/terminal-parser.js";
-import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
-import { requestControls, requestIdentity } from "../mods/agent-chat/screen/terminal-request.js";
+import { parseTerminalOutput, reconcileLiveControls } from "../mods/agent-chat/screen/terminal-parser.ts";
+import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
+import { requestControls, requestIdentity } from "../mods/agent-chat/screen/terminal-request.ts";
 
 const parse = (raw, agentKey, status = "idle") =>
   parseTerminalOutput(raw, {

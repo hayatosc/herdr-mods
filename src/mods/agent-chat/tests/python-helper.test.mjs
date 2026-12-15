@@ -1,3 +1,4 @@
+import { stripTypeScriptTypes } from "node:module";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -8,12 +9,12 @@ import test from "node:test";
 
 const execProgram = promisify(execFile);
 const cache = await readFile(new URL("../mods/agent-chat/agents/helper_cache.py", import.meta.url), "utf8");
-const implementation = (await readFile(new URL("../mods/agent-chat/agents/python-helper.js", import.meta.url), "utf8")).replace(
+const implementation = (await readFile(new URL("../mods/agent-chat/agents/python-helper.ts", import.meta.url), "utf8")).replace(
   'import HELPER_PY from "./helper_cache.py";',
   () => `const HELPER_PY = ${JSON.stringify(cache)};`,
 );
 const realSession = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
-const moduleUrl = (source) => "data:text/javascript," + encodeURIComponent(source);
+const moduleUrl = (source) => "data:text/javascript," + encodeURIComponent(stripTypeScriptTypes(source));
 let serial = 0;
 
 async function harness(t, alterResponse) {

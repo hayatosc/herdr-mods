@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { launchSessionOptions } from "../mods/agent-chat/agents/launch-options.js";
+import { launchSessionOptions } from "../mods/agent-chat/agents/launch-options.ts";
 
 test("Codex resume is the first subcommand, including after global options", () => {
   for (const args of [

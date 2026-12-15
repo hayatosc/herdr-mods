@@ -23,7 +23,7 @@ const CODEX_VALUE_OPTIONS = new Set([
   "--ask-for-approval",
 ]);
 
-const VALUE_OPTIONS = {
+const VALUE_OPTIONS: Record<string, Set<string>> = {
   claude: new Set(["--model", "--permission-mode", "--system-prompt", "--append-system-prompt", "--session-id", "--settings"]),
   copilot: new Set([
     "-p",
@@ -109,21 +109,28 @@ const VALUE_OPTIONS = {
 
 const SESSION_UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
-export function launchSessionOptions(agent, argv) {
-  const options = { isResumed: false };
+export function launchSessionOptions(agent: string, argv?: string[] | null) {
+  const options: {
+    isResumed: boolean;
+    launchSessionId?: string;
+    piSessionArgs?: string[];
+    copilotConfigDir?: string | null;
+    copilotRemote?: boolean;
+    openCodeLaunchSession?: string | null;
+  } = { isResumed: false };
   if (!Array.isArray(argv) || !argv.length) return options;
   const stop = argv.indexOf("--");
   const end = stop < 0 ? argv.length : stop;
-  const runtime = /(?:^|[/\\])(?:node|bun|deno)(?:\.exe)?$/i.test(argv[0]);
+  const runtime = /(?:^|[/\\])(?:node|bun|deno)(?:\.exe)?$/i.test(argv[0] ?? "");
   const start = runtime ? 2 : 1;
   const pi = [];
   let grokNewId;
   for (let i = start; i < end; i++) {
-    const arg = argv[i];
+    const arg = argv[i] ?? "";
     if (typeof arg !== "string") continue;
     const equals = arg.indexOf("=");
     const key = equals < 0 ? arg : arg.slice(0, equals);
-    const value = () => (equals < 0 ? (i + 1 < end ? argv[++i] : null) : arg.slice(equals + 1));
+    const value = () => (equals < 0 ? (i + 1 < end ? (argv[++i] ?? null) : null) : arg.slice(equals + 1));
     if (agent === "codex") {
       if (CODEX_VALUE_OPTIONS.has(key)) {
         value();
@@ -139,19 +146,20 @@ export function launchSessionOptions(agent, argv) {
       }
       continue;
     }
-    if (!VALUE_OPTIONS[agent]) break;
-    if (VALUE_OPTIONS[agent].has(key)) {
+    const flags = VALUE_OPTIONS[agent];
+    if (!flags) break;
+    if (flags.has(key)) {
       value();
       continue;
     }
     if (agent === "grok") {
       if (key === "--session-id" || key === "-s") {
         const id = value();
-        if (SESSION_UUID.test(id)) grokNewId = id.toLowerCase();
+        if (id && SESSION_UUID.test(id)) grokNewId = id.toLowerCase();
       } else if (["--resume", "-r", "--continue", "-c"].includes(key)) {
         options.isResumed = true;
         const id = equals >= 0 ? arg.slice(equals + 1) : argv[i + 1];
-        if (["--resume", "-r"].includes(key) && i + (equals < 0 ? 1 : 0) < end && SESSION_UUID.test(id)) {
+        if (["--resume", "-r"].includes(key) && i + (equals < 0 ? 1 : 0) < end && id && SESSION_UUID.test(id)) {
           options.launchSessionId = id.toLowerCase();
         }
       }
@@ -162,7 +170,7 @@ export function launchSessionOptions(agent, argv) {
       else if (["--resume", "-r", "--session-id"].includes(key)) {
         const id = equals < 0 ? (i + 1 < end ? argv[i + 1] : null) : arg.slice(equals + 1);
         options.isResumed = true;
-        if (SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
+        if (id && SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
       }
     } else if (agent === "pi") {
       if (["--session", "--session-id", "--session-dir"].includes(key)) {
@@ -176,11 +184,11 @@ export function launchSessionOptions(agent, argv) {
     } else if (agent === "claude" && (key === "--resume" || key === "-r")) {
       options.isResumed = true; // Claude accepts a bare flag to open its picker.
       const id = equals < 0 ? (i + 1 < end ? argv[i + 1] : null) : arg.slice(equals + 1);
-      if (SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
+      if (id && SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
     } else if (agent === "antigravity" && ["--conversation", "--resume", "-r"].includes(key)) {
       const id = value();
       options.isResumed = Boolean(id);
-      if (SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
+      if (id && SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
     }
   }
   if (agent === "pi") options.piSessionArgs = pi;

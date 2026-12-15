@@ -1,7 +1,8 @@
+import type { Choice, Metadata, ParseOptions, Assistant, Parsed } from "./types.ts";
 // Pure terminal-to-chat parser for hc read output across Antigravity, Pi, Claude Code, Codex, and generic shells.
-import { activeTerminalContext, activeTerminalModel, nativeModelPicker, piFooterProvider, piFooterRule } from "./model-picker.js";
-import { menuEscapeLabel, nativeTerminalRequest } from "./terminal-request.js";
-import { detectFirstClassAgent } from "../agents/agent-detect.js";
+import { activeTerminalContext, activeTerminalModel, nativeModelPicker, piFooterProvider, piFooterRule } from "./model-picker.ts";
+import { menuEscapeLabel, nativeTerminalRequest } from "./terminal-request.ts";
+import { detectFirstClassAgent } from "../agents/agent-detect.ts";
 
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -30,16 +31,16 @@ const PICKER_TITLE_RE =
   /^\s*(?:Select (?:a )?model|Choose (?:a )?model|Thinking level|Reasoning effort|Select (?:a )?session|Resume (?:a )?session|Select an option|Select \w+ level)\s*[:?]?\s*$/i;
 const CURSOR_OPTION_RE = /^\s*[❯›▸▶●]\s+(\S.*)$/;
 const NAV_CURSOR_RE = /^\s*[❯›▸▶]\s+\S/;
-const hasPickerHint = (line) => PICKER_KEYS_RE.test(line) || PICKER_TITLE_RE.test(line);
+const hasPickerHint = (line: string) => PICKER_KEYS_RE.test(line) || PICKER_TITLE_RE.test(line);
 
-function pickerHeading(lines, start, end) {
+function pickerHeading(lines: string[], start: number, end: number) {
   for (let i = end - 1; i >= start; i--) {
-    if (PICKER_TITLE_RE.test(lines[i])) return i;
+    if (PICKER_TITLE_RE.test(lines[i] ?? "")) return i;
   }
   return start;
 }
 
-function pastPickerFooter(lines) {
+function pastPickerFooter(lines: string[]) {
   let sawCursor = false;
   let sawHeading = false;
   let sawOption = false;
@@ -60,7 +61,7 @@ function pastPickerFooter(lines) {
   return false;
 }
 
-function stripAnsi(text) {
+function stripAnsi(text: string) {
   return String(text ?? "")
     .replace(ANSI_OSC_RE, "")
     .replace(ANSI_CSI_RE, "")
@@ -69,31 +70,31 @@ function stripAnsi(text) {
     .replace(/\r/g, "\n");
 }
 
-function extractModelAndHint(line, meta, banner = false) {
+function extractModelAndHint(line: string, meta: Metadata, banner = false) {
   if (!meta.model && (banner || isFooterChromeLine(line))) {
     const parenProviderModel = line.match(/\(([a-z0-9._-]+)\)\s+([a-z][a-z0-9._:-]*(?:\s+•\s+[a-z0-9_-]+)?)/i);
     if (parenProviderModel) {
-      meta.model = parenProviderModel[2].trim();
+      meta.model = (parenProviderModel[2] ?? "").trim();
     } else {
       const orchMatch = line.match(/\b(Orchestrator\s*\([^)]+\))/);
       const claudeMatch = line.match(/\b(claude-(?:opus|sonnet|haiku)[a-z0-9.\-\[\]]*)/i);
       const claudeShortMatch = line.match(/\b((?:Opus|Sonnet|Haiku|Fable)\s+\d+(?:\.\d+)?)\b/);
       const gptMatch = line.match(/\b(gpt-[a-z0-9.\-]+(?:\s+•\s+[a-z0-9_-]+)?)/i);
       const geminiMatch = line.match(/\b(gemini-[a-z0-9.\-]+(?:\s*\([^)]+\))?)/i);
-      if (orchMatch) meta.model = orchMatch[1].trim();
-      else if (claudeMatch) meta.model = claudeMatch[1].trim();
-      else if (gptMatch) meta.model = gptMatch[1].trim();
-      else if (geminiMatch) meta.model = geminiMatch[1].trim();
-      else if (claudeShortMatch) meta.model = claudeShortMatch[1].trim();
+      if (orchMatch) meta.model = (orchMatch[1] ?? "").trim();
+      else if (claudeMatch) meta.model = (claudeMatch[1] ?? "").trim();
+      else if (gptMatch) meta.model = (gptMatch[1] ?? "").trim();
+      else if (geminiMatch) meta.model = (geminiMatch[1] ?? "").trim();
+      else if (claudeShortMatch) meta.model = (claudeShortMatch[1] ?? "").trim();
     }
   }
   if (!meta.conversationHint) {
     const hintMatch = line.match(/󰍪\s+([0-9a-f]{6,12})\b/i);
-    if (hintMatch) meta.conversationHint = hintMatch[1].toLowerCase();
+    if (hintMatch) meta.conversationHint = (hintMatch[1] ?? "").toLowerCase();
   }
 }
 
-function isFooterChromeLine(line) {
+function isFooterChromeLine(line: string) {
   const t = line.trim();
   if (!t) return true;
   if (/^\[hc\]\s+incomplete:/i.test(t)) return true;
@@ -127,18 +128,18 @@ function isFooterChromeLine(line) {
 
 const INPUT_PLACEHOLDER_RE = /^[\s\u00a0]*[>❯›][\s\u00a0]*(?:Try\s+".*"|Ask Codex to do anything|Message\b.*)?$/i;
 
-function buildPickerFromSlice(rawSlice, expectPicker = false, boxed = false) {
+function buildPickerFromSlice(rawSlice: string[], expectPicker = false, boxed = false) {
   const cleaned = [];
   for (const l of rawSlice) {
     // Strip box borders while keeping inner text when boxed (e.g. Pi /model selector).
     let s = l.trimEnd();
     if (/^\s*[╭╰][─━]+[╮╯]\s*$/.test(s)) continue;
     const boxInner = s.match(/^\s*│(.*)│\s*$/);
-    if (boxInner) s = boxInner[1].trimEnd();
+    if (boxInner) s = (boxInner[1] ?? "").trimEnd();
     cleaned.push(s);
   }
-  while (cleaned.length && !cleaned[0].trim()) cleaned.shift();
-  while (cleaned.length && !cleaned[cleaned.length - 1].trim()) cleaned.pop();
+  while (cleaned.length && !(cleaned[0] ?? "").trim()) cleaned.shift();
+  while (cleaned.length && !(cleaned[cleaned.length - 1] ?? "").trim()) cleaned.pop();
   if (!cleaned.length) return null;
   if (pastPickerFooter(cleaned)) return null;
 
@@ -150,8 +151,8 @@ function buildPickerFromSlice(rawSlice, expectPicker = false, boxed = false) {
   let title = null;
   let titleIdx = -1;
   for (let i = 0; i < cleaned.length; i++) {
-    const t = cleaned[i].trim();
-    if (t && !CURSOR_OPTION_RE.test(cleaned[i]) && !PICKER_KEYS_RE.test(cleaned[i])) {
+    const t = (cleaned[i] ?? "").trim();
+    if (t && !CURSOR_OPTION_RE.test(cleaned[i] ?? "") && !PICKER_KEYS_RE.test(cleaned[i] ?? "")) {
       title = t;
       titleIdx = i;
       break;
@@ -159,19 +160,19 @@ function buildPickerFromSlice(rawSlice, expectPicker = false, boxed = false) {
   }
 
   const cursorIdx = cleaned.findIndex((l) => CURSOR_OPTION_RE.test(l));
-  const cursorIndent = cursorIdx >= 0 ? Math.max(0, cleaned[cursorIdx].search(/\S/)) : 0;
-  const options = [];
+  const cursorIndent = cursorIdx >= 0 ? Math.max(0, (cleaned[cursorIdx] ?? "").search(/\S/)) : 0;
+  const options: Choice[] = [];
   let selectedOptionIdx = -1;
 
   for (let i = 0; i < cleaned.length; i++) {
-    const l = cleaned[i];
+    const l = cleaned[i] ?? "";
     const t = l.trim();
     if (!t || i === titleIdx || HORIZ_RULE_RE.test(l) || isFooterChromeLine(l)) continue;
     if (PICKER_KEYS_RE.test(l)) continue;
     const cm = l.match(CURSOR_OPTION_RE);
     if (cm) {
       selectedOptionIdx = options.length;
-      options.push({ lineIndex: i, text: cm[1].trim(), selected: true });
+      options.push({ lineIndex: i, text: (cm[1] ?? "").trim(), selected: true });
       continue;
     }
     if (cursorIdx >= 0) {
@@ -193,17 +194,17 @@ function buildPickerFromSlice(rawSlice, expectPicker = false, boxed = false) {
     lines: cleaned,
     options,
     selectedOptionIdx,
-    cancelLabel: selectedOptionIdx >= 0 ? menuEscapeLabel(cleaned.slice(options.at(-1).lineIndex + 1)) : null,
+    cancelLabel: selectedOptionIdx >= 0 ? menuEscapeLabel(cleaned.slice((options.at(-1)?.lineIndex ?? -1) + 1)) : null,
   };
 }
 
-function piEmptyEditor(lines, footer) {
+function piEmptyEditor(lines: string[], footer: number) {
   let opening = footer - 1;
-  while (opening >= 0 && !lines[opening].trim()) opening--;
-  return opening >= 0 && HORIZ_RULE_RE.test(lines[opening]) ? opening : -1;
+  while (opening >= 0 && !(lines[opening] ?? "").trim()) opening--;
+  return opening >= 0 && HORIZ_RULE_RE.test(lines[opening] ?? "") ? opening : -1;
 }
 
-function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequests = true) {
+function stripBottomChrome(lines: string[], meta: Metadata, status: string | null, expectPicker = false, detectRequests = true) {
   let end = lines.length;
   let composerVisible = false;
 
@@ -212,7 +213,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
     let trimmedAny = false;
     let strippedRule = false;
     while (end > 0) {
-      const line = lines[end - 1];
+      const line = lines[end - 1] ?? "";
       extractModelAndHint(line, meta);
       if (HORIZ_RULE_RE.test(line)) {
         end--;
@@ -229,15 +230,15 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
     }
 
     // OpenCode's composer: a column of ┃ rows closed by a ╹▀▀▀ edge.
-    if (end > 0 && /^\s*╹▀{6,}\s*$/u.test(lines[end - 1])) {
+    if (end > 0 && /^\s*╹▀{6,}\s*$/u.test(lines[end - 1] ?? "")) {
       end--;
-      while (end > 0 && /^\s*┃/u.test(lines[end - 1])) end--;
+      while (end > 0 && /^\s*┃/u.test(lines[end - 1] ?? "")) end--;
       composerVisible = true;
       continue;
     }
 
     // Strip prompt-only / placeholder line (`>`, `❯`, `›`, or `❯\u00a0Try "..."`) sitting directly above a removed bottom rule.
-    if (trimmedAny && end > 0 && INPUT_PLACEHOLDER_RE.test(lines[end - 1])) {
+    if (trimmedAny && end > 0 && INPUT_PLACEHOLDER_RE.test(lines[end - 1] ?? "")) {
       composerVisible = true;
       end--;
       continue;
@@ -249,13 +250,13 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
       for (let probe = end - 1; probe >= Math.max(0, end - 4); probe--) {
         if (
           probe > 0 &&
-          HORIZ_RULE_RE.test(lines[probe - 1]) &&
-          /^[\s\u00a0]*[>❯›][\s\u00a0]*(?:$|Try\s+"|Message\b)/i.test(lines[probe])
+          HORIZ_RULE_RE.test(lines[probe - 1] ?? "") &&
+          /^[\s\u00a0]*[>❯›][\s\u00a0]*(?:$|Try\s+"|Message\b)/i.test(lines[probe] ?? "")
         ) {
           matchedBoxStart = probe - 1;
           break;
         }
-        if (HORIZ_RULE_RE.test(lines[probe])) break;
+        if (HORIZ_RULE_RE.test(lines[probe] ?? "")) break;
       }
       if (matchedBoxStart >= 0) {
         composerVisible = true;
@@ -267,17 +268,17 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
   }
 
   // Antigravity places dismissible announcements directly above its idle editor.
-  if (meta.agentKind === "antigravity" && composerVisible && /^\s*┃\s*esc to dismiss\s*$/i.test(lines[end - 1])) {
-    while (end > 0 && /^\s*┃/.test(lines[end - 1])) end--;
+  if (meta.agentKind === "antigravity" && composerVisible && /^\s*┃\s*esc to dismiss\s*$/i.test(lines[end - 1] ?? "")) {
+    while (end > 0 && /^\s*┃/.test(lines[end - 1] ?? "")) end--;
   }
 
   // Strip or capture Pi/TUI bottom widget box (╭─ ... ─╮ ... ╰─ ... ─╯) if at the bottom.
-  if (end > 0 && /^\s*╰[─━]+/.test(lines[end - 1])) {
+  if (end > 0 && /^\s*╰[─━]+/.test(lines[end - 1] ?? "")) {
     let boxStart = end - 1;
-    while (boxStart > 0 && !/^\s*╭[─━]+/.test(lines[boxStart])) {
+    while (boxStart > 0 && !/^\s*╭[─━]+/.test(lines[boxStart] ?? "")) {
       boxStart--;
     }
-    if (/^\s*╭[─━]+/.test(lines[boxStart])) {
+    if (/^\s*╭[─━]+/.test(lines[boxStart] ?? "")) {
       const boxSlice = lines.slice(boxStart, end);
       if (status === "blocked" && detectRequests) {
         // A blocked Pi extension can put the entire question inside a box.
@@ -299,28 +300,28 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
     }
   }
 
-  while (end > 0 && !lines[end - 1].trim()) end--;
+  while (end > 0 && !(lines[end - 1] ?? "").trim()) end--;
 
   // Extract transient spinner/activity line sitting at the bottom of the transcript
   // (including indented sub-steps like `  ⎿  ✓ ...` beneath an active spinner).
   for (let scan = end - 1; scan >= Math.max(0, end - 14); scan--) {
-    const l = lines[scan];
+    const l = lines[scan] ?? "";
     const bm = l.match(BRAILLE_SPINNER_RE);
     if (bm) {
-      meta.activity = bm[2].trim();
+      meta.activity = (bm[2] ?? "").trim();
       end = scan;
       break;
     }
     const gm = l.match(GLYPH_ACTIVITY_RE) ?? l.match(CLAUDE_SPINNER_RE);
     if (gm) {
-      meta.activity = gm[1].trim();
+      meta.activity = (gm[1] ?? "").trim();
       end = scan;
       break;
     }
     if (!/^\s+(?:⎿|└|[✓●○·])/.test(l)) break;
   }
 
-  while (end > 0 && !lines[end - 1].trim()) end--;
+  while (end > 0 && !(lines[end - 1] ?? "").trim()) end--;
 
   if (!detectRequests || (composerVisible && status !== "blocked")) return lines.slice(0, end);
 
@@ -337,7 +338,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
     const minIdx = Math.max(0, end - 22);
     let blockStart = end - 1;
     while (blockStart > minIdx) {
-      const prev = lines[blockStart - 1];
+      const prev = lines[blockStart - 1] ?? "";
       if (HORIZ_RULE_RE.test(prev) || /^\s*[●⏺○⚠]/.test(prev)) break;
       blockStart--;
     }
@@ -346,7 +347,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
     if (status === "blocked") {
       for (let i = end - 2; i >= blockStart; i--) {
         if (
-          /^\s*Select an option\s*[:?]?\s*$/i.test(lines[i]) &&
+          /^\s*Select an option\s*[:?]?\s*$/i.test(lines[i] ?? "") &&
           lines.slice(i + 1, end).some((line) => /^\s*[❯›>]\s+\S/.test(line) || /Enter to confirm/i.test(line))
         ) {
           blockStart = i;
@@ -358,14 +359,14 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
     const slice = lines.slice(blockStart, end);
     if (status !== "blocked" && pastPickerFooter(slice)) return lines.slice(0, end);
     let s = 0;
-    while (s < slice.length && !slice[s].trim()) s++;
+    while (s < slice.length && !(slice[s] ?? "").trim()) s++;
     let e = slice.length;
-    while (e > s && !slice[e - 1].trim()) e--;
+    while (e > s && !(slice[e - 1] ?? "").trim()) e--;
 
     const candidate = [];
     let prevBlank = false;
     for (let k = s; k < e; k++) {
-      const line = slice[k].trimEnd();
+      const line = (slice[k] ?? "").trimEnd();
       if (!line.trim()) {
         if (!prevBlank) candidate.push("");
         prevBlank = true;
@@ -396,7 +397,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
       meta.approvalContext = lines.slice(0, blockStart).join("\n");
       meta.approvalKind = hasMenu ? "menu" : hasYesNo ? "confirm" : "unknown";
       end = blockStart;
-      while (end > 0 && (!lines[end - 1].trim() || HORIZ_RULE_RE.test(lines[end - 1]))) {
+      while (end > 0 && (!(lines[end - 1] ?? "").trim() || HORIZ_RULE_RE.test(lines[end - 1] ?? ""))) {
         end--;
       }
     } else {
@@ -404,7 +405,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
       if (picker) {
         meta.picker = picker;
         end = blockStart;
-        while (end > 0 && (!lines[end - 1].trim() || HORIZ_RULE_RE.test(lines[end - 1]))) {
+        while (end > 0 && (!(lines[end - 1] ?? "").trim() || HORIZ_RULE_RE.test(lines[end - 1] ?? ""))) {
           end--;
         }
       }
@@ -416,7 +417,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
       const minIdx = Math.max(0, end - 26);
       let blockStart = end - 1;
       while (blockStart > minIdx) {
-        const prev = lines[blockStart - 1];
+        const prev = lines[blockStart - 1] ?? "";
         if (HORIZ_RULE_RE.test(prev)) break;
         blockStart--;
       }
@@ -425,7 +426,7 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
       if (picker && picker.lines.length >= 2) {
         meta.picker = picker;
         end = blockStart;
-        while (end > 0 && (!lines[end - 1].trim() || HORIZ_RULE_RE.test(lines[end - 1]))) {
+        while (end > 0 && (!(lines[end - 1] ?? "").trim() || HORIZ_RULE_RE.test(lines[end - 1] ?? ""))) {
           end--;
         }
       }
@@ -435,15 +436,15 @@ function stripBottomChrome(lines, meta, status, expectPicker = false, detectRequ
   return lines.slice(0, end);
 }
 
-function stripTopBanner(lines, meta) {
+function stripTopBanner(lines: string[], meta: Metadata) {
   let start = 0;
-  while (start < lines.length && !lines[start].trim()) start++;
+  while (start < lines.length && !(lines[start] ?? "").trim()) start++;
 
   // Detect ASCII/Unicode block-art splash banner near the top.
   let sawBanner = false;
   let scan = start;
   while (scan < lines.length && scan < start + 12) {
-    const l = lines[scan];
+    const l = lines[scan] ?? "";
     extractModelAndHint(l, meta, sawBanner || BLOCK_ART_RE.test(l));
     if (!l.trim()) {
       if (sawBanner) {
@@ -470,14 +471,14 @@ function stripTopBanner(lines, meta) {
 
   if (sawBanner) {
     start = scan;
-    while (start < lines.length && (!lines[start].trim() || HORIZ_RULE_RE.test(lines[start]))) {
+    while (start < lines.length && (!(lines[start] ?? "").trim() || HORIZ_RULE_RE.test(lines[start] ?? ""))) {
       start++;
     }
     // Skip startup promo / announcement paragraphs or notices directly beneath the banner.
     let promoSkipped = false;
     let skippedCount = 0;
     while (start < lines.length && skippedCount < 8) {
-      const t = lines[start].trim();
+      const t = (lines[start] ?? "").trim();
       if (!t) {
         if (promoSkipped) {
           start++;
@@ -491,7 +492,7 @@ function stripTopBanner(lines, meta) {
         /\bis here for your\b|\bincluded in your plan\b|\bSwitch with \/model\b/i.test(t) ||
         /^⚠\s+.*authentication/i.test(t) ||
         /^\/update to install v[\d.]+$/i.test(t) ||
-        isFooterChromeLine(lines[start])
+        isFooterChromeLine(lines[start] ?? "")
       ) {
         promoSkipped = true;
         start++;
@@ -505,7 +506,7 @@ function stripTopBanner(lines, meta) {
       }
       break;
     }
-    while (start < lines.length && (!lines[start].trim() || HORIZ_RULE_RE.test(lines[start]))) {
+    while (start < lines.length && (!(lines[start] ?? "").trim() || HORIZ_RULE_RE.test(lines[start] ?? ""))) {
       start++;
     }
   }
@@ -513,16 +514,16 @@ function stripTopBanner(lines, meta) {
   return lines.slice(start);
 }
 
-function isTableBorder(line) {
+function isTableBorder(line: string) {
   return /^\s*[┌├└][─┬┼┴]+[┐┤┘]\s*$/.test(line);
 }
 
-function isTableRow(line) {
+function isTableRow(line: string) {
   const t = line.trim();
   return t.startsWith("│") && t.endsWith("│") && t.length >= 2;
 }
 
-function splitTableCells(line) {
+function splitTableCells(line: string) {
   const t = line.trim();
   return t
     .slice(1, -1)
@@ -531,21 +532,21 @@ function splitTableCells(line) {
 }
 
 /** Converts Unicode box-drawing tables into standard Markdown pipe tables. */
-function normalizeTables(lines) {
+function normalizeTables(lines: string[]) {
   const out = [];
   let i = 0;
 
   while (i < lines.length) {
     if (
-      isTableBorder(lines[i]) ||
-      (isTableRow(lines[i]) && i + 1 < lines.length && (isTableBorder(lines[i + 1]) || isTableRow(lines[i + 1])))
+      isTableBorder(lines[i] ?? "") ||
+      (isTableRow(lines[i] ?? "") && i + 1 < lines.length && (isTableBorder(lines[i + 1] ?? "") || isTableRow(lines[i + 1] ?? "")))
     ) {
-      const rows = [];
+      const rows: string[][] = [];
       let inHeader = true;
       let sawHeaderSep = false;
 
-      while (i < lines.length && (isTableBorder(lines[i]) || isTableRow(lines[i]))) {
-        const line = lines[i];
+      while (i < lines.length && (isTableBorder(lines[i] ?? "") || isTableRow(lines[i] ?? ""))) {
+        const line = lines[i] ?? "";
         if (isTableBorder(line)) {
           if (/^\s*├/.test(line) && rows.length > 0 && !sawHeaderSep) {
             sawHeaderSep = true;
@@ -556,10 +557,12 @@ function normalizeTables(lines) {
         }
         const cells = splitTableCells(line);
         // Merge wrapped continuation rows where the first column is empty (common in Pi/Claude tables).
-        if (!inHeader && rows.length > 1 && cells.length === rows[0].length && cells[0] === "") {
+        if (!inHeader && rows.length > 1 && cells.length === (rows[0] ?? []).length && cells[0] === "") {
           const prev = rows[rows.length - 1];
+          if (!prev) break;
           for (let c = 1; c < cells.length; c++) {
-            if (cells[c]) prev[c] = prev[c] ? `${prev[c]} ${cells[c]}` : cells[c];
+            const value = cells[c];
+            if (value) prev[c] = prev[c] ? `${prev[c]} ${value}` : value;
           }
         } else {
           rows.push(cells);
@@ -567,27 +570,39 @@ function normalizeTables(lines) {
         i++;
       }
 
-      if (rows.length >= 1 && rows[0].length >= 2) {
-        const cols = rows[0].length;
-        const escapeCell = (s) => (s ?? "").replace(/\|/g, "\\|");
-        out.push(`| ${rows[0].map(escapeCell).join(" | ")} |`);
+      if (rows.length >= 1 && (rows[0] ?? []).length >= 2) {
+        const cols = (rows[0] ?? []).length;
+        const escapeCell = (s: string) => (s ?? "").replace(/\|/g, "\\|");
+        out.push(`| ${(rows[0] ?? []).map(escapeCell).join(" | ")} |`);
         out.push(`| ${Array(cols).fill("---").join(" | ")} |`);
         for (let r = 1; r < rows.length; r++) {
-          const padded = Array.from({ length: cols }, (_, idx) => escapeCell(rows[r][idx] ?? ""));
+          const padded = Array.from({ length: cols }, (_, idx) => escapeCell(rows[r]?.[idx] ?? ""));
           out.push(`| ${padded.join(" | ")} |`);
         }
       }
       continue;
     }
 
-    out.push(lines[i]);
+    out.push(lines[i] ?? "");
     i++;
   }
 
   return out;
 }
 
-function classifyLine(line, agentKind, inCodeBlock, prevWasBlankOrStart, sentSet) {
+type Classification =
+  | { kind: "blank" }
+  | { kind: "separator" }
+  | { kind: "prose" | "detail" | "bullet" | "user"; text: string; rawLine?: string; indent?: number }
+  | { kind: "activity"; activityKind: string; title: string }
+  | { kind: "duration"; duration: string };
+function classifyLine(
+  line: string,
+  agentKind: string,
+  inCodeBlock: boolean,
+  prevWasBlankOrStart: boolean,
+  sentSet: Set<string>,
+): Classification {
   const trimmed = line.trim();
   if (!trimmed) return { kind: "blank" };
 
@@ -603,7 +618,7 @@ function classifyLine(line, agentKind, inCodeBlock, prevWasBlankOrStart, sentSet
   // Prompt prefix at column 0 (Antigravity `> `, Claude `❯ `, Codex `› `)
   if (prevWasBlankOrStart) {
     const um = line.match(/^(?:>|❯|›)\s+(.+)$/);
-    if (um) return { kind: "user", text: um[1].trimEnd() };
+    if (um) return { kind: "user", text: (um[1] ?? "").trimEnd() };
   }
 
   // Thinking indicators
@@ -653,19 +668,19 @@ function classifyLine(line, agentKind, inCodeBlock, prevWasBlankOrStart, sentSet
   // Sub-detail line under a tool/notice (e.g. `  ⎿  ...` or `  └ ...`)
   const sub = line.match(SUB_DETAIL_RE);
   if (sub) {
-    return { kind: "detail", text: sub[1].trim() };
+    return { kind: "detail", text: (sub[1] ?? "").trim() };
   }
 
   // Assistant bullet prefix in Claude / Codex (`⏺ text`)
   const claudeAssistant = line.match(/^⏺\s+(.+)$/);
   if (claudeAssistant) {
-    return { kind: "prose", text: claudeAssistant[1] };
+    return { kind: "prose", text: claudeAssistant[1] ?? "" };
   }
 
   // TUI bullet lines (`• item`, `  • item`, `▪ item`) -> real Markdown list items.
   const bulletMatch = line.match(/^\s*[•▪‣]\s+(.+)$/);
   if (bulletMatch) {
-    return { kind: "bullet", text: bulletMatch[1], indent: line.search(/\S/) };
+    return { kind: "bullet", text: bulletMatch[1] ?? "", indent: line.search(/\S/) };
   }
 
   // Normalize uniform TUI left padding (1 space in Pi, 2 spaces in Antigravity) so Markdown parses cleanly.
@@ -675,13 +690,13 @@ function classifyLine(line, agentKind, inCodeBlock, prevWasBlankOrStart, sentSet
   return { kind: "prose", text: dedented, rawLine: line };
 }
 
-function terminalLines(text) {
+function terminalLines(text: string) {
   return stripAnsi(text)
     .split("\n")
     .map((line) => line.trimEnd());
 }
 
-function discardPreviousHistory(lines, before) {
+function discardPreviousHistory(lines: string[], before: string[]) {
   const start = lines.findIndex((line) => line.trim());
   if (start === -1) return [];
   // The captured window can start partway through the old scrollback.
@@ -695,19 +710,19 @@ function discardPreviousHistory(lines, before) {
   return overlap ? lines.slice(start + overlap) : lines;
 }
 
-export function parseTerminalOutput(rawText, options = {}) {
+export function parseTerminalOutput(rawText: string, options: ParseOptions = {}): Parsed {
   const { agentKey = "", status = null, sentPrompts = [], expectPicker = false, beforeReset = null } = options;
   const agentKind = detectFirstClassAgent({ app: agentKey }) || "generic";
   const rawLines = terminalLines(rawText);
 
   // Keep a clean raw snapshot without trailing blank lines or [hc] footer note.
   let rawEnd = rawLines.length;
-  while (rawEnd > 0 && (!rawLines[rawEnd - 1].trim() || /^\[hc\]\s+incomplete:/i.test(rawLines[rawEnd - 1].trim()))) {
+  while (rawEnd > 0 && (!(rawLines[rawEnd - 1] ?? "").trim() || /^\[hc\]\s+incomplete:/i.test((rawLines[rawEnd - 1] ?? "").trim()))) {
     rawEnd--;
   }
   const rawClean = rawLines.slice(0, rawEnd).join("\n");
 
-  const meta = {
+  const meta: Metadata = {
     agentKind,
     model: null,
     activeModel: activeTerminalModel(rawLines.slice(0, rawEnd), agentKind),
@@ -753,8 +768,8 @@ export function parseTerminalOutput(rawText, options = {}) {
       meta.activeModel = meta.model = modelMenu.picker.options.find((option) => option.current)?.text ?? null;
     } else if (
       !meta.activeModel &&
-      (["antigravity", "opencode"].includes(modelMenu.picker.kind) ||
-        (modelMenu.picker.kind === "codex" && /model and effort/i.test(modelMenu.picker.title)))
+      (["antigravity", "opencode"].includes(modelMenu.picker.kind ?? "") ||
+        (modelMenu.picker.kind === "codex" && /model and effort/i.test(modelMenu.picker.title ?? "")))
     ) {
       meta.model = modelMenu.picker.options.find((option) => option.current)?.text || null;
     }
@@ -778,8 +793,8 @@ export function parseTerminalOutput(rawText, options = {}) {
   }
   if (
     meta.statusKind === "permission" &&
-    !["pi-choice", "copilot-trust", "copilot-permissions", "codex-choice", "terminal-only"].includes(meta.picker?.kind) &&
-    !["menu", "confirm", "claude-permission", "codex-decision", "opencode-permission", "grok-permission"].includes(meta.approvalKind)
+    !["pi-choice", "copilot-trust", "copilot-permissions", "codex-choice", "terminal-only"].includes(meta.picker?.kind ?? "") &&
+    !["menu", "confirm", "claude-permission", "codex-decision", "opencode-permission", "grok-permission"].includes(meta.approvalKind ?? "")
   ) {
     meta.picker = null;
     meta.approvalKind = "permission";
@@ -789,8 +804,8 @@ export function parseTerminalOutput(rawText, options = {}) {
     // The daemon can own all rollout descriptors. Match visible turn text on
     // the client PTY before incidental tips, timestamps and footer chrome.
     for (let i = history.length - 1; i >= 0 && meta.fingerprint.length < 3; i--) {
-      const text = /^\s*[›•]\s+(.+)$/u.exec(history[i])?.[1].trim();
-      if (text?.length >= 8 && !/^(?:Ask Codex to do anything|Working\s*\(|Running\s|Tip:|\/)/i.test(text)) {
+      const text = /^\s*[›•]\s+(.+)$/u.exec(history[i] ?? "")?.[1]?.trim();
+      if (text && text.length >= 8 && !/^(?:Ask Codex to do anything|Working\s*\(|Running\s|Tip:|\/)/i.test(text)) {
         meta.fingerprint.push(text.slice(0, 80));
       }
     }
@@ -802,7 +817,7 @@ export function parseTerminalOutput(rawText, options = {}) {
   }
   const evidence = agentKind === "antigravity" ? contentLines : history;
   for (let i = evidence.length - 1; i >= 0 && meta.fingerprint.length < 3; i--) {
-    const t = evidence[i].trim();
+    const t = (evidence[i] ?? "").trim();
     // OpenCode closes each turn with "Build · model · 5m 45s · 303.6 tok/s", which is not in its history.
     if (t.length >= 12 && !HORIZ_RULE_RE.test(t) && !isFooterChromeLine(t) && !/^[○●▸⚠❯›>]/.test(t) && !/·\s*[\d.]+\s*tok\/s$/.test(t)) {
       meta.fingerprint.push(t.slice(0, 80));
@@ -812,27 +827,27 @@ export function parseTerminalOutput(rawText, options = {}) {
 
   const sentSet = new Set((sentPrompts ?? []).map((p) => (typeof p === "string" ? p : (p?.text ?? "")).trim()).filter(Boolean));
 
-  const messages = [];
-  let currentAssistant = null;
-  let proseLines = [];
+  const messages: Parsed["messages"] = [];
+  const draft: { current: Assistant | null } = { current: null };
+  let proseLines: string[] = [];
   let inCodeBlock = false;
   let inToolTrace = false;
   let prevWasBlankOrStart = true;
 
   const flushAssistant = () => {
-    if (!currentAssistant) return;
+    if (!draft.current) return;
     const md = proseLines.join("\n").replace(/^\n+|\n+$/g, "");
-    if (md || currentAssistant.activities.length > 0) {
-      currentAssistant.markdown = md;
-      messages.push(currentAssistant);
+    if (md || draft.current.activities.length > 0) {
+      draft.current.markdown = md;
+      messages.push(draft.current);
     }
-    currentAssistant = null;
+    draft.current = null;
     proseLines = [];
   };
 
   const ensureAssistant = () => {
-    if (!currentAssistant) {
-      currentAssistant = {
+    if (!draft.current) {
+      draft.current = {
         id: `a-${messages.length}`,
         role: "assistant",
         markdown: "",
@@ -840,11 +855,11 @@ export function parseTerminalOutput(rawText, options = {}) {
         duration: null,
       };
     }
-    return currentAssistant;
+    return draft.current;
   };
 
   for (let i = 0; i < contentLines.length; i++) {
-    const line = contentLines[i];
+    const line = contentLines[i] ?? "";
     const trimmed = line.trim();
 
     if (/^```/.test(trimmed)) {
@@ -882,7 +897,7 @@ export function parseTerminalOutput(rawText, options = {}) {
     const cls = classifyLine(line, agentKind, inCodeBlock, prevWasBlankOrStart, sentSet);
 
     if (cls.kind === "blank" || cls.kind === "separator") {
-      if (currentAssistant && proseLines.length > 0 && proseLines[proseLines.length - 1] !== "") {
+      if (draft.current && proseLines.length > 0 && proseLines[proseLines.length - 1] !== "") {
         proseLines.push("");
       }
       prevWasBlankOrStart = true;
@@ -894,7 +909,7 @@ export function parseTerminalOutput(rawText, options = {}) {
       const parts = [cls.text];
       // Join wrapped continuation lines belonging to this TUI bullet item.
       while (i + 1 < contentLines.length) {
-        const next = contentLines[i + 1];
+        const next = contentLines[i + 1] ?? "";
         const nextTrim = next.trim();
         if (!nextTrim) break;
         if (HORIZ_RULE_RE.test(next) || /^\s*(?:[•▪‣○●▸⚠─`]|[-*+]\s|\d+\.\s|#+\s)/.test(next)) break;
@@ -912,7 +927,7 @@ export function parseTerminalOutput(rawText, options = {}) {
       const userParts = [cls.text];
       // Collect wrapped continuation lines belonging to the same user prompt.
       while (i + 1 < contentLines.length) {
-        const next = contentLines[i + 1];
+        const next = contentLines[i + 1] ?? "";
         const nextTrim = next.trim();
         if (
           agentKind === "antigravity" &&
@@ -974,8 +989,9 @@ export function parseTerminalOutput(rawText, options = {}) {
     }
 
     // Diff hunk lines in Pi/Codex without fences: keep as tool detail when immediately following an activity and before prose.
-    if (DIFF_HUNK_RE.test(line) && currentAssistant && proseLines.length === 0 && currentAssistant.activities.length > 0) {
-      const lastAct = currentAssistant.activities[currentAssistant.activities.length - 1];
+    if (DIFF_HUNK_RE.test(line) && draft.current && proseLines.length === 0 && draft.current.activities.length > 0) {
+      const lastAct = draft.current.activities.at(-1);
+      if (!lastAct) continue;
       lastAct.detail = lastAct.detail ? `${lastAct.detail}\n${trimmed}` : trimmed;
       prevWasBlankOrStart = false;
       continue;
@@ -1006,7 +1022,7 @@ export function parseTerminalOutput(rawText, options = {}) {
 // A history-inclusive read can end with an old menu even when the harness has
 // cleared its screen. Keep that text as history and use only the current
 // terminal grid for buttons and for gating the composer.
-export function reconcileLiveControls(history, parsed, screen, options) {
+export function reconcileLiveControls(history: string, parsed: Parsed, screen: string, options: ParseOptions) {
   const live = parseTerminalOutput(screen, options).meta;
   if (!live.picker && !live.approvalLines.length) {
     return parseTerminalOutput(history, { ...options, detectRequests: false });
@@ -1024,7 +1040,7 @@ export function reconcileLiveControls(history, parsed, screen, options) {
   };
 }
 
-export function terminalResetBaseline(rawText) {
+export function terminalResetBaseline(rawText: string) {
   return terminalLines(rawText);
 }
 

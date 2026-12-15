@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
-import { sessionTelemetry } from "../mods/agent-chat/screen/model-picker.js";
-import { pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
+import { sessionTelemetry } from "../mods/agent-chat/screen/model-picker.ts";
+import { pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
 
 const pi = [
   "Previous conversation",

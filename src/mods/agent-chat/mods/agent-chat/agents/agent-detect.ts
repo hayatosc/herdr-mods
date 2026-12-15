@@ -1,4 +1,4 @@
-const FIRST_CLASS_MAP = [
+const FIRST_CLASS_MAP: [string, string[]][] = [
   ["antigravity", ["antigravity", "antigravity-cli", "agy"]],
   ["claude", ["claude-code", "claude code", "claude"]],
   ["codex", ["codex"]],
@@ -10,12 +10,12 @@ const FIRST_CLASS_MAP = [
 
 // A Node process can exec a different entry point without changing the pane
 // or PID. Bind a pending terminal write to its observed launcher and script.
-export function foregroundProgram(name, argv) {
+export function foregroundProgram(name: string | null | undefined, argv: string[] | null | undefined) {
   const binary = String(argv?.[0] || name || "")
     .replace(/\\/g, "/")
     .split("/")
     .pop()
-    .toLowerCase()
+    ?.toLowerCase()
     .replace(/\.exe$/, "");
   if (!binary) return null;
   if (!["node", "bun", "deno"].includes(binary) || !argv?.[1]) return binary;
@@ -24,7 +24,10 @@ export function foregroundProgram(name, argv) {
 }
 
 /** Maps Herdr and foreground identities to a supported session reader. */
-export function detectFirstClassAgent(target, termMeta = null) {
+export function detectFirstClassAgent(
+  target: { app?: string | null | undefined; program?: { key?: string } | null },
+  termMeta: { fgArgv?: string[] | null | undefined; fgName?: string | null | undefined } | null = null,
+) {
   const argv = Array.isArray(termMeta?.fgArgv) ? termMeta.fgArgv : [];
   const script = /(?:^|[/\\])(?:node|bun|deno)(?:\.exe)?$/i.test(argv[0] ?? "") ? argv[1] : null;
   const candidates = [target?.app, target?.program?.key, termMeta?.fgName, argv[0], script]
@@ -36,9 +39,9 @@ export function detectFirstClassAgent(target, termMeta = null) {
     const base = path
       .split("/")
       .pop()
-      .replace(/\.(exe|cmd|js|mjs|cjs)$/, "");
+      ?.replace(/\.(exe|cmd|js|mjs|cjs)$/, "");
     for (const [agent, needles] of FIRST_CLASS_MAP) {
-      if (needles.includes(base)) {
+      if (base && needles.includes(base)) {
         return agent;
       }
     }

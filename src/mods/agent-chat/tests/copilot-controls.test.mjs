@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
-import { pickerRowAvailable, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
+import { pickerRowAvailable, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
 
 // Reduced from Copilot CLI 1.0.117 with two models on a local test provider.
 const rule = "─".repeat(64);

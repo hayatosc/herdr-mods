@@ -1,6 +1,7 @@
-import { commandPanel } from "./controls-claude-codex.js";
-import { piCommandDialog } from "./controls-pi.js";
-import { grokContext, grokModel, grokPicker } from "./controls-grok.js";
+import type { Choice, Picker, Dialog, Telemetry, SessionInfo } from "./types.ts";
+import { commandPanel } from "./controls-claude-codex.ts";
+import { piCommandDialog } from "./controls-pi.ts";
+import { grokContext, grokModel, grokPicker } from "./controls-grok.ts";
 
 // These controls mirror the running TUI's visible rows. Catalogs, saved
 // defaults and the highlighted row can all differ from the session model.
@@ -13,7 +14,7 @@ const piStats =
 // An arbitrary line here could instead be a newer response after an old menu.
 const piRtkStatus = /^RTK disabled: rtk (?:binary not found in PATH|\d+\.\d+\.\d+ is too old \(need >= 0\.23\.0\))$/;
 const piThroughput = /^(?:(.*?)\s+)?⚡\s+~?[\d.]+\s+tok\/s(?:\s+\([\d.,]+t in [\d.]+s\))?(?: · session ~?[\d.]+ tok\/s)?$/u;
-function piExtensionStatus(line) {
+function piExtensionStatus(line: string) {
   const speed = line.match(piThroughput);
   return speed ? !speed[1] || piRtkStatus.test(speed[1]) : piRtkStatus.test(line);
 }
@@ -21,19 +22,20 @@ const codexFooter = /^\s*(GPT-[^·│]+?)\s*[·│]\s*(?:[~\/]|[a-z]:[\\/]|Conte
 const claudeName = /\b((?:Opus|Sonnet|Haiku|Fable)\s+\d+(?:\.\d+)?)/i;
 const agyStatusModel = /^\s*(?:\S+\s+)?(?:READY|WORKING|IDLE|BLOCKED|DONE)\s*│\s*\s+(.+?)(?:\s{2,}|\s*│|$)/i;
 
-function piFooterModel(line) {
+function piFooterModel(line: string) {
   const right = line.match(piStats)?.[2];
   if (!right) return null;
   const match = /^(?:\(([^)]+)\)\s+)?(.+)$/.exec(right);
-  return { provider: match[1] || null, model: match[2].split(" → ")[0] };
+  if (!match) return null;
+  return { provider: match[1] || null, model: (match[2] ?? "").split(" → ")[0] };
 }
 
-export function activeTerminalContext(lines, agent) {
+export function activeTerminalContext(lines: string[], agent: string) {
   if (agent === "grok") return grokContext(lines);
   // Stop at conversation text, even when an old footer is still on screen
   // behind a newer response or model-switch confirmation.
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
-    const line = lines[i].trim();
+    const line = (lines[i] ?? "").trim();
     if (!line || rule.test(line) || /^⚡\s+[\d.]+\s+tok\/s|^\? for shortcuts\b/i.test(line)) continue;
     if (agent === "pi") {
       if (piExtensionStatus(line)) continue;
@@ -61,11 +63,11 @@ export function activeTerminalContext(lines, agent) {
 // The JSONL/SQLite reader can report cost or cumulative tokens. These are
 // fallbacks only, and a metric from a previous model must not reappear after
 // a live switch while we are still reading the old transcript revision.
-export function sessionTelemetry(meta, session, previous) {
+export function sessionTelemetry(meta: Telemetry, session: SessionInfo | null, previous: Telemetry | null) {
   const sourceModel = session ? session.model : previous?.model;
   const sourceProvider = session ? session.provider : previous?.modelProvider;
   const model = meta.activeModel || sourceModel || meta.model || null;
-  const modelKey = (value) => value?.toLowerCase().split(" • ")[0] ?? null;
+  const modelKey = (value: string | null | undefined) => value?.toLowerCase().split(" • ")[0] ?? null;
   const modelProvider =
     meta.modelProvider ||
     (!meta.activeModel || modelKey(meta.activeModel) === modelKey(session?.modelId || sourceModel) ? (sourceProvider ?? null) : null);
@@ -85,15 +87,15 @@ export function sessionTelemetry(meta, session, previous) {
   return { model, modelProvider, sessionUsage: sessionUsage ?? null, context: meta.context || (compatible ? sessionUsage.value : null) };
 }
 
-export function piFooterProvider(lines) {
+export function piFooterProvider(lines: string[]) {
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
-    const model = piFooterModel(lines[i]);
+    const model = piFooterModel(lines[i] ?? "");
     if (model) return model.provider;
   }
   return null;
 }
 
-export function activeTerminalModel(lines, kind) {
+export function activeTerminalModel(lines: string[], kind: string) {
   if (kind === "grok") return grokModel(lines);
   const tail = lines.filter((line) => line.trim()).slice(-8);
   if (kind === "copilot") {
@@ -108,14 +110,14 @@ export function activeTerminalModel(lines, kind) {
     );
   }
   for (let i = tail.length - 1; i >= 0; i--) {
-    const line = tail[i];
+    const line = tail[i] ?? "";
     if (kind === "pi") {
       const model = piFooterModel(line);
       if (model) return model.model;
     }
     if (kind === "codex") {
       const footer = line.match(codexFooter);
-      if (footer) return footer[1].trim();
+      if (footer) return (footer[1] ?? "").trim();
     }
   }
   if (kind === "opencode") {
@@ -124,9 +126,9 @@ export function activeTerminalModel(lines, kind) {
   }
   if (kind === "claude") {
     for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
+      const line = lines[i] ?? "";
       const confirmation = /^\s*(?:⎿|└)\s+(?:Set model to|Switched to)\s/i.test(line);
-      const banner = i > 0 && /Claude Code v[\d.]+/.test(lines[i - 1]) && /\s·\s/.test(line);
+      const banner = i > 0 && /Claude Code v[\d.]+/.test(lines[i - 1] ?? "") && /\s·\s/.test(line);
       if (confirmation || banner) {
         const selected = line.match(claudeName);
         if (selected) return selected[1];
@@ -135,14 +137,14 @@ export function activeTerminalModel(lines, kind) {
   }
   if (kind === "antigravity") {
     for (let i = lines.length - 1; i >= 0; i--) {
-      const reported = lines[i].match(agyStatusModel);
-      if (reported) return reported[1].trim();
-      const confirmed = lines[i].match(/^\s*[└⎿]\s*Model set to\s+(.+?)\s*$/i);
+      const reported = (lines[i] ?? "").match(agyStatusModel);
+      if (reported) return (reported[1] ?? "").trim();
+      const confirmed = (lines[i] ?? "").match(/^\s*[└⎿]\s*Model set to\s+(.+?)\s*$/i);
       if (confirmed) return confirmed[1];
-      const footer = lines[i].match(/^\s*\? for shortcuts\s{2,}(.+?)\s*$/i);
+      const footer = (lines[i] ?? "").match(/^\s*\? for shortcuts\s{2,}(.+?)\s*$/i);
       if (footer) return footer[1];
       if (lines.slice(Math.max(0, i - 3), i).some((line) => /Antigravity CLI\s+\d+\.\d+/i.test(line))) {
-        const banner = lines[i].replace(/^[\s▄▀█]+/, "").trim();
+        const banner = (lines[i] ?? "").replace(/^[\s▄▀█]+/, "").trim();
         if (/^(?:Orchestrator|Gemini|Claude|GPT|Llama)\b/i.test(banner) && !banner.includes("@")) return banner;
       }
     }
@@ -150,7 +152,7 @@ export function activeTerminalModel(lines, kind) {
   return null;
 }
 
-function antigravityPicker(lines, end) {
+function antigravityPicker(lines: string[], end: number): Dialog | null {
   const tail = lines
     .slice(Math.max(0, end - 8), end)
     .map((line) => line.trim())
@@ -160,10 +162,10 @@ function antigravityPicker(lines, end) {
   let panelEnd = end;
   while (
     panelEnd &&
-    (!lines[panelEnd - 1].trim() ||
-      agyStatusModel.test(lines[panelEnd - 1]) ||
-      /^\s*(?:auto|plan|accept-edits)\s*·\s*\S/i.test(lines[panelEnd - 1]) ||
-      /^\s*(?:Gemini|Claude|Orchestrator|GPT|Llama)\b[^│·]{1,80}\s·\s(?:low|medium|high|max|auto)\s*$/i.test(lines[panelEnd - 1]))
+    (!(lines[panelEnd - 1] ?? "").trim() ||
+      agyStatusModel.test(lines[panelEnd - 1] ?? "") ||
+      /^\s*(?:auto|plan|accept-edits)\s*·\s*\S/i.test(lines[panelEnd - 1] ?? "") ||
+      /^\s*(?:Gemini|Claude|Orchestrator|GPT|Llama)\b[^│·]{1,80}\s·\s(?:low|medium|high|max|auto)\s*$/i.test(lines[panelEnd - 1] ?? ""))
   )
     panelEnd--;
   const panelKeys = lines[panelEnd - 1]?.trim() || "";
@@ -172,7 +174,7 @@ function antigravityPicker(lines, end) {
   let searchEnd = panelEnd;
   if (/^\? for shortcuts(?:\s{2,}\S.*)?$/.test(panelKeys)) {
     searchEnd--;
-    while (searchEnd && !lines[searchEnd - 1].trim()) searchEnd--;
+    while (searchEnd && !(lines[searchEnd - 1] ?? "").trim()) searchEnd--;
   }
   if (
     /^\s*Keyboard:\s*↑\/↓ Navigate\s+←\/→ Prev\/Next File\s+enter Open File\s+ctrl\+g Open in Editor\s+esc Close Search\s*$/i.test(
@@ -217,10 +219,11 @@ function antigravityPicker(lines, end) {
       const rows = first < 0 ? [] : body.slice(first).map((line) => line.match(/^(>\s+)?(\d+)\.\s+(.+)$/));
       if (
         rows.length === Number(categories[1]) &&
-        rows.every((row, i) => row && Number(row[2]) === i + 1) &&
+        rows.every((row) => row !== null) &&
+        rows.every((row, i) => Number(row[2]) === i + 1) &&
         rows.filter((row) => row[1]).length === 1
       ) {
-        const options = rows.map((row) => ({ text: row[3], selected: !!row[1], ordinal: Number(row[2]) }));
+        const options = rows.map((row) => ({ text: row[3] ?? "", selected: !!row[1], ordinal: Number(row[2]) }));
         return {
           start,
           picker: modelMenu("antigravity-feedback", "Choose a feedback category", options, "enter", null, rows.length, "Cancel"),
@@ -242,7 +245,7 @@ function antigravityPicker(lines, end) {
   }
   if (/^↑\/↓ Scroll\s*·\s*pgup\/pgdown Page\s*·\s*ctrl\+end Bottom\s*·\s*ctrl\+home Top\s*·\s*esc Close$/i.test(panelKeys)) {
     const start = lines.slice(0, panelEnd - 1).findLastIndex((line) => /^\s*└\s+\S/.test(line));
-    const title = start < 0 ? "Antigravity output" : lines[start].trim().slice(1).trim();
+    const title = start < 0 ? "Antigravity output" : (lines[start] ?? "").trim().slice(1).trim();
     return nativeDialog(Math.max(0, start), title, "Open the terminal to scroll or close this output.");
   }
   if (
@@ -256,9 +259,10 @@ function antigravityPicker(lines, end) {
     };
   }
   let footer = end - 1;
-  while (footer >= Math.max(0, end - 8) && !/^\s*Keyboard:\s*(?:↑\/?↓ Navigate\b|esc Clear search\s*$)/i.test(lines[footer])) footer--;
-  if (footer >= 0 && /^\s*Keyboard:/.test(lines[footer])) {
-    const panels = [
+  while (footer >= Math.max(0, end - 8) && !/^\s*Keyboard:\s*(?:↑\/?↓ Navigate\b|esc Clear search\s*$)/i.test(lines[footer] ?? ""))
+    footer--;
+  if (footer >= 0 && /^\s*Keyboard:/.test(lines[footer] ?? "")) {
+    const panels: [RegExp, RegExp, string][] = [
       [/^Settings$/, /←\/→ Change\s+enter Select\s+esc Clear Search\/Exit/i, "Settings"],
       [/^MCP Servers$/, /enter Actions\s+esc Exit/i, "MCP servers"],
       [/^Artifacts$/, /p preview\s+enter open\s+ctrl\+g open in editor\s+esc Dismiss/i, "Artifacts"],
@@ -266,13 +270,13 @@ function antigravityPicker(lines, end) {
       [/^Antigravity CLI\s+general\s+commands\s+shortcuts\b/i, /←\/→ Switch View\s+esc Close/i, "Help"],
     ];
     for (const [title, keys, label] of panels) {
-      if (!keys.test(lines[footer])) continue;
+      if (!keys.test(lines[footer] ?? "")) continue;
       const start = lines.slice(0, footer).findLastIndex((line) => title.test(line.trim()));
       if (start >= 0) return nativeDialog(start, label, "Open the terminal to use this Antigravity panel.");
     }
     if (
-      !/enter Select\s+esc Go Back/i.test(lines[footer]) &&
-      /^\s*Keyboard:\s*↑\/?↓ Navigate\s+.+\besc (?:Close|Go Back|Cancel|Dismiss|Exit)\s*$/i.test(lines[footer]) &&
+      !/enter Select\s+esc Go Back/i.test(lines[footer] ?? "") &&
+      /^\s*Keyboard:\s*↑\/?↓ Navigate\s+.+\besc (?:Close|Go Back|Cancel|Dismiss|Exit)\s*$/i.test(lines[footer] ?? "") &&
       footer === panelEnd - 1
     ) {
       const border = lines.slice(0, footer).findLastIndex((line) => rule.test(line));
@@ -281,24 +285,25 @@ function antigravityPicker(lines, end) {
   }
   if (
     footer < 0 ||
-    !/^\s*Keyboard:\s*(?:↑\/?↓ Navigate\b.*enter Select\s+esc (?:Go Back|Clear search)|esc Clear search)\s*$/i.test(lines[footer])
+    !/^\s*Keyboard:\s*(?:↑\/?↓ Navigate\b.*enter Select\s+esc (?:Go Back|Clear search)|esc Clear search)\s*$/i.test(lines[footer] ?? "")
   )
     return null;
   let start = footer - 1;
-  while (start >= 0 && !/^\s*Switch Model\s*$/i.test(lines[start])) {
-    if ((rule.test(lines[start]) && !/^\s*Search:/.test(lines[start - 1] ?? "")) || /^\s*Keyboard:/.test(lines[start])) return null;
+  while (start >= 0 && !/^\s*Switch Model\s*$/i.test(lines[start] ?? "")) {
+    if ((rule.test(lines[start] ?? "") && !/^\s*Search:/.test(lines[start - 1] ?? "")) || /^\s*Keyboard:/.test(lines[start] ?? ""))
+      return null;
     start--;
   }
   if (start < 0) return null;
   const body = lines.slice(start + 1, footer);
   const search = body.findIndex((line) => /^\s*Search:/.test(line));
   if (search < 0) return null;
-  const query = body[search].trim().slice("Search:".length).trimStart();
-  const options = [];
+  const query = (body[search] ?? "").trim().slice("Search:".length).trimStart();
+  const options: Choice[] = [];
   let adjustment = null;
-  let details = [];
+  let details: string[] = [];
   for (let i = search + 1; i < body.length; i++) {
-    const line = body[i].trim();
+    const line = (body[i] ?? "").trim();
     if (!line || /^[_─]+$/.test(line) || (query && line === `No models match "${query}"`)) continue;
     const control = line.match(/^(?:[▸▹>]\s*)?(Effort|Planner|Executor)\b/i);
     if (control) {
@@ -338,44 +343,51 @@ function antigravityPicker(lines, end) {
     "enter",
     null,
     null,
-    /esc Clear search/i.test(lines[footer]) ? "Clear search" : "Go back",
+    /esc Clear search/i.test(lines[footer] ?? "") ? "Clear search" : "Go back",
   );
   picker.searchQuery = query;
-  picker.adjustment = lines[footer].match(/←\/→(?:\/tab)?\s+(Effort|Planner|Executor)\b/i)?.[1] || adjustment;
-  picker.multipleFields = /\btab Next Field\b/i.test(lines[footer]);
+  picker.adjustment = (lines[footer] ?? "").match(/←\/→(?:\/tab)?\s+(Effort|Planner|Executor)\b/i)?.[1] || adjustment;
+  picker.multipleFields = /\btab Next Field\b/i.test(lines[footer] ?? "");
   picker.details = details;
   picker.notice = "Antigravity saves the selected model for future sessions.";
   return { start, picker };
 }
 
-function piPicker(lines, end) {
+function piPicker(lines: string[], end: number): Dialog | null {
   let controls = end - 1;
-  while (controls > Math.max(0, end - 5) && !/^\s*Enter to select\b/i.test(lines[controls]) && lines[controls - 1].trim()) controls--;
+  while (controls > Math.max(0, end - 5) && !/^\s*Enter to select\b/i.test(lines[controls] ?? "") && (lines[controls - 1] ?? "").trim())
+    controls--;
   const footer = lines
     .slice(controls, end)
     .map((s) => s.trim())
     .join(" ");
   if (!/^Enter to select\b.*\bcancel$/i.test(footer)) return null;
   let start = controls;
-  while (start > 0 && !rule.test(lines[start - 1])) start--;
+  while (start > 0 && !rule.test(lines[start - 1] ?? "")) start--;
   const section = lines.slice(start, controls);
-  const options = [];
+  const options: Choice[] = [];
   let position = null;
   let total = null;
   let modelName = false;
   const queryLine = section.find((line) => /^>($| )/u.test(line));
   for (let i = 0; i < section.length; i++) {
-    let line = section[i];
+    let line = section[i] ?? "";
     // Pi's Text wraps each catalog entry onto unindented physical lines.
     // Only join continuations of a selectable row, never the next row.
     if (/^(?:→ | {2}✓ | {4}\S)/u.test(line)) {
-      while (i + 1 < section.length && /^\S/u.test(section[i + 1]) && !section[i + 1].startsWith("→ ")) {
-        line += " " + section[++i].trim();
+      while (i + 1 < section.length && /^\S/u.test(section[i + 1] ?? "") && !(section[i + 1] ?? "").startsWith("→ ")) {
+        line += " " + (section[++i] ?? "").trim();
       }
     }
     const row = line.match(/^\s*(→)?\s*(✓)?\s*([^\s>]+)(?:\s+\((.+)\))?\s+\[([^\]]+)\](?:\s+·\s+default)?\s*$/u);
     if (row) {
-      options.push({ text: row[3], description: row[4] || "", provider: row[5], current: Boolean(row[2]), selected: Boolean(row[1]) });
+      options.push({
+        text: row[3] ?? "",
+        description: row[4] || "",
+        provider: row[5] ?? "",
+        current: Boolean(row[2]),
+        selected: Boolean(row[1]),
+      });
     }
     const count = line.match(/^\s*\((\d+)\/(\d+)\)\s*$/);
     if (count) {
@@ -394,17 +406,17 @@ function piPicker(lines, end) {
 
 // Pi's extension select/confirm dialog has horizontal rules and a padded
 // arrow cursor. The model selector uses different rows and different keys.
-function piChoicePicker(lines, end, clipped = false) {
+function piChoicePicker(lines: string[], end: number, clipped = false): Dialog | null {
   let footer = end - 1;
   let knownKeys = false;
   if (clipped) {
     // A tall wrapped list can fill the viewport before Pi draws the key
     // hints and bottom rule. Its list position and final cwd still survive.
     if (!/^(?:~(?:[/\\].*)?|\/\S.*|[a-z]:[/\\].*)$/i.test(lines[footer]?.trim() ?? "")) return null;
-    while (footer > 0 && !lines[footer - 1].trim()) footer--;
+    while (footer > 0 && !(lines[footer - 1] ?? "").trim()) footer--;
     if (!/^\s+\(\d+\/\d+\)\s*$/.test(lines[footer - 1] ?? "")) return null;
   } else {
-    while (footer > 0 && end - footer < 4 && lines[footer - 1].trim()) footer--;
+    while (footer > 0 && end - footer < 4 && (lines[footer - 1] ?? "").trim()) footer--;
     const keys = lines
       .slice(footer, end)
       .map((line) => line.trim())
@@ -413,10 +425,10 @@ function piChoicePicker(lines, end, clipped = false) {
     knownKeys = /^↑↓ navigate\s+enter select\s+escape\/ctrl\+c cancel$/i.test(keys);
   }
   let start = footer - 1;
-  while (start >= 0 && !rule.test(lines[start])) start--;
+  while (start >= 0 && !rule.test(lines[start] ?? "")) start--;
   if (start < 0) return null;
   const body = lines.slice(start + 1, footer);
-  while (body.length && !body[0].trim()) body.shift();
+  while (body.length && !(body[0] ?? "").trim()) body.shift();
   const split = body.findIndex((line) => !line.trim());
   if (split < 1) return null;
   // Include the confirm dialog's reason in its identity, even when the two
@@ -429,7 +441,7 @@ function piChoicePicker(lines, end, clipped = false) {
   // Searchable extension selectors place their own editor between the title
   // and list. A filter typed directly in the terminal belongs to that editor.
   if (/^>(?:\s|$)/.test(body[split + 1]?.trim() ?? "") && !body[split + 2]?.trim()) {
-    if (rows[0].trim() !== ">" || !rows.some((row) => /^ *→ \S/u.test(row))) {
+    if ((rows[0] ?? "").trim() !== ">" || !rows.some((row) => /^ *→ \S/u.test(row))) {
       return {
         start,
         picker: {
@@ -448,8 +460,8 @@ function piChoicePicker(lines, end, clipped = false) {
   if (count) rows.pop();
   const cursor = rows.find((line) => /^ *→ \S/u.test(line))?.match(/^( *)→ /u);
   if (!cursor) return null;
-  const indent = cursor[1],
-    options = [];
+  const indent = cursor[1] ?? "";
+  const options: Choice[] = [];
   for (const row of rows) {
     const selected = row.startsWith(indent + "→ ");
     if (selected || row.startsWith(indent + "  ")) {
@@ -457,15 +469,16 @@ function piChoicePicker(lines, end, clipped = false) {
       if (!text) return null;
       options.push({ text, selected });
     } else if (options.length && row.startsWith(indent) && /^\S/.test(row.slice(indent.length))) {
-      options.at(-1).text += " " + row.trim();
+      const last = options.at(-1);
+      if (last) last.text += " " + row.trim();
     } else return null;
   }
   const selected = options.findIndex((o) => o.selected);
   if (options.filter((o) => o.selected).length !== 1) return null;
   const position = count ? Number(count[1]) : null,
     total = count ? Number(count[2]) : null;
-  if (count && (position <= selected || position + options.length - selected - 1 > total)) return null;
-  if (clipped && (options.length < 2 || total <= options.length)) return null;
+  if (position !== null && total !== null && (position <= selected || position + options.length - selected - 1 > total)) return null;
+  if (clipped && (options.length < 2 || total === null || total <= options.length)) return null;
   if (!knownKeys)
     return {
       start,
@@ -486,7 +499,15 @@ function piChoicePicker(lines, end, clipped = false) {
   return { start, picker: modelMenu("pi-choice", title, options, "enter", position, total, "Cancel") };
 }
 
-function modelMenu(kind, title, options, confirmKey, position, total, cancelLabel = null) {
+export function modelMenu(
+  kind: string,
+  title: string,
+  options: Choice[],
+  confirmKey: string | null,
+  position: number | null,
+  total: number | null,
+  cancelLabel: string | null = null,
+): Picker {
   const lines = [];
   let provider = null;
   for (const opt of options) {
@@ -502,12 +523,12 @@ function modelMenu(kind, title, options, confirmKey, position, total, cancelLabe
   return { kind, title, lines, options, selectedOptionIdx, confirmKey, position, total, cancelLabel };
 }
 
-function copilotTrustPicker(lines, end) {
+function copilotTrustPicker(lines: string[], end: number): Dialog | null {
   // Copilot reports idle even while its first-run trust dialog owns input.
   // Match its live modal frame, including the inner bordered directory.
   if (!/^\s*╰─+╯\s*$/u.test(lines[end - 1] ?? "")) return null;
   let start = end - 2;
-  while (start >= 0 && /^\s*│.*│\s*$/u.test(lines[start])) start--;
+  while (start >= 0 && /^\s*│.*│\s*$/u.test(lines[start] ?? "")) start--;
   if (!/^\s*╭─+╮\s*$/u.test(lines[start] ?? "")) return null;
   const body = lines.slice(start + 1, end - 1).map((line) => line.trim().slice(1, -1).trim());
   if (body[0] !== "Confirm folder trust") return null;
@@ -516,16 +537,21 @@ function copilotTrustPicker(lines, end) {
   const footer = body.findIndex((line) => line.startsWith("↑/↓ to navigate"));
   const box = body.findIndex((line) => /^╭─+╮$/u.test(line));
   const folder =
-    box > 0 && /^╰─+╯$/u.test(body[box + 2] ?? "") ? body[box + 1].match(/^│\s*((?:\/|[A-Za-z]:[\\/]|\\\\)[^│]*?)\s*│$/u)?.[1] : null;
+    box > 0 && /^╰─+╯$/u.test(body[box + 2] ?? "")
+      ? (body[box + 1] ?? "").match(/^│\s*((?:\/|[A-Za-z]:[\\/]|\\\\)[^│]*?)\s*│$/u)?.[1]
+      : null;
   const title = folder ? "Confirm folder trust · " + folder : body[0];
   const rows = firstOption >= 0 && footer > firstOption ? body.slice(firstOption, footer).filter(Boolean) : [];
   const keys = footer >= 0 ? body.slice(footer).filter(Boolean).join(" ") : "";
   const labels = ["Yes", "Yes, and remember this folder for future sessions", "No (Esc)"];
-  const options = [];
+  const options: Choice[] = [];
   for (const line of rows) {
     const match = /^(?:(❯)\s+)?(\d+)\.\s+(.+)$/u.exec(line);
-    if (match) options.push({ ordinal: Number(match[2]), text: match[3], selected: Boolean(match[1]) });
-    else if (options.length) options.at(-1).text += " " + line;
+    if (match) options.push({ ordinal: Number(match[2]), text: match[3] ?? "", selected: Boolean(match[1]) });
+    else if (options.length) {
+      const last = options.at(-1);
+      if (last) last.text += " " + line;
+    }
   }
   if (
     question < 0 ||
@@ -557,17 +583,17 @@ function copilotTrustPicker(lines, end) {
   return { start, picker };
 }
 
-function nativeDialog(start, title, notice) {
+function nativeDialog(start: number, title: string, notice: string | null): Dialog {
   return { start, picker: { kind: "terminal-only", title, notice, options: [], lines: [], selectedOptionIdx: -1 } };
 }
 
-function copilotCommandDialog(lines, end) {
+function copilotCommandDialog(lines: string[], end: number): Dialog | null {
   // The ready composer and command dialogs can both be idle. A dialog can
   // own keystrokes that would otherwise post to the conversation.
   let bottom = end - 1;
   const boxed = /^\s*╰─{4,}╯\s*$/u.test(lines[bottom] ?? "");
   if (boxed || rule.test(lines[bottom] ?? "")) bottom--;
-  while (bottom >= 0 && (!lines[bottom].trim() || (boxed && /^\s*│\s*│\s*$/u.test(lines[bottom])))) bottom--;
+  while (bottom >= 0 && (!(lines[bottom] ?? "").trim() || (boxed && /^\s*│\s*│\s*$/u.test(lines[bottom] ?? "")))) bottom--;
   const footer = (lines[bottom] ?? "")
     .trim()
     .replace(/^│\s*|\s*│$/gu, "")
@@ -575,9 +601,9 @@ function copilotCommandDialog(lines, end) {
   if (
     /^search · ↑↓ navigate · esc close(?:\s{2,}\S.*)?$/u.test(footer) &&
     bottom > 2 &&
-    /^\s*▀{6,}\s*$/u.test(lines[bottom - 1]) &&
-    /^\s*❯\s/.test(lines[bottom - 2]) &&
-    /^\s*▄{6,}\s*$/u.test(lines[bottom - 3])
+    /^\s*▀{6,}\s*$/u.test(lines[bottom - 1] ?? "") &&
+    /^\s*❯\s/.test(lines[bottom - 2] ?? "") &&
+    /^\s*▄{6,}\s*$/u.test(lines[bottom - 3] ?? "")
   ) {
     return nativeDialog(bottom - 3, "Search messages", "Open the terminal to search the session.");
   }
@@ -587,7 +613,7 @@ function copilotCommandDialog(lines, end) {
   if (!/(?:^| · )esc (?:to )?(?:close|cancel|dismiss|go back|back|exit)(?: · |$)/iu.test(footer)) return null;
   let start = bottom - 1;
   const border = boxed ? /^\s*╭─{4,}╮\s*$/u : rule;
-  while (start >= 0 && !border.test(lines[start])) start--;
+  while (start >= 0 && !border.test(lines[start] ?? "")) start--;
   if (!boxed && !footer.includes(" · ")) return null;
   if (start < 0) {
     const nativeKeys =
@@ -602,15 +628,15 @@ function copilotCommandDialog(lines, end) {
   return { ...result, privateFields: true };
 }
 
-function copilotModelPicker(lines, end) {
+function copilotModelPicker(lines: string[], end: number): Dialog | null {
   // Copilot draws a half-block search field on truecolor terminals; its
   // low-color variant uses two horizontal rules instead.
-  const searchBottom = (line) => rule.test(line) || /^\s*▀{6,}\s*$/u.test(line);
+  const searchBottom = (line: string) => rule.test(line) || /^\s*▀{6,}\s*$/u.test(line);
   let footer = end - 1;
-  while (footer >= Math.max(0, end - 5) && !searchBottom(lines[footer])) footer--;
-  if (footer < 2 || !searchBottom(lines[footer]) || !/^\s*❯\s+/.test(lines[footer - 1])) return null;
-  const matchingTop = rule.test(lines[footer]) ? rule : /^\s*▄{6,}\s*$/u;
-  if (!matchingTop.test(lines[footer - 2])) return null;
+  while (footer >= Math.max(0, end - 5) && !searchBottom(lines[footer] ?? "")) footer--;
+  if (footer < 2 || !searchBottom(lines[footer] ?? "") || !/^\s*❯\s+/.test(lines[footer - 1] ?? "")) return null;
+  const matchingTop = rule.test(lines[footer] ?? "") ? rule : /^\s*▄{6,}\s*$/u;
+  if (!matchingTop.test(lines[footer - 2] ?? "")) return null;
   const keys = lines
     .slice(footer + 1, end)
     .map((line) => line.trim())
@@ -618,23 +644,23 @@ function copilotModelPicker(lines, end) {
   if (!/\bshift\+tab group: .+\besc to cancel$/i.test(keys)) return null;
   const search = footer - 2;
   let start = search - 1;
-  while (start >= 0 && !rule.test(lines[start])) start--;
+  while (start >= 0 && !rule.test(lines[start] ?? "")) start--;
   const body = lines.slice(start + 1, search);
   const heading = body.findIndex((line) => /^\s*(?:Session only\.|Choose the default model for future sessions\.)/i.test(line));
   const fallback = () => nativeDialog(Math.max(0, start), "Copilot model selector", "Open the terminal to use this model selector.");
   if (
     start < 0 ||
     heading < 0 ||
-    !/^\s*Session only\./.test(body[heading]) ||
+    !/^\s*Session only\./.test(body[heading] ?? "") ||
     !/\benter to select · esc to cancel$/i.test(keys) ||
-    !/^\s*❯\s+/.test(lines[search + 1])
+    !/^\s*❯\s+/.test(lines[search + 1] ?? "")
   )
     return fallback();
-  const field = lines[search + 1].replace(/^\s*❯\s+/, "");
+  const field = (lines[search + 1] ?? "").replace(/^\s*❯\s+/, "");
   const query = field === "Search models…" ? "" : field;
   const listStart = body.findIndex((line, i) => i > heading && !line.trim());
   if (listStart < 0) return fallback();
-  const options = [];
+  const options: Choice[] = [];
   let group = null;
   let hasListContent = false;
   for (const original of body.slice(listStart + 1)) {
@@ -654,7 +680,7 @@ function copilotModelPicker(lines, end) {
     }
     const row = /^ (❯| ) (\S.*)$/u.exec(line);
     if (!row) return fallback();
-    const text = row[2].replace(/\s+✓$/u, "");
+    const text = (row[2] ?? "").replace(/\s+✓$/u, "");
     options.push({
       text,
       group,
@@ -673,9 +699,9 @@ function copilotModelPicker(lines, end) {
   return { start, picker };
 }
 
-function copilotPermissionMode(lines, end) {
+function copilotPermissionMode(lines: string[], end: number): Dialog | null {
   let footer = end - 1;
-  while (footer > Math.max(0, end - 5) && !/^\s*1-3 to select\b/.test(lines[footer]) && lines[footer - 1].trim()) footer--;
+  while (footer > Math.max(0, end - 5) && !/^\s*1-3 to select\b/.test(lines[footer] ?? "") && (lines[footer - 1] ?? "").trim()) footer--;
   const controls = lines
     .slice(footer, end)
     .map((line) => line.trim())
@@ -685,21 +711,23 @@ function copilotPermissionMode(lines, end) {
   const fallback = () => nativeDialog(Math.max(0, start), "Copilot permissions", "Open the terminal to review this permission mode.");
   if (start < 0 || controls !== "1-3 to select · ↑/↓ to navigate · enter to confirm · esc to cancel") return fallback();
   const content = lines.slice(start + 1, footer);
-  while (content.length && !content[0].trim()) content.shift();
+  while (content.length && !(content[0] ?? "").trim()) content.shift();
   const split = content.findIndex((line) => !line.trim());
-  const options = [];
+  const options: Choice[] = [];
   for (const line of content.slice(0, split < 0 ? content.length : split)) {
     const row = /^\s*(❯)?\s*([1-3])\.\s+(Manual Approval|Assisted Permissions|Allow All)(\s+✓)?\s{2,}(.+)$/u.exec(line);
     if (row)
       options.push({
-        text: row[3],
+        text: row[3] ?? "",
         ordinal: Number(row[2]),
         current: Boolean(row[4]),
         selected: Boolean(row[1]),
-        description: row[5].trim(),
+        description: (row[5] ?? "").trim(),
       });
-    else if (/^\s+\S/.test(line) && !/^\s*(?:❯\s*)?\d+\./.test(line) && options.length) options.at(-1).description += " " + line.trim();
-    else return fallback();
+    else if (/^\s+\S/.test(line) && !/^\s*(?:❯\s*)?\d+\./.test(line) && options.length) {
+      const last = options.at(-1);
+      if (last) last.description = (last.description ?? "") + " " + line.trim();
+    } else return fallback();
   }
   if (
     options.map((row) => row.ordinal + ":" + row.text).join("|") !== "1:Manual Approval|2:Assisted Permissions|3:Allow All" ||
@@ -719,7 +747,7 @@ function copilotPermissionMode(lines, end) {
   return { start, picker };
 }
 
-function openCodePicker(lines, end) {
+function openCodePicker(lines: string[], end: number): Dialog | null {
   if (
     lines[end - 1]?.trim() === "opencode.ai" &&
     lines.some((line) => /^\s*opencode \/ stats\b/i.test(line)) &&
@@ -730,7 +758,7 @@ function openCodePicker(lines, end) {
   // OpenCode paints a modal over the underlying chat; both may occupy the
   // same physical lines. Crop to the dialog before interpreting its rows.
   for (let heading = end - 1; heading >= 0; heading--) {
-    const native = /\b(Pair|Update) {3,}esc\b/.exec(lines[heading]);
+    const native = /\b(Pair|Update) {3,}esc\b/.exec(lines[heading] ?? "");
     if (native) {
       const left = native.index,
         right = left + native[0].length;
@@ -749,7 +777,7 @@ function openCodePicker(lines, end) {
     }
     const panel =
       /\b(Search (?:agents|sessions(?: in .+?)?|settings|themes|MCP servers|timeline)|Select variant|Connect an integration|Skills|Help|Status|Usage|Worktrees|Plugins|Fork session|Open)\s{3,}esc(?:\/enter)?\b/i.exec(
-        lines[heading],
+        lines[heading] ?? "",
       );
     if (panel) {
       const left = panel.index;
@@ -757,7 +785,7 @@ function openCodePicker(lines, end) {
         .slice(heading + 1, Math.min(end, heading + 22))
         .map((line) => line.slice(Math.max(0, left - 4), left + panel[0].length).trim());
       if (panel[1] === "Select variant") {
-        const options = [];
+        const options: Choice[] = [];
         let ended = false;
         for (const raw of lines.slice(heading + 1, end)) {
           const label = raw.slice(left, left + panel[0].length).trim();
@@ -785,36 +813,36 @@ function openCodePicker(lines, end) {
           ),
         )
       ) {
-        return nativeDialog(heading, panel[1], "Open the terminal to use this OpenCode dialog.");
+        return nativeDialog(heading, panel[1] ?? "", "Open the terminal to use this OpenCode dialog.");
       }
     }
     // After typing, the query replaces "Search models". The model-specific
     // footer distinguishes this dialog from the identically framed agent picker.
-    const modelFooter = (label) => /(?:un)?favorite\s+ctrl\+f|(?:connect integration|view all integrations)\s+ctrl\+/i.test(label);
-    const empty = lines[heading].indexOf("No results found");
+    const modelFooter = (label: string) => /(?:un)?favorite\s+ctrl\+f|(?:connect integration|view all integrations)\s+ctrl\+/i.test(label);
+    const empty = (lines[heading] ?? "").indexOf("No results found");
     if (
       empty >= 0 &&
-      lines[heading].slice(empty).trimEnd() === "No results found" &&
+      (lines[heading] ?? "").slice(empty).trimEnd() === "No results found" &&
       !lines.slice(heading + 1, heading + 5).some((line) => modelFooter(line.slice(empty)))
     ) {
       for (let i = Math.max(0, heading - 3); i < heading; i++) {
-        if (/^\S.*?\s{3,}esc\b/i.test(lines[i].slice(empty))) {
+        if (/^\S.*?\s{3,}esc\b/i.test((lines[i] ?? "").slice(empty))) {
           return nativeDialog(i, "OpenCode search", "Open the terminal to use this OpenCode dialog.");
         }
       }
     }
-    const placeholder = /Search models\s+esc\b/i.exec(lines[heading]);
-    const title = placeholder || /(\S+(?: \S+)*) {3,}esc\b/i.exec(lines[heading]);
+    const placeholder = /Search models\s+esc\b/i.exec(lines[heading] ?? "");
+    const title = placeholder || /(\S+(?: \S+)*) {3,}esc\b/i.exec(lines[heading] ?? "");
     if (!title) continue;
     const left = title.index;
     const right = left + title[0].length;
     const query = placeholder ? "" : title[1];
-    const options = [];
+    const options: Choice[] = [];
     let group = null;
     let afterBlank = true;
     let noMatches = false;
     for (let i = heading + 1; i < end; i++) {
-      const raw = lines[i];
+      const raw = lines[i] ?? "";
       const label = raw.slice(left, right).trim();
       if (modelFooter(label)) {
         if (!options.some((o) => o.selected) && !(noMatches && !options.length)) break;
@@ -830,8 +858,8 @@ function openCodePicker(lines, end) {
         afterBlank = true;
         continue;
       }
-      const selected = raw[left - 4] === "┃";
-      const current = raw[left - 2] === "▪";
+      const selected = (raw[left - 4] ?? "") === "┃";
+      const current = (raw[left - 2] ?? "") === "▪";
       if (!query && afterBlank && !selected && !current) group = label;
       else options.push({ text: label, provider: group, current, selected });
       afterBlank = false;
@@ -846,35 +874,35 @@ function openCodePicker(lines, end) {
 // closing rule. Never accept a dialog followed by newly printed conversation.
 const piFleetSummary = /^(?:(?:\d+ active (?:agents?|jobs?)|Async runs \d+\/(?:\d+|∞)|\d+ panes?)(?: · .*)? · )?↓\/← to inspect$/u;
 
-export function piFooterRule(lines, end = lines.length) {
+export function piFooterRule(lines: string[], end: number = lines.length) {
   for (let i = end - 1; i >= Math.max(2, end - 8); i--) {
     if (
-      !piStats.test(lines[i]) ||
-      !/^(?:~(?:[/\\]|$)|\/|[a-z]:[/\\]|\\\\)/i.test(lines[i - 1].trim()) ||
+      !piStats.test(lines[i] ?? "") ||
+      !/^(?:~(?:[/\\]|$)|\/|[a-z]:[/\\]|\\\\)/i.test((lines[i - 1] ?? "").trim()) ||
       !lines.slice(i + 1, end).every((line) => !line.trim() || piExtensionStatus(line.trim()))
     )
       continue;
     // pi-subagents mounts its collapsed fleet widget between the editor and cwd.
     // Its expanded inspector owns the keyboard and must not authorize menu keys.
-    const closing = i - (piFleetSummary.test(lines[i - 2].trim()) ? 3 : 2);
-    if (closing >= 0 && rule.test(lines[closing])) return closing;
+    const closing = i - (piFleetSummary.test((lines[i - 2] ?? "").trim()) ? 3 : 2);
+    if (closing >= 0 && rule.test(lines[closing] ?? "")) return closing;
   }
   return -1;
 }
 
-export function piDialogEnd(lines, end = lines.length) {
-  while (end && !lines[end - 1].trim()) end--;
-  let closing = end && rule.test(lines[end - 1]) ? end - 1 : piFooterRule(lines, end);
+export function piDialogEnd(lines: string[], end: number = lines.length) {
+  while (end && !(lines[end - 1] ?? "").trim()) end--;
+  let closing = end && rule.test(lines[end - 1] ?? "") ? end - 1 : piFooterRule(lines, end);
   if (closing < 0) return null;
-  while (closing && !lines[closing - 1].trim()) closing--;
+  while (closing && !(lines[closing - 1] ?? "").trim()) closing--;
   return closing;
 }
 
 // Match the footer first so old menus still present in scrollback cannot
 // become controls. Each CLI places its conversation footer below the menu.
-export function nativeModelPicker(lines, kind, status) {
+export function nativeModelPicker(lines: string[], kind: string, status: string | null): Dialog | null {
   let end = lines.length;
-  while (end && !lines[end - 1].trim()) end--;
+  while (end && !(lines[end - 1] ?? "").trim()) end--;
   // A CLI can keep its idle report while its external Helix editor has the
   // keyboard. Wrappers (including WSL) can also keep the same foreground PID.
   if (
@@ -935,14 +963,15 @@ export function nativeModelPicker(lines, kind, status) {
     if (framed !== null) return piCommandDialog(lines, framed, modelMenu) || piChoicePicker(lines, framed) || piPicker(lines, framed);
     const clipped = piChoicePicker(lines, end, true);
     if (clipped) return clipped;
-    while (end && (!lines[end - 1].trim() || rule.test(lines[end - 1]))) end--;
+    while (end && (!(lines[end - 1] ?? "").trim() || rule.test(lines[end - 1] ?? ""))) end--;
     return end ? piPicker(lines, end) : null;
   }
   if (!end || !["claude", "codex"].includes(kind)) return null;
   const panel = commandPanel(lines, end, kind, modelMenu);
   if (panel) return panel;
   let controls = end - 1;
-  while (controls > Math.max(0, end - 4) && !/^\s*(?:s to use|enter )/i.test(lines[controls]) && lines[controls - 1].trim()) controls--;
+  while (controls > Math.max(0, end - 4) && !/^\s*(?:s to use|enter )/i.test(lines[controls] ?? "") && (lines[controls - 1] ?? "").trim())
+    controls--;
   const footer = lines
     .slice(controls, end)
     .map((s) => s.trim())
@@ -957,18 +986,19 @@ export function nativeModelPicker(lines, kind, status) {
   while (
     heading >= 0 &&
     !/^\s*(?:Select model(?: and effort)?|Select reasoning level(?: for .+)?|Advanced reasoning|More reasoning(?: levels)?|Select reasoning effort)\s*$/i.test(
-      lines[heading],
+      lines[heading] ?? "",
     )
   ) {
-    if (rule.test(lines[heading]) || /\b(?:esc back|esc to cancel|enter to confirm|enter to select)\b/i.test(lines[heading])) return null;
+    if (rule.test(lines[heading] ?? "") || /\b(?:esc back|esc to cancel|enter to confirm|enter to select)\b/i.test(lines[heading] ?? ""))
+      return null;
     heading--;
   }
   if (heading < 0) return null;
-  const options = [];
+  const options: Choice[] = [];
   for (const line of lines.slice(heading + 1, controls)) {
     const row = line.match(/^\s*([❯›>])?\s*(\d+)\.\s+(.+?)\s*$/u);
     if (!row) continue;
-    const [label, ...description] = row[3].split(/\s{2,}/);
+    const [label = "", ...description] = (row[3] ?? "").split(/\s{2,}/);
     options.push({
       text: label.replace(/\s*(?:✔|\(current\))\s*/u, "").trim(),
       description: description.join(" "),
@@ -979,7 +1009,15 @@ export function nativeModelPicker(lines, kind, status) {
   }
   if (!options.some((option) => option.selected)) return null;
   const confirmKey = /\bs (?:session|to use this session only)\b/i.test(footer) ? "s" : "enter";
-  const picker = modelMenu(kind, lines[heading].trim(), options, confirmKey, null, null, /esc back$/i.test(footer) ? "Go back" : "Cancel");
+  const picker = modelMenu(
+    kind,
+    (lines[heading] ?? "").trim(),
+    options,
+    confirmKey,
+    null,
+    null,
+    /esc back$/i.test(footer) ? "Go back" : "Cancel",
+  );
   if (kind === "claude") {
     const effort = lines.slice(heading + 1, controls).find((line) => /\beffort\b.*←\/→ to adjust\s*$/i.test(line));
     if (effort) {

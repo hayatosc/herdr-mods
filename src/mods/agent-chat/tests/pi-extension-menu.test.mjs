@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
-import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
+import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
 
 const rule = "─".repeat(86);
 function dialog(title, rows, footer = " ↑↓ navigate  enter select  escape/ctrl+c cancel") {

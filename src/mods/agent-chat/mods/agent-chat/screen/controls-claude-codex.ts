@@ -1,3 +1,4 @@
+import type { Choice, Dialog, MenuBuilder } from "./types.ts";
 const claudePanelTitles = new Set([
   "Resume session",
   "Memory",
@@ -39,10 +40,10 @@ const codexChoiceTitles = new Set([
 
 // These panels own the terminal input even while the harness reports idle.
 // Match both the native title and its last key hint before exposing controls.
-export function commandPanel(lines, end, agent, menu) {
+export function commandPanel(lines: string[], end: number, agent: string, menu: MenuBuilder): Dialog | null {
   if (!end) return null;
-  const last = lines[end - 1].trim();
-  const panel = (start, title, notice, close = false) => ({
+  const last = (lines[end - 1] ?? "").trim();
+  const panel = (start: number, title: string, notice: string, close = false) => ({
     start,
     picker: {
       kind: close ? "command-panel" : "terminal-only",
@@ -111,9 +112,9 @@ export function commandPanel(lines, end, agent, menu) {
       const track = body[rail]?.match(/─*▲─*/u);
       const labels = body[rail + 1];
       if (confirm && /←\/→ to adjust/i.test(footer) && track && labels) {
-        const column = track.index + track[0].indexOf("▲");
+        const column = (track.index ?? 0) + track[0].indexOf("▲");
         const levels = [...labels.matchAll(/\b(?:low|medium|high|xhigh|max)\b/g)].filter(
-          (m) => m.index >= track.index && m.index < track.index + track[0].length,
+          (m) => m.index >= (track.index ?? 0) && m.index < (track.index ?? 0) + track[0].length,
         );
         const options = levels.map((m) => ({ text: m[0], selected: column >= m.index && column < m.index + m[0].length }));
         if (options.some((o) => o.selected)) {
@@ -124,10 +125,10 @@ export function commandPanel(lines, end, agent, menu) {
       }
     }
     if (title === "Export conversation" && last === "↑/↓ to navigate · Enter to select · Esc to cancel") {
-      const options = [];
+      const options: Choice[] = [];
       for (const line of content) {
         const row = /^(❯\s+)?(Copy to clipboard|Save to file)\s{2,}(.+)$/u.exec(line);
-        if (row) options.push({ selected: Boolean(row[1]), text: row[2], description: row[3], ordinal: options.length + 1 });
+        if (row) options.push({ selected: Boolean(row[1]), text: row[2] ?? "", description: row[3] ?? "", ordinal: options.length + 1 });
       }
       if (options.length === 2 && options.filter((o) => o.selected).length === 1) {
         return { start: frame, picker: menu("claude-choice", title, options, "enter", null, null, "Cancel") };
@@ -147,7 +148,7 @@ export function commandPanel(lines, end, agent, menu) {
     };
   }
   const previousFooter = lines.slice(0, end - 1).findLastIndex((line) => line.trim() === last);
-  const find = (re) => {
+  const find = (re: RegExp) => {
     const index = lines.slice(0, end - 1).findLastIndex((line) => re.test(line.trim()));
     return index > previousFooter ? index : -1;
   };
@@ -159,7 +160,7 @@ export function commandPanel(lines, end, agent, menu) {
     ["Configuration", /^left\/right group · \/ search · enter open · esc clear search\/close$/],
     ["Configure Status Line", /^space toggle · ←\/→ reorder · enter save · esc cancel$/],
     ["Configure Terminal Title", /^space toggle · ←\/→ reorder · enter save · esc cancel$/],
-  ]) {
+  ] as const) {
     if (!footer.test(last)) continue;
     const start = lines.slice(previousFooter + 1, end - 1).findLastIndex((line) => line.trim() === title);
     if (start >= 0) return panel(previousFooter + 1 + start, title, "Open the terminal to use this panel.", !last.includes("clear search"));
@@ -170,10 +171,10 @@ export function commandPanel(lines, end, agent, menu) {
   }
   if (/^k keep & next · esc dismiss & close · \^o copy · ←\/→ warning · ↓ scroll$/.test(last)) {
     const start = find(/^Warnings · \d+ of \d+ · /);
-    if (start >= 0) return panel(start, lines[start].trim(), "Open the terminal to read or dismiss warnings.");
+    if (start >= 0) return panel(start, (lines[start] ?? "").trim(), "Open the terminal to read or dismiss warnings.");
   }
   for (let i = end - 1; i >= Math.max(0, end - 8); i--) {
-    if (!/^n · new\s+s · from settings\s+e · edit\s+d · delete\s+esc · close$/.test(lines[i].trim())) continue;
+    if (!/^n · new\s+s · from settings\s+e · edit\s+d · delete\s+esc · close$/.test((lines[i] ?? "").trim())) continue;
     const background = lines
       .slice(i + 1, end)
       .map((l) => l.trim())
@@ -185,7 +186,7 @@ export function commandPanel(lines, end, agent, menu) {
   }
   if (last === "enter submit · esc back") {
     const start = find(/^(?:Custom review instructions|Name thread)$/);
-    if (start >= 0) return panel(start, lines[start].trim(), "Continue editing in the terminal.", true);
+    if (start >= 0) return panel(start, (lines[start] ?? "").trim(), "Continue editing in the terminal.", true);
   }
   if (/^enter select · esc back$/i.test(last)) {
     const logs = find(/^Include logs and session history\?$/);
@@ -198,25 +199,26 @@ export function commandPanel(lines, end, agent, menu) {
     if (privateChoice >= 0) {
       // Archive/delete have no thread identifier on confirmation, and theme rows
       // overlap the syntax preview. Keep these choices in the native view.
-      return panel(privateChoice, lines[privateChoice].trim(), "Open the terminal to review this selection.", true);
+      return panel(privateChoice, (lines[privateChoice] ?? "").trim(), "Open the terminal to review this selection.", true);
     }
     const access = find(/^Enable full access\?$/);
     if (access >= 0) {
       // Wide terminals paint this panel over the still-visible chat. Crop
       // the underlying composer and preserve the confirmation's native scope.
-      const left = lines[access].indexOf("Enable");
+      const left = (lines[access] ?? "").indexOf("Enable");
       const body = lines.slice(access + 1, end - 1);
-      const options = [];
+      const options: Choice[] = [];
       for (const line of body) {
         const row = /^\s*(›)?\s*([12])\.\s+(Yes, continue anyway|Cancel)\s{2,}(.+)$/u.exec(line);
-        if (row) options.push({ selected: Boolean(row[1]), ordinal: Number(row[2]), text: row[3], description: row[4].trim() });
+        if (row)
+          options.push({ selected: Boolean(row[1]), ordinal: Number(row[2]), text: row[3] ?? "", description: (row[4] ?? "").trim() });
       }
       if (
         options.length !== 2 ||
-        options[0].ordinal !== 1 ||
-        options[0].text !== "Yes, continue anyway" ||
-        options[1].ordinal !== 2 ||
-        options[1].text !== "Cancel" ||
+        options[0]?.ordinal !== 1 ||
+        options[0]?.text !== "Yes, continue anyway" ||
+        options[1]?.ordinal !== 2 ||
+        options[1]?.text !== "Cancel" ||
         options.filter((o) => o.selected).length !== 1
       ) {
         return panel(access, "Enable full access?", "Review the permission scope in the terminal.");
@@ -238,12 +240,12 @@ export function commandPanel(lines, end, agent, menu) {
     }
     const heading = lines.slice(0, end - 1).findLastIndex((line) => codexChoiceTitles.has(line.trim()));
     if (heading <= previousFooter) return null;
-    const options = [];
+    const options: Choice[] = [];
     const section = lines.slice(heading + 1, end - 1);
     const firstRow = section.findIndex((line) => /^\s*(?:›\s*)?\d+\.\s/u.test(line));
-    const handoff = () => panel(heading, lines[heading].trim(), "Open the terminal to review and select an option.", true);
+    const handoff = () => panel(heading, (lines[heading] ?? "").trim(), "Open the terminal to review and select an option.", true);
     if (firstRow < 0) return handoff();
-    const left = lines[heading].search(/\S/u);
+    const left = (lines[heading] ?? "").search(/\S/u);
     const notes = section
       .slice(0, firstRow)
       .map((line) => line.slice(left).trim())
@@ -257,18 +259,20 @@ export function commandPanel(lines, end, agent, menu) {
           continue;
         }
         if (options.length && line.search(/\S/u) > left + 3) {
-          options.at(-1).description += " " + line.trim();
+          const previous = options.at(-1);
+          if (!previous) return null;
+          previous.description = (previous.description ?? "") + " " + line.trim();
           continue;
         }
         return handoff();
       }
-      const [text, ...detail] = row[3].split(/\s{2,}/u);
+      const [text = "", ...detail] = (row[3] ?? "").split(/\s{2,}/u);
       const ordinal = Number(row[2]);
-      if (options.length && ordinal !== options.at(-1).ordinal + 1) return null;
+      if (options.length && ordinal !== (options.at(-1)?.ordinal ?? 0) + 1) return null;
       options.push({ text, description: detail.join(" "), ordinal, selected: Boolean(row[1]), current: /\(current\)$/.test(text) });
     }
     if (options.filter((row) => row.selected).length !== 1) return null;
-    const picker = menu("codex-choice", lines[heading].trim(), options, "enter", null, null, "Go back");
+    const picker = menu("codex-choice", (lines[heading] ?? "").trim(), options, "enter", null, null, "Go back");
     if (notes.length) picker.notice = notes.join("\n");
     return { start: heading, picker };
   }
@@ -290,8 +294,8 @@ export function commandPanel(lines, end, agent, menu) {
       .map((line) => line.trim())
       .filter(Boolean);
     if (
-      lines[i].trim() === "enter/tab insert · esc close · ↑/↓ select · ←/→ filter" &&
-      /^›\s+@\S*$/u.test(rest[0]) &&
+      (lines[i] ?? "").trim() === "enter/tab insert · esc close · ↑/↓ select · ←/→ filter" &&
+      /^›\s+@\S*$/u.test(rest[0] ?? "") &&
       rest.length <= 3 &&
       rest.slice(1).every((line) => /^[\w.-]+(?:\s+\w+)*\s+·\s+\S|^← for agents\s*·/u.test(line))
     ) {
