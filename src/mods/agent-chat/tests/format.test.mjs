@@ -26,6 +26,13 @@ test("each finished turn reports the time from its prompt to its last event, exc
     { id: "u2", role: "user", timestamp: "2026-12-07T10:05:00Z" },
     { id: "a2", role: "assistant", timestamp: "2026-12-07T10:05:30Z" },
   ];
-  assert.deepEqual([...turnDurations(messages, false)], [["a1", "2m 05s"], ["a0", "12s"], ["a2", "30s"]]);
+  assert.deepEqual(
+    [...turnDurations(messages, false)],
+    [
+      ["a1", "2m 05s"],
+      ["a0", "12s"],
+      ["a2", "30s"],
+    ],
+  );
   assert.equal(turnDurations(messages, true).has("a2"), false);
 });

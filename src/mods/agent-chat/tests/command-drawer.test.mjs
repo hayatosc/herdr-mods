@@ -35,25 +35,65 @@ const { DrawerBar } = await import("../mods/agent-chat/ui/command-drawer.js");
 
 const memory = () => {
   const items = new Map();
-  return { getItem: key => items.get(key) ?? null, setItem: (key, value) => items.set(key, value), removeItem: key => items.delete(key) };
+  return {
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => items.set(key, value),
+    removeItem: (key) => items.delete(key),
+  };
 };
 
 function chat(status = "idle") {
   globalThis.localStorage = memory();
   const tasks = [];
-  const cx = { notify() {}, bind_keys() {}, focus_handle: () => ({ focus() {}, is_focused: () => false }), new: () => ({}),
-    timer: { after() {} }, spawn: fn => tasks.push(fn(cx)), sleep: async () => {} };
+  const cx = {
+    notify() {},
+    bind_keys() {},
+    focus_handle: () => ({ focus() {}, is_focused: () => false }),
+    new: () => ({}),
+    timer: { after() {} },
+    spawn: (fn) => tasks.push(fn(cx)),
+    sleep: async () => {},
+  };
   const calls = [];
-  const term = { address: "t1", rows: 30, turn: 3, created_ms: 1, foreground: { pid: 5, name: "claude", argv: ["claude"] },
-    report: { app: "claude", state: status }, status };
-  globalThis.fixture = { overlays: [], runs: [], closed: [], terminals: [term],
-    hc: async args => { calls.push(args); return { code: 0, stdout: "" }; } };
+  const term = {
+    address: "t1",
+    rows: 30,
+    turn: 3,
+    created_ms: 1,
+    foreground: { pid: 5, name: "claude", argv: ["claude"] },
+    report: { app: "claude", state: status },
+    status,
+  };
+  globalThis.fixture = {
+    overlays: [],
+    runs: [],
+    closed: [],
+    terminals: [term],
+    hc: async (args) => {
+      calls.push(args);
+      return { code: 0, stdout: "" };
+    },
+  };
   const view = new Chat();
   view.init({}, cx);
   tasks.length = 0;
-  const active = { address: "t1", app: "claude", status, rows: 30, processId: 5, turn: 3, createdMs: 1, program: { key: "claude", agent: true } };
-  Object.assign(view, { currentAddress: "t1", bodyWidth: 720, resolveActiveTarget: () => ({ active, tabPanes: [] }),
-    isConversationTarget: () => true, isChatShown: () => true });
+  const active = {
+    address: "t1",
+    app: "claude",
+    status,
+    rows: 30,
+    processId: 5,
+    turn: 3,
+    createdMs: 1,
+    program: { key: "claude", agent: true },
+  };
+  Object.assign(view, {
+    currentAddress: "t1",
+    bodyWidth: 720,
+    resolveActiveTarget: () => ({ active, tabPanes: [] }),
+    isConversationTarget: () => true,
+    isChatShown: () => true,
+  });
   const conv = seed(view, active, { source: "session", sessionId: "s1", messages: [], sessionMessages: [], rawText: "> " });
   return { view, cx, tasks, calls, active, conv, term };
 }
@@ -65,7 +105,10 @@ test("a slash typed into an empty composer opens the harness's own editor at the
   const [drawer] = fixture.overlays;
   assert.equal(drawer.kind, "dialog");
   assert.equal(drawer.width, 720);
-  assert.deepEqual(drawer.layout.children.map(node => node.content.terminal ?? node.content.props.part), ["drawer", "t1"]);
+  assert.deepEqual(
+    drawer.layout.children.map((node) => node.content.terminal ?? node.content.props.part),
+    ["drawer", "t1"],
+  );
   assert.equal(drawer.layout.children[0].content.props.typed, "/");
   assert.equal(view.composer.value(), "");
 
@@ -88,8 +131,11 @@ test("a sent slash command reaches the harness as typed text, without a chat bub
   view.messageTarget = view.actionSnapshot(active);
   view.sendMessage(cx);
   await Promise.all(tasks);
-  assert.deepEqual(calls.filter(args => args[0] === "send"), [["send", "--if", "idle", "--", "t1", "/model gpt-6.2"]]);
-  assert.ok(!calls.some(args => args[0] === "get"), "the process is verified in-process");
+  assert.deepEqual(
+    calls.filter((args) => args[0] === "send"),
+    [["send", "--if", "idle", "--", "t1", "/model gpt-6.2"]],
+  );
+  assert.ok(!calls.some((args) => args[0] === "get"), "the process is verified in-process");
   assert.deepEqual(conv.receipts, []);
   assert.equal(fixture.overlays.length, 1);
   assert.equal(fixture.overlays[0].layout.children[0].content.props.typed, "");
@@ -114,14 +160,17 @@ test("a message sent while the agent works goes straight to the harness", async 
   view.messageTarget = view.actionSnapshot(active);
   view.sendMessage(cx);
   await Promise.all(tasks);
-  assert.deepEqual(calls.filter(args => args[0] === "send"), [["send", "--", "t1", "also check the tests"]]);
+  assert.deepEqual(
+    calls.filter((args) => args[0] === "send"),
+    [["send", "--", "t1", "also check the tests"]],
+  );
   assert.equal(view.composer.value(), "");
 });
 
 test("the drawer types what the composer received through herdr-core and closes once the command starts a turn or the process changes", () => {
   const { term, calls } = chat();
   const timers = [];
-  const cx = { timer: { after: (_ms, fn) => timers.push(fn) }, spawn: fn => fn(cx) };
+  const cx = { timer: { after: (_ms, fn) => timers.push(fn) }, spawn: (fn) => fn(cx) };
   new DrawerBar({ terminal: "t1", overlay: "o7", typed: "/m" }, cx);
   assert.deepEqual(calls, [["keys", "t1", "/", "m"]]);
   assert.deepEqual(fixture.runs, []);
@@ -143,9 +192,19 @@ test("the drawer types what the composer received through herdr-core and closes 
 test("rendering a status change reads the attached view on the next tick, never inside render", () => {
   const { view, active, conv } = chat();
   const ticks = [];
-  let rendering = false, notified = 0;
-  const cx = { notify() { assert.ok(!rendering, "notify during render"); notified++; }, spawn() {}, bind_keys() {},
-    timer: { after: (_ms, fn) => ticks.push(fn) }, focus_handle: () => ({ focus() {}, is_focused: () => false }), new: () => ({}) };
+  let rendering = false,
+    notified = 0;
+  const cx = {
+    notify() {
+      assert.ok(!rendering, "notify during render");
+      notified++;
+    },
+    spawn() {},
+    bind_keys() {},
+    timer: { after: (_ms, fn) => ticks.push(fn) },
+    focus_handle: () => ({ focus() {}, is_focused: () => false }),
+    new: () => ({}),
+  };
   fixture.terminalRows = () => ({ total: 1, rows: [{ cells: [{ text: "Fresh screen line" }], wrapped: false }] });
   active.seq = 2;
   rendering = true;
@@ -159,11 +218,22 @@ test("rendering a status change reads the attached view on the next tick, never 
 
 test("a transcript restored at startup starts its reader after the first render, never from inside it", () => {
   const { view, conv } = chat();
-  const ticks = [], spawned = [];
+  const ticks = [],
+    spawned = [];
   let rendering = false;
-  const cx = { notify() { assert.ok(!rendering, "notify during render"); }, bind_keys() {},
-    spawn: fn => { assert.ok(!rendering, "spawn during render"); spawned.push(fn); },
-    timer: { after: (_ms, fn) => ticks.push(fn) }, focus_handle: () => ({ focus() {}, is_focused: () => false }), new: () => ({}) };
+  const cx = {
+    notify() {
+      assert.ok(!rendering, "notify during render");
+    },
+    bind_keys() {},
+    spawn: (fn) => {
+      assert.ok(!rendering, "spawn during render");
+      spawned.push(fn);
+    },
+    timer: { after: (_ms, fn) => ticks.push(fn) },
+    focus_handle: () => ({ focus() {}, is_focused: () => false }),
+    new: () => ({}),
+  };
   fixture.terminalRows = () => ({ total: 1, rows: [{ cells: [{ text: "> " }], wrapped: false }] });
   conv.session = { id: "s1", messages: [], restored: true };
   view.paused = true;

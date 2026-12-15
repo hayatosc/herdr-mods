@@ -33,7 +33,14 @@ import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-st
 import { isInfoPanel, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.js";
 import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.js";
 import {
-  CHAT_KEY, MENTION_KEY, checkedAttachmentPath, localAttachmentPath, matchingFiles, panelMention, parseFileMention, projectFiles,
+  CHAT_KEY,
+  MENTION_KEY,
+  checkedAttachmentPath,
+  localAttachmentPath,
+  matchingFiles,
+  panelMention,
+  parseFileMention,
+  projectFiles,
 } from "./chat/files.js";
 import { ComposerState } from "./chat/composer-state.js";
 import { terminalResetBaseline } from "./screen/terminal-parser.js";
@@ -45,18 +52,28 @@ import { DrawerBar, keyFor, openCommandDrawer } from "./ui/command-drawer.js";
 import { LivePartView } from "./ui/live-part-view.js";
 import { RADIUS, TEXT } from "../../../../shared/look.ts";
 import {
-  cachedUserMarkdown, assistantCopyText, hasAnswerField, summarizeActivities, messageViewKey, planStartsOpen,
-  SPIN, STATUS_LABEL,
+  cachedUserMarkdown,
+  assistantCopyText,
+  hasAnswerField,
+  summarizeActivities,
+  messageViewKey,
+  planStartsOpen,
+  SPIN,
+  STATUS_LABEL,
 } from "./chat/chat-helpers.js";
 import { findNode, machineOf, targetDisplayName } from "./core/target.js";
 import { controlEpoch, pendingBlockedRequest } from "./core/sync.js";
-import {nearBottom,scrollWheel} from './chat/scroll.ts';
+import { nearBottom, scrollWheel } from "./chat/scroll.ts";
 import { readView } from "./core/screen.js";
 
 const MENU_KEYS = {
-  up: "previous", "ctrl-p": "previous",
-  down: "next", "ctrl-n": "next",
-  enter: "activate", tab: "complete", escape: "dismiss",
+  up: "previous",
+  "ctrl-p": "previous",
+  down: "next",
+  "ctrl-n": "next",
+  enter: "activate",
+  tab: "complete",
+  escape: "dismiss",
 };
 let editorKeysInstalled = false;
 // Herdr broadcasts named commands to every shown copy, including the layout
@@ -79,11 +96,14 @@ export default class AgentChat extends View {
   attachingTo = conversationField(this.store, "attaching");
   sendingAnswers = conversationField(this.store, "sendingAnswer");
   readingPositions = conversationField(this.store, "readingPosition");
-  sync = new ConversationSync({ terminalRows, hc, readTextFile }, {
-    target: conv => this.liveTargetOf(conv),
-    visible: conv => conv.address === this.currentAddress && this.isChatShown(),
-    changed: (conv, cx, kind) => this.conversationChanged(conv, cx, kind),
-  });
+  sync = new ConversationSync(
+    { terminalRows, hc, readTextFile },
+    {
+      target: (conv) => this.liveTargetOf(conv),
+      visible: (conv) => conv.address === this.currentAddress && this.isChatShown(),
+      changed: (conv, cx, kind) => this.conversationChanged(conv, cx, kind),
+    },
+  );
 
   init(_props, cx) {
     if (props()?.part === "drawer") {
@@ -177,10 +197,18 @@ export default class AgentChat extends View {
     });
     this.composer.on("paste_other", (_e, cx) => {
       const { active } = this.resolveActiveTarget();
-      if (!active || active.address !== this.currentAddress || this.answer || this.waitingForChoice(active) ||
-          this.sendErrors.has(active.address)) return;
-      this.sendErrors.set(active.address,
-        "Drop a file here or choose Add file references. For a clipboard image, save it as a file or paste it in the terminal.");
+      if (
+        !active ||
+        active.address !== this.currentAddress ||
+        this.answer ||
+        this.waitingForChoice(active) ||
+        this.sendErrors.has(active.address)
+      )
+        return;
+      this.sendErrors.set(
+        active.address,
+        "Drop a file here or choose Add file references. For a clipboard image, save it as a file or paste it in the terminal.",
+      );
       cx.notify();
     });
     this.answerEditor.on("change", (_e, cx) => {
@@ -210,7 +238,9 @@ export default class AgentChat extends View {
       // submit event, even for modified Enter. Bind the send chord on the
       // input's own focus path so it never invokes that editing action.
       const bindings = Object.entries(MENU_KEYS).map(([keystroke, action]) => ({
-        keystroke, action: `agent-chat-menu-${action}`, context: "AgentChatMenu > Input",
+        keystroke,
+        action: `agent-chat-menu-${action}`,
+        context: "AgentChatMenu > Input",
       }));
       for (const keystroke of ["ctrl-enter", "cmd-enter"]) {
         for (const context of ["AgentChatComposer > Input", "AgentChatMenu > Input"]) {
@@ -319,7 +349,7 @@ export default class AgentChat extends View {
 
   selectSplitPane(tabId, address) {
     const { activeTabId, tabPanes } = this.resolveActiveTarget();
-    if (!tabId || activeTabId !== tabId || !tabPanes.some(p => p.address === address)) return;
+    if (!tabId || activeTabId !== tabId || !tabPanes.some((p) => p.address === address)) return;
     run("pane.focus", { terminal: address });
   }
 
@@ -335,11 +365,12 @@ export default class AgentChat extends View {
     const draft = this.draftStore.draft(nextAddr);
     this.draftSnapshot = draft;
     this.composer.set_value(draft?.value ?? "");
-    if (draft?.range) cx.timer.after(0, () => {
-      if (this.currentAddress === nextAddr && this.composer.value() === draft.value) {
-        this.composer.set_selected_range(draft.range);
-      }
-    });
+    if (draft?.range)
+      cx.timer.after(0, () => {
+        if (this.currentAddress === nextAddr && this.composer.value() === draft.value) {
+          this.composer.set_selected_range(draft.range);
+        }
+      });
     this.highlightedCommand = null;
     this.dismissedTrigger = null;
     this.stickToBottom = !this.restorePosition;
@@ -355,8 +386,7 @@ export default class AgentChat extends View {
     const value = this.composer.value();
     const range = this.composer.selected_range();
     const previous = this.draftSnapshot;
-    if (previous?.value === value &&
-        previous.range?.start === range?.start && previous.range?.end === range?.end) return;
+    if (previous?.value === value && previous.range?.start === range?.start && previous.range?.end === range?.end) return;
     this.draftStore.saveDraft(this.currentAddress, value, range);
     this.draftSnapshot = { value, range };
   }
@@ -375,8 +405,7 @@ export default class AgentChat extends View {
 
   saveAnswer() {
     if (!this.answer) return;
-    this.draftStore.saveAnswer(this.answer.address, this.answer,
-      this.answerEditor.value(), this.answerEditor.selected_range());
+    this.draftStore.saveAnswer(this.answer.address, this.answer, this.answerEditor.value(), this.answerEditor.selected_range());
   }
 
   syncAnswer(active, entry) {
@@ -386,8 +415,13 @@ export default class AgentChat extends View {
     const scope = questionDraftScope(active, prompt);
     const key = scope?.key ?? null;
     const editable = hasAnswerField(prompt) && Boolean(key);
-    if (this.answerScreen?.address === addr && this.answerScreen?.key === key &&
-        this.answerScreen?.verified === Boolean(verified) && this.answerScreen?.editable === editable) return;
+    if (
+      this.answerScreen?.address === addr &&
+      this.answerScreen?.key === key &&
+      this.answerScreen?.verified === Boolean(verified) &&
+      this.answerScreen?.editable === editable
+    )
+      return;
     this.saveAnswer();
     this.answer = null;
     this.answerScreen = { address: addr, key, verified: Boolean(verified), editable };
@@ -401,7 +435,7 @@ export default class AgentChat extends View {
       this.draftSnapshot = recovered;
     }
     if (!editable) return;
-    const draft = this.draftStore.validDraft(this.draftStore.answers(addr).find(answer => answer.key === key));
+    const draft = this.draftStore.validDraft(this.draftStore.answers(addr).find((answer) => answer.key === key));
     this.answerEditor.set_value(draft?.value ?? "");
     if (draft?.range) this.answerEditor.set_selected_range(draft.range);
     this.answer = { address: addr, ...scope, editor: this.answerEditor };
@@ -409,7 +443,7 @@ export default class AgentChat extends View {
 
   finishAnswer(answer, submitted) {
     if (this.answer?.address === answer.address && this.answer.key === answer.key) this.saveAnswer();
-    const saved = this.draftStore.answers(answer.address).find(a => a.key === answer.key);
+    const saved = this.draftStore.answers(answer.address).find((a) => a.key === answer.key);
     if (saved?.value !== submitted) return;
     this.draftStore.saveAnswer(answer.address, answer, "", null);
     if (this.answer?.address === answer.address && this.answer.key === answer.key) this.answerEditor.set_value("");
@@ -427,7 +461,9 @@ export default class AgentChat extends View {
     const messageId = visibleMessageAt(entry.messages, this.rowHeights, offset, zoom, inset);
     const top = messageTop(entry.messages, this.rowHeights, messageId, zoom, inset);
     this.readingPositions.set(addr, {
-      sessionId: entry.sessionId, messageId, within: top == null ? 0 : offset - top,
+      sessionId: entry.sessionId,
+      messageId,
+      within: top == null ? 0 : offset - top,
       viewport: this.scroll.viewport_size().height,
     });
   }
@@ -466,11 +502,7 @@ export default class AgentChat extends View {
     const prevH = this.rowHeights.get(rowKey);
     if (prevH !== undefined && Math.abs(prevH - size.height) < 0.5) return;
     this.rowHeights.set(rowKey, size.height);
-    const needFollow =
-      this.stickToBottom &&
-      this.lastRowCount > 0 &&
-      this.currentAddress &&
-      Boolean(this.entryOf(this.currentAddress));
+    const needFollow = this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress));
     if (!this.restorePosition && !needFollow) return;
     if (needFollow) this.scrollToBottomNow(this.currentAddress);
     if (!cx?.timer?.after) {
@@ -481,12 +513,7 @@ export default class AgentChat extends View {
     this.rowSizeNotifyScheduled = true;
     cx.timer.after(0, (cx) => {
       this.rowSizeNotifyScheduled = false;
-      if (
-        this.stickToBottom &&
-        this.lastRowCount > 0 &&
-        this.currentAddress &&
-        Boolean(this.entryOf(this.currentAddress))
-      ) {
+      if (this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress))) {
         this.scrollToBottomNow(this.currentAddress);
       }
       cx.notify();
@@ -496,19 +523,14 @@ export default class AgentChat extends View {
   handleViewportSizeChange(size, cx) {
     if (Math.abs(this.viewportHeight - size.height) < 0.5) return;
     this.viewportHeight = size.height;
-    if (
-      this.stickToBottom &&
-      this.lastRowCount > 0 &&
-      this.currentAddress &&
-      Boolean(this.entryOf(this.currentAddress))
-    ) {
+    if (this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress))) {
       this.scrollToBottomNow(this.currentAddress);
       cx.notify();
     }
   }
 
   handleScrollWheel(e, cx) {
-    if (scrollWheel(this,e?.delta_lines?.y ?? e?.delta?.y ?? 0)) cx.notify();
+    if (scrollWheel(this, e?.delta_lines?.y ?? e?.delta?.y ?? 0)) cx.notify();
   }
 
   isChatShown() {
@@ -524,9 +546,20 @@ export default class AgentChat extends View {
     const visible = () => {
       const entry = this.entryOf(addr);
       const dialog = commandDialogs.at(-1);
-      return (!dialog || dialog === this) && this.currentAddress === addr && this.stickToBottom &&
-        this.lastRowCount > 0 && !this.pendingScrollBottom && entry && !entry.pendingHistory && !entry.error &&
-        window()?.active !== false && this.isChatShown() && this.scroll.viewport_size().height > 0 && this.isNearBottom();
+      return (
+        (!dialog || dialog === this) &&
+        this.currentAddress === addr &&
+        this.stickToBottom &&
+        this.lastRowCount > 0 &&
+        !this.pendingScrollBottom &&
+        entry &&
+        !entry.pendingHistory &&
+        !entry.error &&
+        window()?.active !== false &&
+        this.isChatShown() &&
+        this.scroll.viewport_size().height > 0 &&
+        this.isNearBottom()
+      );
     };
     const conv = this.conversation(addr);
     if (!conv || conv.markingSeen || conv.seenEpoch === epoch || !visible()) return;
@@ -539,8 +572,12 @@ export default class AgentChat extends View {
         if (res.code !== 0 || !res.stdout || current?.address !== addr || controlEpoch(current) !== epoch || !visible()) return;
         const g = JSON.parse(res.stdout);
         const turn = g?.turn;
-        if (!Number.isSafeInteger(turn) || (active.turn != null && turn !== active.turn) ||
-            (active.processId != null && (g.foreground?.pid ?? g.pid) !== active.processId)) return;
+        if (
+          !Number.isSafeInteger(turn) ||
+          (active.turn != null && turn !== active.turn) ||
+          (active.processId != null && (g.foreground?.pid ?? g.pid) !== active.processId)
+        )
+          return;
         if (String(g.labels?.["herdr.seen"] ?? "") !== String(turn)) {
           const marked = await hc(["label", addr, `herdr.seen=${turn}`]);
           if (marked.code !== 0) return;
@@ -582,7 +619,7 @@ export default class AgentChat extends View {
     if (this.pollDue && this.pollDue <= due + 20) return;
     this.pollDue = due;
     const gen = ++this.pollGen;
-    cx.timer.after(interval, cx => {
+    cx.timer.after(interval, (cx) => {
       if (gen !== this.pollGen) return;
       this.pollDue = 0;
       if (!this.isChatShown()) {
@@ -627,7 +664,7 @@ export default class AgentChat extends View {
       if (!conv?.agentKey || conv.prefetchedSeq === target.seq) continue;
       conv.prefetchedSeq = target.seq;
       this.prefetching = true;
-      cx.spawn(async cx => {
+      cx.spawn(async (cx) => {
         try {
           await this.sync.prefetch(conv, target, cx);
         } finally {
@@ -643,7 +680,7 @@ export default class AgentChat extends View {
    * a task started during render never resumes after its first await.
    */
   refreshAfterRender(cx, resume = false) {
-    cx.timer.after(0, cx => {
+    cx.timer.after(0, (cx) => {
       const conv = resume ? this.conversation(this.currentAddress) : null;
       if (conv && this.isChatShown()) this.sync.resume(conv, cx);
       this.refresh(cx, false);
@@ -701,28 +738,32 @@ export default class AgentChat extends View {
     const entry = this.entryOf(active.address);
     if (pendingBlockedRequest(active, entry)) return true;
     const meta = entry?.termParsed?.meta;
-    return Boolean(meta?.picker || (meta?.approvalKind &&
-      meta.approvalKind !== "unknown" && !hasAnswerField(meta)));
+    return Boolean(meta?.picker || (meta?.approvalKind && meta.approvalKind !== "unknown" && !hasAnswerField(meta)));
   }
 
   actionSnapshot(target, prompt = null) {
     if (!target) return null;
     const addr = target.address;
-    const terminal = this.liveData().terminals.find(term => term.address === addr);
+    const terminal = this.liveData().terminals.find((term) => term.address === addr);
     const pid = terminal?.foreground?.pid ?? target.processId ?? terminal?.pid;
     const fgName = terminal?.foreground?.name;
     const fgArgv = terminal?.foreground?.argv;
     const agentKey = detectFirstClassAgent(target, { fgName, fgArgv });
     return {
-      address: addr, app: target.app || target.program?.key || agentKey,
-      agentKey, sessionId: this.entryOf(addr)?.sessionId,
+      address: addr,
+      app: target.app || target.program?.key || agentKey,
+      agentKey,
+      sessionId: this.entryOf(addr)?.sessionId,
       foregroundProgram: foregroundProgram(fgName, fgArgv),
       pid,
-      createdMs: terminal?.created_ms, turn: terminal?.turn,
+      createdMs: terminal?.created_ms,
+      turn: terminal?.turn,
       // Desktop and core can report different timestamps for the same idle turn.
       // The view clock is compared here; the core clock inside sendVerifiedAction.
-      identity: terminal?.identity, viewStatusMs: terminal?.status_ms,
-      prompt, expectPicker: Boolean(prompt?.picker),
+      identity: terminal?.identity,
+      viewStatusMs: terminal?.status_ms,
+      prompt,
+      expectPicker: Boolean(prompt?.picker),
       beforeReset: this.conversation(addr)?.reset?.baseline,
     };
   }
@@ -731,36 +772,48 @@ export default class AgentChat extends View {
     if (!snapshot) return false;
     const target = this.resolveActiveTarget().active;
     const current = this.actionSnapshot(target);
-    return this.currentAddress === snapshot.address && target?.address === snapshot.address &&
+    return (
+      this.currentAddress === snapshot.address &&
+      target?.address === snapshot.address &&
       (snapshot.turn == null || current?.turn == null || snapshot.turn === current.turn) &&
       (snapshot.viewStatusMs == null || snapshot.viewStatusMs === current?.viewStatusMs) &&
       (snapshot.pid == null || snapshot.pid === current.pid) &&
       (snapshot.createdMs == null || snapshot.createdMs === current.createdMs) &&
       (!snapshot.identity || snapshot.identity === current.identity) &&
       (!snapshot.sessionId || snapshot.sessionId === current.sessionId) &&
-      current.app === snapshot.app && (!snapshot.agentKey || snapshot.agentKey === current.agentKey) &&
+      current.app === snapshot.app &&
+      (!snapshot.agentKey || snapshot.agentKey === current.agentKey) &&
       (!snapshot.foregroundProgram || snapshot.foregroundProgram === current.foregroundProgram) &&
-      this.isChatShown();
+      this.isChatShown()
+    );
   }
 
   verifiedAction(request, action, cx, stillCurrent = () => true) {
-    const selected = snapshot => stillCurrent() && this.isActionTarget(snapshot);
-    const identify = (app, argv) => detectFirstClassAgent({ app }, { fgArgv: argv }) ||
-      String(app ?? "").toLowerCase().split(/[\\/]/u).pop().replace(/\.(?:exe|cmd)$/i, "");
+    const selected = (snapshot) => stillCurrent() && this.isActionTarget(snapshot);
+    const identify = (app, argv) =>
+      detectFirstClassAgent({ app }, { fgArgv: argv }) ||
+      String(app ?? "")
+        .toLowerCase()
+        .split(/[\\/]/u)
+        .pop()
+        .replace(/\.(?:exe|cmd)$/i, "");
     return sendVerifiedAction(request, action, {
-      selected, identify, hc, pause: cx ? ms => cx.sleep(ms) : null,
-      core: address => {
-        const term = this.liveData().terminals.find(term => term.address === address);
+      selected,
+      identify,
+      hc,
+      pause: cx ? (ms) => cx.sleep(ms) : null,
+      core: (address) => {
+        const term = this.liveData().terminals.find((term) => term.address === address);
         return term ? { ...term, status: term.report ?? null } : null;
       },
-      screen: address => this.trustedView(address),
+      screen: (address) => this.trustedView(address),
     });
   }
 
   /** The present screen from the attached view, or null when hc read must serve it. */
   trustedView(address) {
     const conv = this.conversation(address);
-    const term = this.liveData().terminals.find(t => t.address === address);
+    const term = this.liveData().terminals.find((t) => t.address === address);
     if (!conv?.viewTrust.usable() || !term?.rows) return null;
     return readView(terminalRows, address, term.rows);
   }
@@ -768,13 +821,17 @@ export default class AgentChat extends View {
   sendMessage(cx, answerRequest = null) {
     if (this.attachingTo?.has(this.currentAddress)) return;
     const { active } = this.resolveActiveTarget();
-    if (!this.isConversationTarget(active) || active.address !== this.currentAddress ||
-      this.waitingForChoice(active) || this.sendingTo.has(active.address)) return;
+    if (
+      !this.isConversationTarget(active) ||
+      active.address !== this.currentAddress ||
+      this.waitingForChoice(active) ||
+      this.sendingTo.has(active.address)
+    )
+      return;
 
     const reply = answerRequest ?? (this.blockedReply?.address === active.address ? this.blockedReply : null);
     const answer = this.answer;
-    if (Boolean(answer) !== hasAnswerField(reply?.prompt) ||
-        (answer && answer.address !== active.address)) return;
+    if (Boolean(answer) !== hasAnswerField(reply?.prompt) || (answer && answer.address !== active.address)) return;
     const text = (answer?.editor ?? this.composer).value();
     if (!text.trim()) return;
     const rendered = this.messageTarget;
@@ -811,8 +868,12 @@ export default class AgentChat extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await this.verifiedAction(reply || rendered, { kind: reply ? "reply" : "message", text }, cx,
-          () => !answer || (this.answer?.address === addr && this.answer.key === answer.key));
+        const res = await this.verifiedAction(
+          reply || rendered,
+          { kind: reply ? "reply" : "message", text },
+          cx,
+          () => !answer || (this.answer?.address === addr && this.answer.key === answer.key),
+        );
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Failed to send message").trim());
         if (answer) {
           this.finishAnswer(answer, text);
@@ -861,8 +922,13 @@ export default class AgentChat extends View {
     const value = this.composer.value();
     if (this.answer || !value.startsWith("/") || value.includes("\n")) return false;
     const { active } = this.resolveActiveTarget();
-    if (!this.isConversationTarget(active) || active.address !== this.currentAddress || this.waitingForChoice(active) ||
-        this.draftStore.draft(active.address)?.value) return false;
+    if (
+      !this.isConversationTarget(active) ||
+      active.address !== this.currentAddress ||
+      this.waitingForChoice(active) ||
+      this.draftStore.draft(active.address)?.value
+    )
+      return false;
     if (![...value].every(keyFor)) return false;
     this.composer.set_value("");
     this.openCommands(active, value);
@@ -871,7 +937,7 @@ export default class AgentChat extends View {
   }
 
   promptReceipt(addr, text) {
-    const receipt = createPromptReceipt(this.entryOf(addr), text, "sent-" + (++this.sendSerial));
+    const receipt = createPromptReceipt(this.entryOf(addr), text, "sent-" + ++this.sendSerial);
     receipt.owner = this.conversation(addr)?.capture() ?? null;
     return receipt;
   }
@@ -880,8 +946,7 @@ export default class AgentChat extends View {
     const entry = this.entryOf(addr);
     if (entry?.termParsed?.meta.sideChat) return false;
     const session = entry?.sessionId;
-    return Boolean(this.conversation(addr)?.owns(receipt.owner)) &&
-      (!receipt.sessionId || !session || receipt.sessionId === session);
+    return Boolean(this.conversation(addr)?.owns(receipt.owner)) && (!receipt.sessionId || !session || receipt.sessionId === session);
   }
 
   recordSentPrompt(addr, text, cx, receipt = this.promptReceipt(addr, text)) {
@@ -898,7 +963,7 @@ export default class AgentChat extends View {
   withdrawPrompt(addr, receipt, text) {
     const conv = this.conversation(addr);
     if (conv?.receipts.includes(receipt)) {
-      conv.receipts = conv.receipts.filter(item => item !== receipt);
+      conv.receipts = conv.receipts.filter((item) => item !== receipt);
       const target = this.liveTargetOf(conv);
       if (target) conv.entry = composeEntry(conv, target);
     }
@@ -928,7 +993,7 @@ export default class AgentChat extends View {
     this.sendErrors.delete(addr);
     this.fastPollUntil = Date.now() + 6000;
     cx.notify();
-    cx.spawn(async cx => {
+    cx.spawn(async (cx) => {
       try {
         const res = await this.verifiedAction(request, action, cx);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Terminal action failed").trim());
@@ -985,18 +1050,20 @@ export default class AgentChat extends View {
     entry = { paths: entry?.paths ?? [], loading: true };
     this.fileIndexes.set(key, entry);
     // Suggestions are computed during render, which cannot spawn.
-    cx.timer.after(0, cx => cx.spawn(async (cx) => {
-      try {
-        entry.paths = await projectFiles(exec, cwd, on);
-        entry.items = null;
-      } catch (err) {
-        entry.error = String(err?.message ?? err);
-      } finally {
-        entry.expires = Date.now() + (entry.error ? 15000 : 60000);
-        entry.loading = false;
-        cx.notify();
-      }
-    }));
+    cx.timer.after(0, (cx) =>
+      cx.spawn(async (cx) => {
+        try {
+          entry.paths = await projectFiles(exec, cwd, on);
+          entry.items = null;
+        } catch (err) {
+          entry.error = String(err?.message ?? err);
+        } finally {
+          entry.expires = Date.now() + (entry.error ? 15000 : 60000);
+          entry.loading = false;
+          cx.notify();
+        }
+      }),
+    );
     return entry;
   }
 
@@ -1023,9 +1090,12 @@ export default class AgentChat extends View {
     const draft = controls.draft;
     const lastDraft = prev?.draft;
     if (
-      !prev || prev.hasText !== controls.hasText ||
-      lastDraft?.prefix !== draft?.prefix || lastDraft?.query !== draft?.query ||
-      lastDraft?.start !== draft?.start || lastDraft?.end !== draft?.end ||
+      !prev ||
+      prev.hasText !== controls.hasText ||
+      lastDraft?.prefix !== draft?.prefix ||
+      lastDraft?.query !== draft?.query ||
+      lastDraft?.start !== draft?.start ||
+      lastDraft?.end !== draft?.end ||
       lastDraft?.inline !== draft?.inline
     ) {
       cx.notify();
@@ -1042,7 +1112,10 @@ export default class AgentChat extends View {
     } else {
       const { items } = this.suggestions(target, draft, cx);
       if (!items.length) return false;
-      const index = Math.max(0, items.findIndex((item) => item.id === this.highlightedCommand));
+      const index = Math.max(
+        0,
+        items.findIndex((item) => item.id === this.highlightedCommand),
+      );
       if (action === "complete" || action === "activate") {
         if (action === "activate") this.activateCommand(items[index], draft, cx);
         else this.completeCommand(items[index], draft, cx);
@@ -1100,13 +1173,7 @@ export default class AgentChat extends View {
 
   renderStatusDot(t, status, size = 8) {
     if (status === "working") {
-      return div()
-        .w(12)
-        .flex_none()
-        .text_size(TEXT.meta)
-        .text_color(t.working)
-        .frames(SPIN, 90)
-        .child(SPIN[0]);
+      return div().w(12).flex_none().text_size(TEXT.meta).text_color(t.working).frames(SPIN, 90).child(SPIN[0]);
     }
     const color = t[status] ?? t.dim;
     return div().size(size).rounded_full().flex_none().bg(color);
@@ -1197,15 +1264,18 @@ export default class AgentChat extends View {
     next.fromTerminal = Boolean(entering);
     if (!entering && !this.composerFocused && !this.answerFocused && !this.handle.is_focused()) return;
     cx.timer.after(0, () => {
-      if (this.controlFocus !== next || this.resolveActiveTarget().active?.address !== addr ||
-          !this.isChatShown() || window()?.active === false) return;
+      if (
+        this.controlFocus !== next ||
+        this.resolveActiveTarget().active?.address !== addr ||
+        !this.isChatShown() ||
+        window()?.active === false
+      )
+        return;
       if (entering && focused()?.terminal !== addr) return;
       this.focusEditor();
       if (surface === "choices") next.fromTerminal = false;
     });
   }
-
-
 
   appendContext(text, cx, fromAttachment = false) {
     const { active } = this.resolveActiveTarget();
@@ -1240,11 +1310,19 @@ export default class AgentChat extends View {
       const current = this.resolveActiveTarget().active;
       const entry = this.entryOf(addr);
       origin ??= entry?.sessionId;
-      return this.currentAddress === addr && current?.address === addr && Boolean(this.conversation(addr)?.owns(token)) &&
-        harnessIdentity(current) === token.conv.identity && current.cwd === active.cwd &&
+      return (
+        this.currentAddress === addr &&
+        current?.address === addr &&
+        Boolean(this.conversation(addr)?.owns(token)) &&
+        harnessIdentity(current) === token.conv.identity &&
+        current.cwd === active.cwd &&
         Boolean(entry?.termParsed?.meta?.sideChat) === sideChat &&
-        (!origin || entry?.sessionId === origin) && this.isChatShown() &&
-        !this.answer && !this.waitingForChoice(current) && current.status !== "blocked";
+        (!origin || entry?.sessionId === origin) &&
+        this.isChatShown() &&
+        !this.answer &&
+        !this.waitingForChoice(current) &&
+        current.status !== "blocked"
+      );
     };
   }
 
@@ -1263,13 +1341,15 @@ export default class AgentChat extends View {
     this.attachingTo.set(addr, batch);
     const current = () => this.attachingTo.get(addr) === batch && available();
     cx.notify();
-    cx.spawn(async cx => {
+    cx.spawn(async (cx) => {
       try {
         const errors = [];
         if (!droppedPaths) {
           try {
-            const paths = await pickFiles({ multiple: true,
-              prompt: machine ? `Copy files to ${machine} and add references` : "Add file references" });
+            const paths = await pickFiles({
+              multiple: true,
+              prompt: machine ? `Copy files to ${machine} and add references` : "Add file references",
+            });
             for (const path of paths ?? []) batch.paths.add(path);
           } catch (error) {
             errors.push(String(error?.message ?? error));
@@ -1288,7 +1368,13 @@ export default class AgentChat extends View {
             if (!current()) break;
             this.appendContext("Attached file: " + dest, cx, true);
           } catch (error) {
-            const name = typeof path === "string" ? path.split(/[\\/]/u).pop()?.replace(/[\x00-\x1f\x7f-\x9f]/gu, "") : "";
+            const name =
+              typeof path === "string"
+                ? path
+                    .split(/[\\/]/u)
+                    .pop()
+                    ?.replace(/[\x00-\x1f\x7f-\x9f]/gu, "")
+                : "";
             errors.push((name ? name + ": " : "") + String(error?.message ?? error));
           }
         }
@@ -1299,17 +1385,6 @@ export default class AgentChat extends View {
       }
     });
   }
-
-
-
-
-
-
-
-
-
-
-
 
   loadEarlier(addr, cx) {
     const conv = this.conversation(addr);
@@ -1328,9 +1403,20 @@ export default class AgentChat extends View {
   renderModelLabel(t, entry, compact) {
     if (!entry?.model) return div();
     const description = [entry.modelProvider, entry.model].filter(Boolean).join(" · ");
-    return h_flex().id("chat-model").accessibility_label(description).tooltip(description)
-      .h(24).px(8).min_w(0).max_w(compact ? 104 : 180).flex_none().items_center()
-      .rounded(RADIUS.control).bg(t.surface).border_1().border_color(t.border)
+    return h_flex()
+      .id("chat-model")
+      .accessibility_label(description)
+      .tooltip(description)
+      .h(24)
+      .px(8)
+      .min_w(0)
+      .max_w(compact ? 104 : 180)
+      .flex_none()
+      .items_center()
+      .rounded(RADIUS.control)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
       .child(div().truncate().text_size(TEXT.meta).text_color(t.muted).child(modelLabel(entry.model)));
   }
 
@@ -1338,25 +1424,77 @@ export default class AgentChat extends View {
     const groups = conversationProgress(active, entry, this.liveData().terminals);
     if (!groups.length) return null;
     const scope = JSON.stringify([active.address, active.processId, entry?.sessionId]);
-    return v_flex().w_full().flex_none().children(groups.map(group => {
-      const key = scope + group.id;
-      const open = this.progressOpen === key;
-      return v_flex().w_full().child(actionButton(t, "chat-progress-" + group.id, group.title + ", " + group.summary)
-        .w_full().h(28).gap(8).items_center().cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => { this.progressOpen = open ? null : key; cx.notify(); })
-        .child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))
-        .child(div().flex_none().text_size(TEXT.ui).font_semibold().child(group.title))
-        .child(div().truncate().text_size(TEXT.ui).text_color(t.muted).child(group.summary))
-        .when(Boolean(group.detail), el => el.child(div().flex_1().min_w(0).truncate().text_size(TEXT.ui)
-          .text_color(t.dim).tooltip(group.detail).child(group.detail))))
-        .when(open, el => el.child(v_flex().id("chat-progress-list-" + group.id).w_full().max_h(152).overflow_y_scrollbar()
-          .children(group.rows.map(row => h_flex().w_full().min_w(0).items_start().gap(8).pl(18 + Math.min(row.depth || 0, 4) * 10).pr(6).py(3)
-            .when(Boolean(row.status), line => line.child(div().flex_none().text_size(TEXT.meta)
-              .text_color(["Failed", "Blocked", "Paused"].includes(row.status) ? t.blocked : t.muted).child(row.status)))
-            .child(v_flex().flex_1().min_w(0).child(div().text_size(TEXT.ui).child(row.name))
-              .when(Boolean(row.detail && row.detail !== row.name), col => col.child(div().truncate().text_size(TEXT.meta).text_color(t.dim)
-                .tooltip(row.detail).child(row.detail))))))));
-    }));
+    return v_flex()
+      .w_full()
+      .flex_none()
+      .children(
+        groups.map((group) => {
+          const key = scope + group.id;
+          const open = this.progressOpen === key;
+          return v_flex()
+            .w_full()
+            .child(
+              actionButton(t, "chat-progress-" + group.id, group.title + ", " + group.summary)
+                .w_full()
+                .h(28)
+                .gap(8)
+                .items_center()
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  this.progressOpen = open ? null : key;
+                  cx.notify();
+                })
+                .child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))
+                .child(div().flex_none().text_size(TEXT.ui).font_semibold().child(group.title))
+                .child(div().truncate().text_size(TEXT.ui).text_color(t.muted).child(group.summary))
+                .when(Boolean(group.detail), (el) =>
+                  el.child(
+                    div().flex_1().min_w(0).truncate().text_size(TEXT.ui).text_color(t.dim).tooltip(group.detail).child(group.detail),
+                  ),
+                ),
+            )
+            .when(open, (el) =>
+              el.child(
+                v_flex()
+                  .id("chat-progress-list-" + group.id)
+                  .w_full()
+                  .max_h(152)
+                  .overflow_y_scrollbar()
+                  .children(
+                    group.rows.map((row) =>
+                      h_flex()
+                        .w_full()
+                        .min_w(0)
+                        .items_start()
+                        .gap(8)
+                        .pl(18 + Math.min(row.depth || 0, 4) * 10)
+                        .pr(6)
+                        .py(3)
+                        .when(Boolean(row.status), (line) =>
+                          line.child(
+                            div()
+                              .flex_none()
+                              .text_size(TEXT.meta)
+                              .text_color(["Failed", "Blocked", "Paused"].includes(row.status) ? t.blocked : t.muted)
+                              .child(row.status),
+                          ),
+                        )
+                        .child(
+                          v_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .child(div().text_size(TEXT.ui).child(row.name))
+                            .when(Boolean(row.detail && row.detail !== row.name), (col) =>
+                              col.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).tooltip(row.detail).child(row.detail)),
+                            ),
+                        ),
+                    ),
+                  ),
+              ),
+            );
+        }),
+      );
   }
 
   statusLabel(active) {
@@ -1380,42 +1518,138 @@ export default class AgentChat extends View {
   renderStatusPill(t, active) {
     const live = active.status === "working" || active.status === "blocked";
     const label = this.statusLabel(active);
-    return h_flex().id("chat-status").gap(6).h(24).px(8).flex_none().items_center().rounded_full()
-      .when(live, el => el.bg(t.surface))
+    return h_flex()
+      .id("chat-status")
+      .gap(6)
+      .h(24)
+      .px(8)
+      .flex_none()
+      .items_center()
+      .rounded_full()
+      .when(live, (el) => el.bg(t.surface))
       .child(this.renderStatusDot(t, active.status, 6))
-      .child(div().text_size(TEXT.meta).text_color(live ? t.foreground : t.muted).child(label));
+      .child(
+        div()
+          .text_size(TEXT.meta)
+          .text_color(live ? t.foreground : t.muted)
+          .child(label),
+      );
   }
 
   renderHeader(t, active, entry, tabPanes, activeTabId) {
     const liveTitle = targetDisplayName(active);
-    const title = active.pane_name || (active.tab_named && active.tab_name) ||
+    const title =
+      active.pane_name ||
+      (active.tab_named && active.tab_name) ||
       (liveTitle !== active.space_name && liveTitle !== active.program?.name ? liveTitle : entry?.sessionTitle || liveTitle);
     const button = (id, glyph, label, action, selected = false, drawLabel = false) =>
-      Button.new(id).tab_stop(true).focus(s => s.bg(t.selected)).accessibility_label(label).tooltip(label)
-        .h(28).px(7).gap(5).items_center().justify_center().rounded(RADIUS.control).flex_none()
-        .when(selected, el => el.bg(t.raised)).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => action(cx)).child(icon(glyph, 14, selected ? t.accent : t.muted))
-        .when(drawLabel, el => el.child(div().text_size(TEXT.ui).font_medium().text_color(selected ? t.foreground : t.muted).child(drawLabel === true ? label : drawLabel)));
+      Button.new(id)
+        .tab_stop(true)
+        .focus((s) => s.bg(t.selected))
+        .accessibility_label(label)
+        .tooltip(label)
+        .h(28)
+        .px(7)
+        .gap(5)
+        .items_center()
+        .justify_center()
+        .rounded(RADIUS.control)
+        .flex_none()
+        .when(selected, (el) => el.bg(t.raised))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => action(cx))
+        .child(icon(glyph, 14, selected ? t.accent : t.muted))
+        .when(drawLabel, (el) =>
+          el.child(
+            div()
+              .text_size(TEXT.ui)
+              .font_medium()
+              .text_color(selected ? t.foreground : t.muted)
+              .child(drawLabel === true ? label : drawLabel),
+          ),
+        );
     const compact = (this.bodyWidth ?? 800) < 550;
     const scope = [active?.space_name, active?.branch, machineOf(active?.address)].filter(Boolean).join("  /  ");
-    return v_flex().w_full().flex_none().bg(t.background)
-      .child(h_flex().h(52).w_full().pl(compact ? 12 : 16).pr(compact ? 10 : 14)
-        .gap(8).items_center()
-        .child(h_flex().size(30).flex_none().items_center().justify_center().rounded(RADIUS.control).bg(t.surface)
-          .child(programIcon(active.program, 17, t.foreground)))
-        .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().truncate().text_size(TEXT.title).font_semibold().text_color(t.foreground).tooltip(title).child(title))
-          .when(Boolean(scope), el => el.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).tooltip(scope).child(scope))))
-        .child(h_flex().flex_none().gap(6).items_center()
-          .when(Boolean(entry?.model), el => el.child(this.renderModelLabel(t, entry, compact)))
-          .when(Boolean(active.status) && !compact, el => el.child(this.livePill))
-          .when(Boolean(active), el => el.child(props()?.stack
-            ? button("chat-open-terminal", "terminal", "Show the terminal", () => this.openUnderlyingTerminal(active), false, compact ? false : "Terminal")
-            : button("chat-open-terminal", "terminal", "Open terminal", () => this.openUnderlyingTerminal(active))))
-          .when(Boolean(props()?.overlay), el => el.child(button("chat-close", "close", "Close", () => closeOverlay(props().overlay))))))
-      .when(tabPanes.length > 1, el => el.child(h_flex().id("chat-splits").px(12).h(30).gap(4).items_center().overflow_x_scroll()
-        .children(tabPanes.map((pane, i) => button("chat-split-" + i, "terminal", pane.label,
-          () => this.selectSplitPane(activeTabId, pane.address), pane.address === active?.address, true)))))
+    return v_flex()
+      .w_full()
+      .flex_none()
+      .bg(t.background)
+      .child(
+        h_flex()
+          .h(52)
+          .w_full()
+          .pl(compact ? 12 : 16)
+          .pr(compact ? 10 : 14)
+          .gap(8)
+          .items_center()
+          .child(
+            h_flex()
+              .size(30)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(RADIUS.control)
+              .bg(t.surface)
+              .child(programIcon(active.program, 17, t.foreground)),
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(1)
+              .child(div().truncate().text_size(TEXT.title).font_semibold().text_color(t.foreground).tooltip(title).child(title))
+              .when(Boolean(scope), (el) => el.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).tooltip(scope).child(scope))),
+          )
+          .child(
+            h_flex()
+              .flex_none()
+              .gap(6)
+              .items_center()
+              .when(Boolean(entry?.model), (el) => el.child(this.renderModelLabel(t, entry, compact)))
+              .when(Boolean(active.status) && !compact, (el) => el.child(this.livePill))
+              .when(Boolean(active), (el) =>
+                el.child(
+                  props()?.stack
+                    ? button(
+                        "chat-open-terminal",
+                        "terminal",
+                        "Show the terminal",
+                        () => this.openUnderlyingTerminal(active),
+                        false,
+                        compact ? false : "Terminal",
+                      )
+                    : button("chat-open-terminal", "terminal", "Open terminal", () => this.openUnderlyingTerminal(active)),
+                ),
+              )
+              .when(Boolean(props()?.overlay), (el) =>
+                el.child(button("chat-close", "close", "Close", () => closeOverlay(props().overlay))),
+              ),
+          ),
+      )
+      .when(tabPanes.length > 1, (el) =>
+        el.child(
+          h_flex()
+            .id("chat-splits")
+            .px(12)
+            .h(30)
+            .gap(4)
+            .items_center()
+            .overflow_x_scroll()
+            .children(
+              tabPanes.map((pane, i) =>
+                button(
+                  "chat-split-" + i,
+                  "terminal",
+                  pane.label,
+                  () => this.selectSplitPane(activeTabId, pane.address),
+                  pane.address === active?.address,
+                  true,
+                ),
+              ),
+            ),
+        ),
+      )
       .child(div().h(1).w_full().bg(t.border));
   }
 
@@ -1423,8 +1657,14 @@ export default class AgentChat extends View {
     const key = `copy-${addr}-${msg.id}`;
     const copied = this.copied?.key === key;
     const label = copied ? "Copied" : "Copy message as Markdown";
-    return actionButton(t, key, label).size(24).flex_none().items_center().justify_center()
-      .rounded(RADIUS.control).cursor_pointer().hover((s) => s.bg(t.hover))
+    return actionButton(t, key, label)
+      .size(24)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
       .tooltip(label)
       .on_click((_e, cx) => {
         cx.write_to_clipboard(content);
@@ -1436,7 +1676,8 @@ export default class AgentChat extends View {
           this.copied = null;
           cx.notify();
         });
-      }).child(icon(copied ? "check" : "copy", 13, copied ? t.accent : t.muted));
+      })
+      .child(icon(copied ? "check" : "copy", 13, copied ? t.accent : t.muted));
   }
 
   renderUserBubble(t, addr, msg) {
@@ -1449,14 +1690,14 @@ export default class AgentChat extends View {
       .w_full()
       .justify_center()
       .px(24)
-      .on_size_change((sz, cx) =>
-          this.handleRowSizeChange(msg.id, sz, cx)
-      )
+      .on_size_change((sz, cx) => this.handleRowSizeChange(msg.id, sz, cx))
       .child(
         h_flex()
           .w_full()
           .max_w(760)
-          .justify_end().items_center().gap(6)
+          .justify_end()
+          .items_center()
+          .gap(6)
           .when(Boolean(msg.text), (el) => el.child(this.renderCopy(t, addr, msg, msg.text)))
           .child(
             v_flex()
@@ -1471,14 +1712,26 @@ export default class AgentChat extends View {
               .text_size(TEXT.read)
               .line_height("21px")
               .text_color(t.foreground)
-              .when(count > 0, el => el.child(h_flex().gap(4).text_size(TEXT.meta).text_color(t.dim)
-                .child("📎").child(count + (count === 1 ? " attachment" : " attachments"))))
-              .children(files.map((file, i) => div().text_size(TEXT.meta).text_color(t.dim).child(
-                typeof file === "string" ? file : file?.name || file?.path || "Attachment")))
-              .child(
-                this.renderSelectableMarkdown(t, addr, key, content.text, content)
+              .when(count > 0, (el) =>
+                el.child(
+                  h_flex()
+                    .gap(4)
+                    .text_size(TEXT.meta)
+                    .text_color(t.dim)
+                    .child("📎")
+                    .child(count + (count === 1 ? " attachment" : " attachments")),
+                ),
               )
-          )
+              .children(
+                files.map((file, i) =>
+                  div()
+                    .text_size(TEXT.meta)
+                    .text_color(t.dim)
+                    .child(typeof file === "string" ? file : file?.name || file?.path || "Attachment"),
+                ),
+              )
+              .child(this.renderSelectableMarkdown(t, addr, key, content.text, content)),
+          ),
       );
   }
 
@@ -1493,33 +1746,97 @@ export default class AgentChat extends View {
     const current = steps.find((s) => s.status === "in_progress");
     const expanded = this.expandedDetails.has(key) !== planStartsOpen(steps);
     const marks = { completed: "✓", in_progress: "◉", pending: "○", cancelled: "–", unknown: "·" };
-    return v_flex().w_full().rounded(RADIUS.card).bg(t.surface).border_1().border_color(t.border)
-      .child((steps.length ? actionButton(t, `steps-${key}`, `${expanded ? "Collapse" : "Expand"} plan · ${completed} of ${steps.length} complete`) : h_flex()).px(12).py(8).items_center().gap(7)
-        .when(steps.length > 0, (row) => row
-          .cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.toggleActivityDetail(key, cx)))
-        .child(icon("turns", 14, t.accent))
-        .child(div().flex_1().text_size(TEXT.ui).font_semibold().text_color(t.foreground)
-          .child(steps.length ? "Plan" : "Plan cleared"))
-        .when(steps.length > 0, (row) => row
-          .child(div().text_size(TEXT.meta).text_color(t.muted).child(`${completed} of ${steps.length} complete`))
-          .child(icon(expanded ? "chevron-down" : "chevron-right", 11, t.muted))))
-      .when(steps.length > 0, box => box.child(div().h(3).mx(12).mb(7).rounded_full().bg(t.input)
-        .when(completed > 0, track => track.child(div().h_full().rounded_full().bg(t.done)
-          .w(`${Math.round(100 * completed / steps.length)}%`)))))
-      .when(!expanded && Boolean(current), (box) => box.child(
-        div().px(12).pb(9).text_size(TEXT.ui).text_color(t.foreground).child(current.label)))
-      .when(expanded, (box) => box.child(v_flex().px(12).pb(10).gap(4).children(steps.map((s, i) => {
-        const color = s.status === "completed" ? t.done : s.status === "in_progress" ? t.working : t.dim;
-        return h_flex().gap(8).items_start()
-          .child(div().w(13).flex_none().text_size(TEXT.ui).text_color(color).child(marks[s.status] || "·"))
-          .child(div().flex_1().min_w(0).text_size(TEXT.body)
-            .text_color(s.status === "completed" ? t.muted : t.foreground)
-            .child(s.label));
-      }))));
+    return v_flex()
+      .w_full()
+      .rounded(RADIUS.card)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        (steps.length
+          ? actionButton(t, `steps-${key}`, `${expanded ? "Collapse" : "Expand"} plan · ${completed} of ${steps.length} complete`)
+          : h_flex()
+        )
+          .px(12)
+          .py(8)
+          .items_center()
+          .gap(7)
+          .when(steps.length > 0, (row) =>
+            row
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.toggleActivityDetail(key, cx)),
+          )
+          .child(icon("turns", 14, t.accent))
+          .child(
+            div()
+              .flex_1()
+              .text_size(TEXT.ui)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(steps.length ? "Plan" : "Plan cleared"),
+          )
+          .when(steps.length > 0, (row) =>
+            row
+              .child(div().text_size(TEXT.meta).text_color(t.muted).child(`${completed} of ${steps.length} complete`))
+              .child(icon(expanded ? "chevron-down" : "chevron-right", 11, t.muted)),
+          ),
+      )
+      .when(steps.length > 0, (box) =>
+        box.child(
+          div()
+            .h(3)
+            .mx(12)
+            .mb(7)
+            .rounded_full()
+            .bg(t.input)
+            .when(completed > 0, (track) =>
+              track.child(
+                div()
+                  .h_full()
+                  .rounded_full()
+                  .bg(t.done)
+                  .w(`${Math.round((100 * completed) / steps.length)}%`),
+              ),
+            ),
+        ),
+      )
+      .when(!expanded && Boolean(current), (box) =>
+        box.child(div().px(12).pb(9).text_size(TEXT.ui).text_color(t.foreground).child(current.label)),
+      )
+      .when(expanded, (box) =>
+        box.child(
+          v_flex()
+            .px(12)
+            .pb(10)
+            .gap(4)
+            .children(
+              steps.map((s, i) => {
+                const color = s.status === "completed" ? t.done : s.status === "in_progress" ? t.working : t.dim;
+                return h_flex()
+                  .gap(8)
+                  .items_start()
+                  .child(
+                    div()
+                      .w(13)
+                      .flex_none()
+                      .text_size(TEXT.ui)
+                      .text_color(color)
+                      .child(marks[s.status] || "·"),
+                  )
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .text_size(TEXT.body)
+                      .text_color(s.status === "completed" ? t.muted : t.foreground)
+                      .child(s.label),
+                  );
+              }),
+            ),
+        ),
+      );
   }
-
-
 
   markdownView(t, key, markdown) {
     return TextView.markdown(key, markdown).selectable(true).raw_html(false);
@@ -1527,74 +1844,122 @@ export default class AgentChat extends View {
 
   renderSelectableMarkdown(t, addr, key, markdown, userContent) {
     const session = this.entryOf(addr)?.sessionId;
-    const selection = this.quoteSelection?.key === key && this.quoteSelection.markdown === markdown
-      ? this.quoteSelection : null;
+    const selection = this.quoteSelection?.key === key && this.quoteSelection.markdown === markdown ? this.quoteSelection : null;
     const quote = (_e, cx) => {
       cx.stop_propagation();
       if (!selection || this.quoteSelection !== selection || !selection.available()) return;
       this.quoteSelection = null;
-      this.appendContext(selection.text.split("\n").map((line) => "> " + line).join("\n"), cx);
+      this.appendContext(
+        selection.text
+          .split("\n")
+          .map((line) => "> " + line)
+          .join("\n"),
+        cx,
+      );
       cx.notify();
     };
-    const view = this.markdownView(t, key, markdown, userContent?.range)
-      .on_selection_change((sel, cx) => {
-        if (this.currentAddress !== addr || this.entryOf(addr)?.sessionId !== session) return;
-        if (!sel) {
-          const cleared = this.quoteSelection;
-          if (cleared?.key !== key) return;
-          // TextView can clear its selection before the outside press reaches
-          // the quote button. Keep the rendered action alive for that press.
-          cx.timer.after(100, (cx) => {
-            if (this.quoteSelection !== cleared) return;
-            this.quoteSelection = null;
-            cx.notify();
-          });
-          return;
-        } else {
-          const active = this.resolveActiveTarget().active;
-          if (active?.address !== addr) return;
-          const available = this.draftContextOwner(active);
-          if (!available()) return;
-          const source = sel.range
-            ? userContent?.selectedText?.(sel.range) ?? markdown.slice(sel.range.start, sel.range.end)
-            : sel.text;
-          const quoted = source.length > 8000 ? source.slice(0, 7999).replace(/[\uD800-\uDBFF]$/, "") + "…" : source;
-          this.quoteSelection = quoted ? { key, markdown, text: quoted, available } : null;
-        }
-        cx.notify();
-      });
-    return v_flex().w_full().gap(4).child(view)
-      .when(Boolean(selection), (box) => box.child(h_flex().child(
-          actionButton(t, `quote-${key}`, "Quote in reply")
-            .px(8).py(3).rounded(RADIUS.badge).bg(t.raised)
-          .text_color(t.accent).text_size(TEXT.meta).font_medium().cursor_pointer()
-          .hover((s) => s.bg(t.hover))
-            .on_mouse_down("left", quote).on_click(quote).child("Quote in reply"))));
+    const view = this.markdownView(t, key, markdown, userContent?.range).on_selection_change((sel, cx) => {
+      if (this.currentAddress !== addr || this.entryOf(addr)?.sessionId !== session) return;
+      if (!sel) {
+        const cleared = this.quoteSelection;
+        if (cleared?.key !== key) return;
+        // TextView can clear its selection before the outside press reaches
+        // the quote button. Keep the rendered action alive for that press.
+        cx.timer.after(100, (cx) => {
+          if (this.quoteSelection !== cleared) return;
+          this.quoteSelection = null;
+          cx.notify();
+        });
+        return;
+      } else {
+        const active = this.resolveActiveTarget().active;
+        if (active?.address !== addr) return;
+        const available = this.draftContextOwner(active);
+        if (!available()) return;
+        const source = sel.range ? (userContent?.selectedText?.(sel.range) ?? markdown.slice(sel.range.start, sel.range.end)) : sel.text;
+        const quoted = source.length > 8000 ? source.slice(0, 7999).replace(/[\uD800-\uDBFF]$/, "") + "…" : source;
+        this.quoteSelection = quoted ? { key, markdown, text: quoted, available } : null;
+      }
+      cx.notify();
+    });
+    return v_flex()
+      .w_full()
+      .gap(4)
+      .child(view)
+      .when(Boolean(selection), (box) =>
+        box.child(
+          h_flex().child(
+            actionButton(t, `quote-${key}`, "Quote in reply")
+              .px(8)
+              .py(3)
+              .rounded(RADIUS.badge)
+              .bg(t.raised)
+              .text_color(t.accent)
+              .text_size(TEXT.meta)
+              .font_medium()
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", quote)
+              .on_click(quote)
+              .child("Quote in reply"),
+          ),
+        ),
+      );
   }
 
   renderProposal(t, addr, key, plan) {
     const long = plan.length > 900 || plan.split("\n").length > 20;
     const open = !long || this.expandedDetails.has(key);
     const title = /^#\s+(.+)$/m.exec(plan)?.[1];
-    return v_flex().w_full().p(12).gap(8).rounded(RADIUS.card).bg(t.surface).border_1().border_color(t.border)
-      .child(h_flex().items_center().gap(8)
-        .child((long ? actionButton(t, `proposal-${key}`, `${open ? "Collapse" : "Expand"} proposed plan`) : h_flex()).items_center().gap(7).min_w(0).flex_1()
-          .when(long, (row) => row.cursor_pointer().on_click((_e, cx) => this.toggleActivityDetail(key, cx)))
-          .child(icon("turns", 14, t.accent))
-          .child(div().text_size(TEXT.ui).font_semibold().text_color(t.foreground).child("Proposed plan"))
-          .when(long, (row) => row.child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))))
-        .child(this.renderCopy(t, addr, { id: key }, plan)))
-      .child(open ? this.renderSelectableMarkdown(t, addr, key, plan)
-        : div().text_size(TEXT.body).text_color(t.muted).child(title || plan.split("\n")[0].slice(0, 160)));
+    return v_flex()
+      .w_full()
+      .p(12)
+      .gap(8)
+      .rounded(RADIUS.card)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(8)
+          .child(
+            (long ? actionButton(t, `proposal-${key}`, `${open ? "Collapse" : "Expand"} proposed plan`) : h_flex())
+              .items_center()
+              .gap(7)
+              .min_w(0)
+              .flex_1()
+              .when(long, (row) => row.cursor_pointer().on_click((_e, cx) => this.toggleActivityDetail(key, cx)))
+              .child(icon("turns", 14, t.accent))
+              .child(div().text_size(TEXT.ui).font_semibold().text_color(t.foreground).child("Proposed plan"))
+              .when(long, (row) => row.child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))),
+          )
+          .child(this.renderCopy(t, addr, { id: key }, plan)),
+      )
+      .child(
+        open
+          ? this.renderSelectableMarkdown(t, addr, key, plan)
+          : div()
+              .text_size(TEXT.body)
+              .text_color(t.muted)
+              .child(title || plan.split("\n")[0].slice(0, 160)),
+      );
   }
 
   savedOutputOwner(target) {
     const active = this.resolveActiveTarget().active;
     const entry = this.entryOf(target.addr);
-    if (this.currentAddress !== target.addr || active?.address !== target.addr || !entry?.sessionLookup ||
-        entry.sessionId !== target.sessionId || entry.processId !== target.pid || entry.sessionLookup.agent !== target.agent ||
-        (active.processId != null && active.processId !== target.pid)) return null;
-    const msg = entry.messages.find(row => row.id === target.messageId);
+    if (
+      this.currentAddress !== target.addr ||
+      active?.address !== target.addr ||
+      !entry?.sessionLookup ||
+      entry.sessionId !== target.sessionId ||
+      entry.processId !== target.pid ||
+      entry.sessionLookup.agent !== target.agent ||
+      (active.processId != null && active.processId !== target.pid)
+    )
+      return null;
+    const msg = entry.messages.find((row) => row.id === target.messageId);
     const result = msg?.id === target.messageId && msg.blocks?.[target.block]?.items?.[target.item]?.result;
     return result?.ref === target.ref ? { active, entry } : null;
   }
@@ -1607,17 +1972,32 @@ export default class AgentChat extends View {
     const request = { key: target.key, offset, pending: true, page: previous?.page, jump: previous?.jump };
     this.outputReader = request;
     cx.notify();
-    cx.spawn(async cx => {
+    cx.spawn(async (cx) => {
       try {
         const { sessionId, messageId, block, item, ref } = target;
-        const result = await fetchAgentSession(owner.active, { ...owner.entry.sessionLookup, prevRev: null,
-          outputPage: { sessionId, messageId, block, item, ref, offset } });
+        const result = await fetchAgentSession(owner.active, {
+          ...owner.entry.sessionLookup,
+          prevRev: null,
+          outputPage: { sessionId, messageId, block, item, ref, offset },
+        });
         if (this.outputReader !== request) return;
-        if (!this.savedOutputOwner(target)) { this.outputReader = null; return; }
+        if (!this.savedOutputOwner(target)) {
+          this.outputReader = null;
+          return;
+        }
         const page = result.outputPage;
-        if (!result.ok || result.sessionId !== sessionId || page?.ref !== ref || page.offset !== offset ||
-            !Number.isInteger(page.size) || page.size <= 0 || page.size > 4096 || page.length !== target.length ||
-            typeof page.text !== "string" || page.text.length > page.size * 2) {
+        if (
+          !result.ok ||
+          result.sessionId !== sessionId ||
+          page?.ref !== ref ||
+          page.offset !== offset ||
+          !Number.isInteger(page.size) ||
+          page.size <= 0 ||
+          page.size > 4096 ||
+          page.length !== target.length ||
+          typeof page.text !== "string" ||
+          page.text.length > page.size * 2
+        ) {
           throw new Error("This saved output could not be read.");
         }
         request.page = page;
@@ -1650,41 +2030,109 @@ export default class AgentChat extends View {
     const entry = this.entryOf(addr);
     const agent = entry?.sessionLookup?.agent;
     const key = JSON.stringify([addr, agent, entry?.processId, entry?.sessionId, messageId, block, item, result.ref]);
-    const target = { addr, agent, pid: entry?.processId, sessionId: entry?.sessionId, messageId, block, item,
-      ref: result.ref, length: result.length, key };
+    const target = {
+      addr,
+      agent,
+      pid: entry?.processId,
+      sessionId: entry?.sessionId,
+      messageId,
+      block,
+      item,
+      ref: result.ref,
+      length: result.length,
+      key,
+    };
     const available = Boolean(entry?.sessionLookup && target.sessionId && result.ref);
     const current = this.outputReader;
     const reader = available && current?.key === key ? current : null;
     const page = reader?.page;
-    const control = (suffix, label, disabled, action) => actionButton(t, `${detailKey}-output-${suffix}`, label)
-      .disabled(disabled).px(6).py(3).rounded(RADIUS.badge).text_size(TEXT.meta).text_color(disabled ? t.dim : t.accent)
-      .when(!disabled, el => el.cursor_pointer().on_click((_e, cx) => action(cx))).child(label);
-    return v_flex().ml(13).p(8).gap(4).rounded(RADIUS.control).bg(t.background).border_1().border_color(t.border)
-      .child(h_flex().items_center().gap(6).flex_wrap()
-        .child(div().text_size(TEXT.meta).font_medium().text_color(t.muted).child("Output"))
-        .when(available, el => el.child(control("toggle", reader ? "Show preview" : "Read full output", false, cx => {
-          if (reader && this.outputReader === reader) { this.outputReader = null; cx.notify(); }
-          else this.readSavedOutput(target, 0, cx);
-        })))
-        .when(Boolean(page), el => el
-          .child(control("prev", "Previous page", page.offset === 0, cx => this.readSavedOutput(target, page.offset - page.size, cx)))
-          .child(div().text_size(TEXT.meta).text_color(t.muted).child(`Page ${1 + page.offset / page.size} of ${Math.ceil(page.length / page.size)}`))
-          .child(control("next", "Next page", page.offset + page.size >= page.length, cx => this.readSavedOutput(target, page.offset + page.size, cx)))
-          .child(control("copy", reader.copied ? "Copied" : "Copy page", false, cx => {
-            if (this.outputReader?.page !== page || !this.savedOutputOwner(target)) return;
-            cx.write_to_clipboard(page.text);
-            reader.copied = true;
-            cx.notify();
-          })))
-        .when(Boolean(reader?.jump), el => el.child(Input.new(reader.jump).w(65).h(23).text_size(TEXT.meta)
-          .accessibility_label("Go to output page").tooltip("Enter a page number and press Enter"))))
-      .when(Boolean(reader?.jumpError), el => el.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(reader.jumpError)))
-      .when(Boolean(reader?.pending), el => el.child(div().text_size(TEXT.meta).text_color(t.muted).child("Reading saved output…")))
-      .when(Boolean(reader?.error), el => el.child(h_flex().items_center().gap(5)
-        .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(reader.error))
-        .child(control("retry", "Retry", false, cx => this.readSavedOutput(target, reader.offset, cx)))))
-      .child(div().font_family("monospace").text_size(TEXT.meta).line_height("17px").text_color(t.foreground)
-        .child(page ? page.text : result.text));
+    const control = (suffix, label, disabled, action) =>
+      actionButton(t, `${detailKey}-output-${suffix}`, label)
+        .disabled(disabled)
+        .px(6)
+        .py(3)
+        .rounded(RADIUS.badge)
+        .text_size(TEXT.meta)
+        .text_color(disabled ? t.dim : t.accent)
+        .when(!disabled, (el) => el.cursor_pointer().on_click((_e, cx) => action(cx)))
+        .child(label);
+    return v_flex()
+      .ml(13)
+      .p(8)
+      .gap(4)
+      .rounded(RADIUS.control)
+      .bg(t.background)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .flex_wrap()
+          .child(div().text_size(TEXT.meta).font_medium().text_color(t.muted).child("Output"))
+          .when(available, (el) =>
+            el.child(
+              control("toggle", reader ? "Show preview" : "Read full output", false, (cx) => {
+                if (reader && this.outputReader === reader) {
+                  this.outputReader = null;
+                  cx.notify();
+                } else this.readSavedOutput(target, 0, cx);
+              }),
+            ),
+          )
+          .when(Boolean(page), (el) =>
+            el
+              .child(control("prev", "Previous page", page.offset === 0, (cx) => this.readSavedOutput(target, page.offset - page.size, cx)))
+              .child(
+                div()
+                  .text_size(TEXT.meta)
+                  .text_color(t.muted)
+                  .child(`Page ${1 + page.offset / page.size} of ${Math.ceil(page.length / page.size)}`),
+              )
+              .child(
+                control("next", "Next page", page.offset + page.size >= page.length, (cx) =>
+                  this.readSavedOutput(target, page.offset + page.size, cx),
+                ),
+              )
+              .child(
+                control("copy", reader.copied ? "Copied" : "Copy page", false, (cx) => {
+                  if (this.outputReader?.page !== page || !this.savedOutputOwner(target)) return;
+                  cx.write_to_clipboard(page.text);
+                  reader.copied = true;
+                  cx.notify();
+                }),
+              ),
+          )
+          .when(Boolean(reader?.jump), (el) =>
+            el.child(
+              Input.new(reader.jump)
+                .w(65)
+                .h(23)
+                .text_size(TEXT.meta)
+                .accessibility_label("Go to output page")
+                .tooltip("Enter a page number and press Enter"),
+            ),
+          ),
+      )
+      .when(Boolean(reader?.jumpError), (el) => el.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(reader.jumpError)))
+      .when(Boolean(reader?.pending), (el) => el.child(div().text_size(TEXT.meta).text_color(t.muted).child("Reading saved output…")))
+      .when(Boolean(reader?.error), (el) =>
+        el.child(
+          h_flex()
+            .items_center()
+            .gap(5)
+            .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(reader.error))
+            .child(control("retry", "Retry", false, (cx) => this.readSavedOutput(target, reader.offset, cx))),
+        ),
+      )
+      .child(
+        div()
+          .font_family("monospace")
+          .text_size(TEXT.meta)
+          .line_height("17px")
+          .text_color(t.foreground)
+          .child(page ? page.text : result.text),
+      );
   }
 
   renderActivityGroup(t, addr, msgId, blockIdx, items, key) {
@@ -1695,7 +2143,7 @@ export default class AgentChat extends View {
     return v_flex()
       .w_full()
       .rounded(RADIUS.card)
-      .when(open, el => el.bg(t.surface))
+      .when(open, (el) => el.bg(t.surface))
       .overflow_hidden()
       .child(
         actionButton(t, `act-toggle-${addr}-${msgId}-b${blockIdx}`, `${open ? "Collapse" : "Expand"} · ${summary}`)
@@ -1714,8 +2162,8 @@ export default class AgentChat extends View {
               .text_size(TEXT.ui)
               .font_medium()
               .text_color(items.some((item) => item.result?.status === "failed") ? t.ansi1 : t.muted)
-              .child(summary)
-          )
+              .child(summary),
+          ),
       )
       .when(open, (el) =>
         el.child(
@@ -1730,13 +2178,15 @@ export default class AgentChat extends View {
                 const detailKey = `${key}:i${idx}`;
                 const hasDetail = Boolean(act.detail || act.patch || act.result?.text || act.steps);
                 const detailOpen = this.expandedDetails.has(detailKey);
-                const dotColor =
-                  act.kind === "notice" ? t.foreground : act.kind === "thinking" ? t.muted : t.dim;
+                const dotColor = act.kind === "notice" ? t.foreground : act.kind === "thinking" ? t.muted : t.dim;
                 return v_flex()
                   .id(`act-item-${addr}-${msgId}-b${blockIdx}-${idx}`)
                   .gap(4)
                   .child(
-                    (hasDetail ? actionButton(t, `activity-${detailKey}`, `${detailOpen ? "Collapse" : "Expand"} · ${act.title}`) : h_flex())
+                    (hasDetail
+                      ? actionButton(t, `activity-${detailKey}`, `${detailOpen ? "Collapse" : "Expand"} · ${act.title}`)
+                      : h_flex()
+                    )
                       .gap(7)
                       .items_center()
                       .when(hasDetail, (row) =>
@@ -1746,9 +2196,7 @@ export default class AgentChat extends View {
                           .px(4)
                           .py(2)
                           .hover((s) => s.bg(t.hover))
-                          .on_click((_e, cx) =>
-                            this.toggleActivityDetail(detailKey, cx)
-                          )
+                          .on_click((_e, cx) => this.toggleActivityDetail(detailKey, cx)),
                       )
                       .child(div().size(6).rounded_full().flex_none().bg(dotColor))
                       .child(
@@ -1758,41 +2206,55 @@ export default class AgentChat extends View {
                           .truncate()
                           .text_size(TEXT.ui)
                           .text_color(act.kind === "notice" ? t.foreground : t.muted)
-                          .child(act.title)
+                          .child(act.title),
                       )
-                      .when(Boolean(act.patch), (row) => row
-                        .child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${act.patch.added}`))
-                        .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${act.patch.removed}`))
+                      .when(Boolean(act.patch), (row) =>
+                        row
+                          .child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${act.patch.added}`))
+                          .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${act.patch.removed}`)),
                       )
-                      .when(Boolean(act.result), (row) => row.child(
-                        div().text_size(TEXT.meta).text_color(act.result.status === "failed" ? t.ansi1 : t.dim)
-                          .child(({ failed: "Failed", interrupted: "Interrupted", rejected: "Rejected", completed: "Done", returned: "Returned" })[act.result.status] ||
-                            act.result.status)
-                      ))
-                      .when(hasDetail, (row) =>
+                      .when(Boolean(act.result), (row) =>
                         row.child(
-                          icon(
-                            detailOpen ? "chevron-down" : "chevron-right",
-                            11,
-                            t.dim
-                          )
-                        )
+                          div()
+                            .text_size(TEXT.meta)
+                            .text_color(act.result.status === "failed" ? t.ansi1 : t.dim)
+                            .child(
+                              {
+                                failed: "Failed",
+                                interrupted: "Interrupted",
+                                rejected: "Rejected",
+                                completed: "Done",
+                                returned: "Returned",
+                              }[act.result.status] || act.result.status,
+                            ),
+                        ),
                       )
+                      .when(hasDetail, (row) => row.child(icon(detailOpen ? "chevron-down" : "chevron-right", 11, t.dim))),
                   )
-                  .when(detailOpen && Boolean(act.patch), (el) => el.child(
-                    v_flex().ml(13).p(8).rounded(RADIUS.control).bg(t.background).border_1().border_color(t.border)
-                      .child(div().pb(4).text_size(TEXT.meta).text_color(t.muted).child("Requested edit"))
-                      .when(Boolean(act.patch.file), box => box.child(div().text_size(TEXT.meta).text_color(t.foreground)
-                        .child(act.patch.file)))
-                      .children(act.patch.lines.map((line, i) => {
-                        const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : t.muted;
-                        return div().font_family("monospace").text_size(TEXT.meta).line_height("17px")
-                          .text_color(color).child(line);
-                      }))
-                      .when(act.patch.hidden > 0, (box) => box.child(
-                        div().pt(4).text_size(TEXT.meta).text_color(t.dim).child(`… ${act.patch.hidden} more lines`)
-                      ))
-                  ))
+                  .when(detailOpen && Boolean(act.patch), (el) =>
+                    el.child(
+                      v_flex()
+                        .ml(13)
+                        .p(8)
+                        .rounded(RADIUS.control)
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(div().pb(4).text_size(TEXT.meta).text_color(t.muted).child("Requested edit"))
+                        .when(Boolean(act.patch.file), (box) =>
+                          box.child(div().text_size(TEXT.meta).text_color(t.foreground).child(act.patch.file)),
+                        )
+                        .children(
+                          act.patch.lines.map((line, i) => {
+                            const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : t.muted;
+                            return div().font_family("monospace").text_size(TEXT.meta).line_height("17px").text_color(color).child(line);
+                          }),
+                        )
+                        .when(act.patch.hidden > 0, (box) =>
+                          box.child(div().pt(4).text_size(TEXT.meta).text_color(t.dim).child(`… ${act.patch.hidden} more lines`)),
+                        ),
+                    ),
+                  )
                   .when(detailOpen && Boolean(act.steps), (el) => el.child(this.renderPlanSteps(t, detailKey + "-steps", act.steps, true)))
                   .when(Boolean(act.detail) && detailOpen, (el) =>
                     el.child(
@@ -1806,15 +2268,15 @@ export default class AgentChat extends View {
                         .text_size(TEXT.meta)
                         .line_height("17px")
                         .text_color(t.dim)
-                        .child(act.detail)
-                    )
+                        .child(act.detail),
+                    ),
                   )
-                  .when(detailOpen && Boolean(act.result?.text), (el) => el.child(
-                    this.renderSavedOutput(t, addr, msgId, blockIdx, idx, act.result, detailKey)
-                  ));
-              })
-            )
-        )
+                  .when(detailOpen && Boolean(act.result?.text), (el) =>
+                    el.child(this.renderSavedOutput(t, addr, msgId, blockIdx, idx, act.result, detailKey)),
+                  );
+              }),
+            ),
+        ),
       );
   }
 
@@ -1831,9 +2293,7 @@ export default class AgentChat extends View {
       .w_full()
       .justify_center()
       .px(24)
-      .on_size_change((sz, cx) =>
-        this.handleRowSizeChange(msg.id, sz, cx)
-      )
+      .on_size_change((sz, cx) => this.handleRowSizeChange(msg.id, sz, cx))
       .child(
         v_flex()
           .w_full()
@@ -1853,47 +2313,26 @@ export default class AgentChat extends View {
                   .bg(t.surface)
                   .border_1()
                   .border_color(t.border)
-                  .child(programIcon(active.program, 13, t.foreground))
+                  .child(programIcon(active.program, 13, t.foreground)),
               )
-              .child(
-                div()
-                  .text_size(TEXT.ui)
-                  .font_semibold()
-                  .text_color(t.muted)
-                  .child(label)
-              )
-              .when(Boolean(msg.model), (el) =>
-                el.child(
-                  div()
-                    .text_size(TEXT.meta)
-                    .text_color(t.dim)
-                    .child(`· ${msg.model}`)
-                )
-              )
+              .child(div().text_size(TEXT.ui).font_semibold().text_color(t.muted).child(label))
+              .when(Boolean(msg.model), (el) => el.child(div().text_size(TEXT.meta).text_color(t.dim).child(`· ${msg.model}`))),
           )
           .children(
             blocks.map((block, bIdx) => {
               const key = rowKey + "-b" + bIdx;
               if (block.kind === "plan" || block.kind === "proposal") {
-                return div().w_full().pl(30).child(block.kind === "plan"
-                  ? this.renderPlanSteps(t, key, block.steps)
-                  : this.renderProposal(t, addr, key, block.text));
+                return div()
+                  .w_full()
+                  .pl(30)
+                  .child(block.kind === "plan" ? this.renderPlanSteps(t, key, block.steps) : this.renderProposal(t, addr, key, block.text));
               }
               if (block.kind === "activities") {
                 return div()
                   .id(`blk-${addr}-${msg.id}-b${bIdx}`)
                   .w_full()
                   .pl(30)
-                  .child(
-                    this.renderActivityGroup(
-                      t,
-                      addr,
-                      msg.id,
-                      bIdx,
-                      block.items ?? [],
-                      key
-                    )
-                  );
+                  .child(this.renderActivityGroup(t, addr, msg.id, bIdx, block.items ?? [], key));
               }
               const md = block.text ?? "";
               if (!md.trim()) return div();
@@ -1904,23 +2343,37 @@ export default class AgentChat extends View {
                 .text_size(TEXT.read)
                 .line_height("22px")
                 .text_color(t.foreground)
-                .child(
-                  this.renderSelectableMarkdown(t, addr, key, md)
-                );
-            })
+                .child(this.renderSelectableMarkdown(t, addr, key, md));
+            }),
           )
-          .when(Boolean(worked || copyText), col => col.child(h_flex().pl(30).h(22).gap(8).items_center()
-            .when(Boolean(worked), row => row.child(div().text_size(TEXT.meta).text_color(t.dim).child("Worked for " + worked)))
-            .when(Boolean(copyText), row => row.child(this.renderCopy(t, addr, msg, copyText)))))
+          .when(Boolean(worked || copyText), (col) =>
+            col.child(
+              h_flex()
+                .pl(30)
+                .h(22)
+                .gap(8)
+                .items_center()
+                .when(Boolean(worked), (row) =>
+                  row.child(
+                    div()
+                      .text_size(TEXT.meta)
+                      .text_color(t.dim)
+                      .child("Worked for " + worked),
+                  ),
+                )
+                .when(Boolean(copyText), (row) => row.child(this.renderCopy(t, addr, msg, copyText))),
+            ),
+          ),
       );
   }
 
   renderBlockedCard(t, active, approvalLines, approvalKind, pending = false) {
     const approvalContext = this.entryOf(active.address)?.termParsed?.meta.approvalContext;
     const request = this.actionSnapshot(active, { approvalLines, approvalKind, approvalContext });
-    const native = hasAnswerField(request?.prompt) || ["codex-decision", "codex-question", "opencode-permission", "pi-input"].includes(approvalKind);
+    const native =
+      hasAnswerField(request?.prompt) || ["codex-decision", "codex-question", "opencode-permission", "pi-input"].includes(approvalKind);
     const controls = active.status === "blocked" || native ? requestControls(approvalKind, approvalLines) : [];
-    const rowChoices = new Map(controls.filter(item => item.lineIndex != null).map(item => [item.lineIndex, item]));
+    const rowChoices = new Map(controls.filter((item) => item.lineIndex != null).map((item) => [item.lineIndex, item]));
     const continuations = new Set();
     for (const choice of rowChoices.values()) {
       for (let line = choice.lineIndex + 1; line <= choice.endLineIndex; line++) continuations.add(line);
@@ -1930,26 +2383,37 @@ export default class AgentChat extends View {
     if (rowChoices.size || hasAnswerField(request?.prompt)) {
       while (footer > 0) {
         const line = approvalLines[footer - 1].trim();
-        if (line && !/^(?:Press \S+ to confirm or \S+ to (?:cancel|go back)|\S+ to (?:submit (?:answer|all)|interrupt|add notes|navigate questions)|tab or esc to clear notes|⌃p \/ ⌃n change question|(?:↑\s*\/?\s*↓|Enter) (?:to )?(?:select|confirm|navigate)|enter submit\s+escape\/ctrl\+c cancel)/i.test(line)) break;
+        if (
+          line &&
+          !/^(?:Press \S+ to confirm or \S+ to (?:cancel|go back)|\S+ to (?:submit (?:answer|all)|interrupt|add notes|navigate questions)|tab or esc to clear notes|⌃p \/ ⌃n change question|(?:↑\s*\/?\s*↓|Enter) (?:to )?(?:select|confirm|navigate)|enter submit\s+escape\/ctrl\+c cancel)/i.test(
+            line,
+          )
+        )
+          break;
         footer--;
       }
     }
-    const title = pending ? "Reading the input request…" : approvalKind === "retry-wait" ? "Usage limit reached" :
-      approvalKind === "auth" ? "Sign in using the terminal" :
-      approvalKind === "permission" ? "Review this permission in the terminal" :
-      approvalKind === "opencode-permission" ? "OpenCode permission request" : "Agent needs your input";
+    const title = pending
+      ? "Reading the input request…"
+      : approvalKind === "retry-wait"
+        ? "Usage limit reached"
+        : approvalKind === "auth"
+          ? "Sign in using the terminal"
+          : approvalKind === "permission"
+            ? "Review this permission in the terminal"
+            : approvalKind === "opencode-permission"
+              ? "OpenCode permission request"
+              : "Agent needs your input";
     const busy = this.sendingTo.has(active.address);
-    const btn = (id, label, primary, onClick) => chatButton(t, id, label, primary, onClick)
-      .when(busy && id !== "inspect-terminal", el => el.disabled(true).opacity(0.55));
+    const btn = (id, label, primary, onClick) =>
+      chatButton(t, id, label, primary, onClick).when(busy && id !== "inspect-terminal", (el) => el.disabled(true).opacity(0.55));
 
     return h_flex()
       .id(`blocked-${active.address}`)
       .w_full()
       .justify_center()
       .px(24)
-      .on_size_change((sz, cx) =>
-        this.handleRowSizeChange(`${active.address}:blocked`, sz, cx)
-      )
+      .on_size_change((sz, cx) => this.handleRowSizeChange(`${active.address}:blocked`, sz, cx))
       .child(
         v_flex()
           .w_full()
@@ -1965,14 +2429,8 @@ export default class AgentChat extends View {
               .items_center()
               .gap(8)
               .child(div().size(8).rounded_full().bg(t.blocked))
-              .child(
-                div()
-                  .text_size(TEXT.body)
-                  .font_semibold()
-                  .text_color(t.blocked)
-                  .child(title)
-              )
-              .when(busy, row => row.child(div().text_size(TEXT.meta).text_color(t.muted).child("Applying…")))
+              .child(div().text_size(TEXT.body).font_semibold().text_color(t.blocked).child(title))
+              .when(busy, (row) => row.child(div().text_size(TEXT.meta).text_color(t.muted).child("Applying…"))),
           )
           .when(approvalLines.length > 0, (el) =>
             el.child(
@@ -1983,37 +2441,77 @@ export default class AgentChat extends View {
                 .bg(t.background)
                 .border_1()
                 .border_color(t.border)
-                .id("approval-options-" + active.address).max_h(360).overflow_y_scrollbar()
-                .children(approvalLines.flatMap((line, i) => {
-                  const choice = rowChoices.get(i);
-                  if (choice) {
-                    const selected = /^\s*[❯›>→▸▶]/u.test(line);
-                    return [Button.new("appr-l-" + i).tab_stop(true).accessibility_label(choice.label)
-                      .when(busy, el => el.disabled(true).opacity(0.55))
-                      .w_full().p(8).rounded(RADIUS.control).border_1().border_color(selected ? t.accent : t.input)
-                      .bg(selected ? t.selected : t.raised).text_color(t.foreground)
-                      .cursor_pointer().hover(s => s.bg(t.hover)).focus(s => s.border_color(t.accent))
-                      .on_click((_e, cx) => choice.key
-                        ? this.sendQuickApproval(cx, request, choice.key)
-                        : this.runUserAction(cx, request, { kind: "request-option", index: choice.index }))
-                      .child(h_flex().w_full().gap(8).items_center()
-                        .child(div().flex_1().text_size(TEXT.body).child(choice.label))
-                        .when(selected, row => row.child(icon("check", 14, t.accent))))];
-                  }
-                  if (!line.trim() || i >= footer || continuations.has(i)) return [];
-                  if (approvalKind === "codex-answer" && /^\s*› (?:Type your answer(?: \(optional\))?|Add notes)\s*$/u.test(line)) return [];
-                  return [div().id("appr-text-" + i).text_size(TEXT.ui).text_color(t.foreground).child(line)];
-                }))
-            )
+                .id("approval-options-" + active.address)
+                .max_h(360)
+                .overflow_y_scrollbar()
+                .children(
+                  approvalLines.flatMap((line, i) => {
+                    const choice = rowChoices.get(i);
+                    if (choice) {
+                      const selected = /^\s*[❯›>→▸▶]/u.test(line);
+                      return [
+                        Button.new("appr-l-" + i)
+                          .tab_stop(true)
+                          .accessibility_label(choice.label)
+                          .when(busy, (el) => el.disabled(true).opacity(0.55))
+                          .w_full()
+                          .p(8)
+                          .rounded(RADIUS.control)
+                          .border_1()
+                          .border_color(selected ? t.accent : t.input)
+                          .bg(selected ? t.selected : t.raised)
+                          .text_color(t.foreground)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover))
+                          .focus((s) => s.border_color(t.accent))
+                          .on_click((_e, cx) =>
+                            choice.key
+                              ? this.sendQuickApproval(cx, request, choice.key)
+                              : this.runUserAction(cx, request, { kind: "request-option", index: choice.index }),
+                          )
+                          .child(
+                            h_flex()
+                              .w_full()
+                              .gap(8)
+                              .items_center()
+                              .child(div().flex_1().text_size(TEXT.body).child(choice.label))
+                              .when(selected, (row) => row.child(icon("check", 14, t.accent))),
+                          ),
+                      ];
+                    }
+                    if (!line.trim() || i >= footer || continuations.has(i)) return [];
+                    if (approvalKind === "codex-answer" && /^\s*› (?:Type your answer(?: \(optional\))?|Add notes)\s*$/u.test(line))
+                      return [];
+                    return [
+                      div()
+                        .id("appr-text-" + i)
+                        .text_size(TEXT.ui)
+                        .text_color(t.foreground)
+                        .child(line),
+                    ];
+                  }),
+                ),
+            ),
           )
-          .when(approvalKind === "opencode-permission", el => el.child(
-            div().text_size(TEXT.ui).text_color(t.muted).child("Open the terminal to see and confirm the highlighted permission.")
-          ))
-          .child(h_flex().flex_wrap().gap(8).items_center()
-            .children(controls.filter(item => item.lineIndex == null &&
-              !(rowChoices.size && item.label === "Confirm selection")).map(({ key, label }) => btn(`appr-${key}`, label, key === "enter",
-              (_e, cx) => this.sendQuickApproval(cx, request, key))))
-            .child(btn("inspect-terminal", "Open Terminal", false, () => this.openUnderlyingTerminal(active))))
+          .when(approvalKind === "opencode-permission", (el) =>
+            el.child(
+              div().text_size(TEXT.ui).text_color(t.muted).child("Open the terminal to see and confirm the highlighted permission."),
+            ),
+          )
+          .child(
+            h_flex()
+              .flex_wrap()
+              .gap(8)
+              .items_center()
+              .children(
+                controls
+                  .filter((item) => item.lineIndex == null && !(rowChoices.size && item.label === "Confirm selection"))
+                  .map(({ key, label }) =>
+                    btn(`appr-${key}`, label, key === "enter", (_e, cx) => this.sendQuickApproval(cx, request, key)),
+                  ),
+              )
+              .child(btn("inspect-terminal", "Open Terminal", false, () => this.openUnderlyingTerminal(active))),
+          ),
       );
   }
 
@@ -2023,40 +2521,89 @@ export default class AgentChat extends View {
     const list = v_flex()
       .id("file-suggestions")
       .role("list_box")
-      .absolute().bottom("100%").left(0).right(0).mb(4)
-      .p(4).rounded(RADIUS.card).bg(t.surface).border_1().border_color(t.border).shadow_md()
+      .absolute()
+      .bottom("100%")
+      .left(0)
+      .right(0)
+      .mb(4)
+      .p(4)
+      .rounded(RADIUS.card)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .shadow_md()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
     if (!items.length) {
-      return list.child(div().px(10).py(8).text_size(TEXT.ui).text_color(t.muted)
-        .child(error || (loading ? "Finding project files…" : "No matching files")));
+      return list.child(
+        div()
+          .px(10)
+          .py(8)
+          .text_size(TEXT.ui)
+          .text_color(t.muted)
+          .child(error || (loading ? "Finding project files…" : "No matching files")),
+      );
     }
-    return list.child(v_flex().id("file-results")
-      .h(Math.min(SUGGEST_LIST_H, items.length * SUGGEST_ROW_H))
-      .overflow_y_scrollbar().track_scroll(this.suggestList)
-      .children(items.map((item) => {
-        const on = item === selected;
-        return h_flex().id(`file-${item.id}`).role("list_box_option").aria_selected(on)
-          .when(on, el => el.aria_active_descendant())
-          .h(SUGGEST_ROW_H).flex_none().items_center().gap(8).px(8).rounded(RADIUS.control)
-          .when(on, (el) => el.bg(t.selected)).cursor_pointer()
-          .on_mouse_move((_e, cx) => {
-            if (this.highlightedCommand === item.id) return;
-            this.highlightedCommand = item.id;
-            cx.notify();
-          })
-          .on_click((_e, cx) => {
-            if (!this.isActionTarget(target)) return;
-            const current = this.mentionTrigger();
-            if (current?.prefix === draft.prefix && current.start === draft.start && current.end === draft.end && current.query === draft.query) {
-              this.activateCommand(item, current, cx);
-            }
-          })
-          .child(icon("file", 13, t.muted))
-          .child(div().min_w(0).truncate().text_size(TEXT.body).font_semibold().child(item.name || item.dispatch))
-          .child(div().flex_1().min_w(0).truncate().text_size(TEXT.ui).text_color(t.muted)
-            .child(item.description || ""))
-          .tooltip([item.dispatch, item.argHint, item.description].filter(Boolean).join(" "));
-      })));
+    return list.child(
+      v_flex()
+        .id("file-results")
+        .h(Math.min(SUGGEST_LIST_H, items.length * SUGGEST_ROW_H))
+        .overflow_y_scrollbar()
+        .track_scroll(this.suggestList)
+        .children(
+          items.map((item) => {
+            const on = item === selected;
+            return h_flex()
+              .id(`file-${item.id}`)
+              .role("list_box_option")
+              .aria_selected(on)
+              .when(on, (el) => el.aria_active_descendant())
+              .h(SUGGEST_ROW_H)
+              .flex_none()
+              .items_center()
+              .gap(8)
+              .px(8)
+              .rounded(RADIUS.control)
+              .when(on, (el) => el.bg(t.selected))
+              .cursor_pointer()
+              .on_mouse_move((_e, cx) => {
+                if (this.highlightedCommand === item.id) return;
+                this.highlightedCommand = item.id;
+                cx.notify();
+              })
+              .on_click((_e, cx) => {
+                if (!this.isActionTarget(target)) return;
+                const current = this.mentionTrigger();
+                if (
+                  current?.prefix === draft.prefix &&
+                  current.start === draft.start &&
+                  current.end === draft.end &&
+                  current.query === draft.query
+                ) {
+                  this.activateCommand(item, current, cx);
+                }
+              })
+              .child(icon("file", 13, t.muted))
+              .child(
+                div()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(TEXT.body)
+                  .font_semibold()
+                  .child(item.name || item.dispatch),
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(TEXT.ui)
+                  .text_color(t.muted)
+                  .child(item.description || ""),
+              )
+              .tooltip([item.dispatch, item.argHint, item.description].filter(Boolean).join(" "));
+          }),
+        ),
+    );
   }
 
   dismissPicker(active, cx) {
@@ -2073,24 +2620,54 @@ export default class AgentChat extends View {
     const request = this.actionSnapshot(active, { picker });
     const levels = picker.kind === "pi-thinking";
     const busy = this.sendingTo.has(active.address);
-    const btn = (id, label, primary, onClick) => chatButton(t, id, label, primary, onClick)
-      .when(busy && !["pk-term", "model-sign-in-terminal", "pk-esc"].includes(id), el => el.disabled(true).opacity(0.55));
+    const btn = (id, label, primary, onClick) =>
+      chatButton(t, id, label, primary, onClick).when(busy && !["pk-term", "model-sign-in-terminal", "pk-esc"].includes(id), (el) =>
+        el.disabled(true).opacity(0.55),
+      );
 
     const optByLineIdx = new Map();
     picker.options.forEach((opt, idx) => optByLineIdx.set(opt.lineIndex, { opt, idx }));
-    if (picker.kind === "sign-in" || picker.kind === "terminal-only" || (picker.selectedOptionIdx < 0 && typeof picker.searchQuery !== "string")) {
-      return h_flex().id(`picker-${active.address}`).key_context("AgentChatPicker")
+    if (
+      picker.kind === "sign-in" ||
+      picker.kind === "terminal-only" ||
+      (picker.selectedOptionIdx < 0 && typeof picker.searchQuery !== "string")
+    ) {
+      return h_flex()
+        .id(`picker-${active.address}`)
+        .key_context("AgentChatPicker")
         .on_action("agent-chat-dismiss-picker", (_e, cx) => {
           if (this.dismissPicker(active, cx)) cx.stop_propagation();
         })
-        .w_full().child(v_flex().w_full().p(14).gap(8)
-          .rounded(RADIUS.card).bg(t.surface).border_1().border_color(t.border)
-          .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground).child(picker.title))
-          .child(div().text_size(TEXT.ui).text_color(t.muted).child(picker.kind === "sign-in" ? "Complete sign-in in the terminal to continue." : picker.notice || "Open the terminal to use this menu."))
-          .child(h_flex().gap(6)
-            .when(isInfoPanel(picker), row => row.child(btn("pk-esc", "Close", true,
-              (_event, cx) => this.sendQuickApproval(cx, request, "escape"))))
-            .child(btn("model-sign-in-terminal", "Open terminal", !isInfoPanel(picker), () => this.openUnderlyingTerminal(active)))));
+        .w_full()
+        .child(
+          v_flex()
+            .w_full()
+            .p(14)
+            .gap(8)
+            .rounded(RADIUS.card)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground).child(picker.title))
+            .child(
+              div()
+                .text_size(TEXT.ui)
+                .text_color(t.muted)
+                .child(
+                  picker.kind === "sign-in"
+                    ? "Complete sign-in in the terminal to continue."
+                    : picker.notice || "Open the terminal to use this menu.",
+                ),
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .when(isInfoPanel(picker), (row) =>
+                  row.child(btn("pk-esc", "Close", true, (_event, cx) => this.sendQuickApproval(cx, request, "escape"))),
+                )
+                .child(btn("model-sign-in-terminal", "Open terminal", !isInfoPanel(picker), () => this.openUnderlyingTerminal(active))),
+            ),
+        );
     }
 
     return h_flex()
@@ -2112,7 +2689,8 @@ export default class AgentChat extends View {
           .child(
             h_flex()
               .items_center()
-              .justify_between().flex_wrap()
+              .justify_between()
+              .flex_wrap()
               .gap(8)
               .child(
                 h_flex()
@@ -2124,133 +2702,212 @@ export default class AgentChat extends View {
                       .text_size(TEXT.body)
                       .font_semibold()
                       .text_color(t.foreground)
-                      .child(picker.title || "Interactive selector")
+                      .child(picker.title || "Interactive selector"),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .gap(5)
+                  .items_center()
+                  .flex_wrap()
+                  .when(busy, (row) => row.child(div().text_size(TEXT.meta).text_color(t.muted).child("Applying…")))
+                  .when(pickerPageSteps(picker, "up") > 0, (row) =>
+                    row.child(
+                      btn("picker-prev-page", "Previous page", false, (_e, cx) =>
+                        this.runUserAction(cx, request, { kind: "page", key: "up" }),
+                      ).tooltip("Previous page"),
+                    ),
                   )
-              )
-              .child(h_flex().gap(5).items_center().flex_wrap()
-                .when(busy, row => row.child(div().text_size(TEXT.meta).text_color(t.muted).child("Applying…")))
-                .when(pickerPageSteps(picker, "up") > 0, row => row.child(btn("picker-prev-page", "Previous page", false,
-                  (_e, cx) => this.runUserAction(cx, request, { kind: "page", key: "up" })).tooltip("Previous page")))
-                .child(div().text_size(TEXT.meta).text_color(t.dim).child(picker.total ? `${picker.position} of ${picker.total}` :
-                  picker.kind ? "" : "interactive"))
-                .when(pickerPageSteps(picker, "down") > 0, row => row.child(btn("picker-next-page", "Next page", false,
-                  (_e, cx) => this.runUserAction(cx, request, { kind: "page", key: "down" })).tooltip("Next page"))))
+                  .child(
+                    div()
+                      .text_size(TEXT.meta)
+                      .text_color(t.dim)
+                      .child(picker.total ? `${picker.position} of ${picker.total}` : picker.kind ? "" : "interactive"),
+                  )
+                  .when(pickerPageSteps(picker, "down") > 0, (row) =>
+                    row.child(
+                      btn("picker-next-page", "Next page", false, (_e, cx) =>
+                        this.runUserAction(cx, request, { kind: "page", key: "down" }),
+                      ).tooltip("Next page"),
+                    ),
+                  ),
+              ),
           )
-          .when(typeof picker.searchQuery === "string" && !picker.options.length, col =>
-            col.child(div().text_size(TEXT.ui).text_color(t.muted).child(levels ? "No matching levels" : "No matching models")))
-          .when(Boolean(picker.notice), row => row.child(div().text_size(TEXT.ui).text_color(t.muted).child(picker.notice)))
-          .when(picker.lines.length > 0, col => col.child(
-            v_flex()
-              .id(`picker-lines-${active.address}`)
-              .max_h(260)
-              .gap(2)
-              .overflow_y_scrollbar()
-              .children(
-                picker.lines.map((line, i) => {
-                  const optMeta = optByLineIdx.get(i);
-                  if (!line.trim()) return div().id(`pk-sp-${i}`).h(4);
-                  if (optMeta) {
-                    const { opt, idx } = optMeta;
-                    const canJump = pickerRowAvailable(picker, idx);
-                    const permissionMode = picker.kind === "copilot-permissions";
-                    const label = [opt.text, opt.provider, (permissionMode || levels) && opt.description,
-                      opt.current && (picker.currentLabel || (permissionMode ? "Current mode" : "Current model"))].filter(Boolean).join(" · ");
-                    return (canJump ? Button.new("pk-opt-" + i).tab_stop(true).accessibility_label(label)
-                        .when(busy, el => el.disabled(true).opacity(0.55))
-                        .focus(s => s.border_color(t.accent).bg(t.hover)) : h_flex().id("pk-opt-" + i))
-                      .w_full().border_0().border_l_2().border_color("#00000000")
-                      .tooltip([opt.text, opt.description, opt.provider].filter(Boolean).join(" · "))
-                      .px(8)
-                      .py(7)
-                      .gap(8)
-                      .items_center()
-                      .rounded(RADIUS.control)
-                      .bg(opt.selected ? t.selected : "#00000000")
-                      .when(canJump, (el) =>
-                        el
-                          .cursor_pointer()
-                          .hover((s) => s.bg(t.hover))
-                          .on_click((_e, cx) =>
-                            this.sendPickerJump(cx, request, idx)
-                          )
+          .when(typeof picker.searchQuery === "string" && !picker.options.length, (col) =>
+            col.child(
+              div()
+                .text_size(TEXT.ui)
+                .text_color(t.muted)
+                .child(levels ? "No matching levels" : "No matching models"),
+            ),
+          )
+          .when(Boolean(picker.notice), (row) => row.child(div().text_size(TEXT.ui).text_color(t.muted).child(picker.notice)))
+          .when(picker.lines.length > 0, (col) =>
+            col.child(
+              v_flex()
+                .id(`picker-lines-${active.address}`)
+                .max_h(260)
+                .gap(2)
+                .overflow_y_scrollbar()
+                .children(
+                  picker.lines.map((line, i) => {
+                    const optMeta = optByLineIdx.get(i);
+                    if (!line.trim()) return div().id(`pk-sp-${i}`).h(4);
+                    if (optMeta) {
+                      const { opt, idx } = optMeta;
+                      const canJump = pickerRowAvailable(picker, idx);
+                      const permissionMode = picker.kind === "copilot-permissions";
+                      const label = [
+                        opt.text,
+                        opt.provider,
+                        (permissionMode || levels) && opt.description,
+                        opt.current && (picker.currentLabel || (permissionMode ? "Current mode" : "Current model")),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        canJump
+                          ? Button.new("pk-opt-" + i)
+                              .tab_stop(true)
+                              .accessibility_label(label)
+                              .when(busy, (el) => el.disabled(true).opacity(0.55))
+                              .focus((s) => s.border_color(t.accent).bg(t.hover))
+                          : h_flex().id("pk-opt-" + i)
                       )
-                      .child(
-                        div()
-                          .w(12)
-                          .flex_none()
-                          .text_size(TEXT.ui)
-                          .text_color(opt.selected ? t.accent : t.dim)
-                          .child(opt.selected ? "●" : "○")
-                      )
-                      .child(
-                        div()
-                          .flex_1()
-                          .min_w(0)
-                          .when(!permissionMode, d => d.truncate())
-                          .text_size(TEXT.ui)
-                          .text_color(opt.selected ? t.foreground : t.muted)
-                          .when(opt.selected, (d) => d.font_medium())
-                          .child((permissionMode || levels) && opt.description ? opt.text + " · " + opt.description : opt.text)
-                      )
-                      .when(Boolean(opt.current), row => row.child(icon("check", 13, t.accent)));
-                  }
-                  return div()
-                    .id(`pk-l-${i}`)
-                    .px(8)
-                    .py(1)
-                    .text_size(TEXT.meta)
-                    .text_color(t.dim)
-                    .child(line);
-                })
-              )
-          ))
-          .when(Boolean(picker.adjustment), col => col.child(v_flex().gap(5)
-            .children(picker.details.map(line => div().text_size(TEXT.ui).text_color(t.muted).child(line)))
-            .child(h_flex().gap(5).flex_wrap().child(btn("picker-variant-left", "Previous " + picker.adjustment.toLowerCase(), false,
-              (_e, cx) => this.sendQuickApproval(cx, request, "left")).tooltip(`Previous ${picker.adjustment}`))
-              .child(btn("picker-variant-right", "Next " + picker.adjustment.toLowerCase(), false,
-                (_e, cx) => this.sendQuickApproval(cx, request, "right")).tooltip(`Next ${picker.adjustment}`))
-              .when(Boolean(picker.multipleFields), row => row.child(btn("picker-next-field", picker.adjustment.toLowerCase() === "planner" ? "Edit executor" : "Edit planner", false,
-                (_e, cx) => this.sendQuickApproval(cx, request, "tab")))))))
+                        .w_full()
+                        .border_0()
+                        .border_l_2()
+                        .border_color("#00000000")
+                        .tooltip([opt.text, opt.description, opt.provider].filter(Boolean).join(" · "))
+                        .px(8)
+                        .py(7)
+                        .gap(8)
+                        .items_center()
+                        .rounded(RADIUS.control)
+                        .bg(opt.selected ? t.selected : "#00000000")
+                        .when(canJump, (el) =>
+                          el
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => this.sendPickerJump(cx, request, idx)),
+                        )
+                        .child(
+                          div()
+                            .w(12)
+                            .flex_none()
+                            .text_size(TEXT.ui)
+                            .text_color(opt.selected ? t.accent : t.dim)
+                            .child(opt.selected ? "●" : "○"),
+                        )
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .when(!permissionMode, (d) => d.truncate())
+                            .text_size(TEXT.ui)
+                            .text_color(opt.selected ? t.foreground : t.muted)
+                            .when(opt.selected, (d) => d.font_medium())
+                            .child((permissionMode || levels) && opt.description ? opt.text + " · " + opt.description : opt.text),
+                        )
+                        .when(Boolean(opt.current), (row) => row.child(icon("check", 13, t.accent)));
+                    }
+                    return div().id(`pk-l-${i}`).px(8).py(1).text_size(TEXT.meta).text_color(t.dim).child(line);
+                  }),
+                ),
+            ),
+          )
+          .when(Boolean(picker.adjustment), (col) =>
+            col.child(
+              v_flex()
+                .gap(5)
+                .children(picker.details.map((line) => div().text_size(TEXT.ui).text_color(t.muted).child(line)))
+                .child(
+                  h_flex()
+                    .gap(5)
+                    .flex_wrap()
+                    .child(
+                      btn("picker-variant-left", "Previous " + picker.adjustment.toLowerCase(), false, (_e, cx) =>
+                        this.sendQuickApproval(cx, request, "left"),
+                      ).tooltip(`Previous ${picker.adjustment}`),
+                    )
+                    .child(
+                      btn("picker-variant-right", "Next " + picker.adjustment.toLowerCase(), false, (_e, cx) =>
+                        this.sendQuickApproval(cx, request, "right"),
+                      ).tooltip(`Next ${picker.adjustment}`),
+                    )
+                    .when(Boolean(picker.multipleFields), (row) =>
+                      row.child(
+                        btn(
+                          "picker-next-field",
+                          picker.adjustment.toLowerCase() === "planner" ? "Edit executor" : "Edit planner",
+                          false,
+                          (_e, cx) => this.sendQuickApproval(cx, request, "tab"),
+                        ),
+                      ),
+                    ),
+                ),
+            ),
+          )
           .child(
             h_flex()
               .flex_wrap()
               .gap(8)
               .items_center()
-              .when(pickerRowAvailable(picker, picker.selectedOptionIdx) && (picker.kind === "antigravity" || picker.adjustment), row =>
-                row.child(btn("pk-enter", "Apply selection", true, (_e, cx) =>
-                  this.sendQuickApproval(cx, request, "enter"))))
-              .when(Boolean(picker.cancelLabel) && picker.cancelLabel !== "Clear search", row => row.child(btn("pk-esc", picker.cancelLabel, false,
-                (_e, cx) => this.sendQuickApproval(cx, request, "escape"))))
-              .child(div().flex_1())
-              .child(
-                btn("pk-term", "Open Terminal", false, () =>
-                  this.openUnderlyingTerminal(active)
-                )
+              .when(pickerRowAvailable(picker, picker.selectedOptionIdx) && (picker.kind === "antigravity" || picker.adjustment), (row) =>
+                row.child(btn("pk-enter", "Apply selection", true, (_e, cx) => this.sendQuickApproval(cx, request, "enter"))),
               )
-          )
+              .when(Boolean(picker.cancelLabel) && picker.cancelLabel !== "Clear search", (row) =>
+                row.child(btn("pk-esc", picker.cancelLabel, false, (_e, cx) => this.sendQuickApproval(cx, request, "escape"))),
+              )
+              .child(div().flex_1())
+              .child(btn("pk-term", "Open Terminal", false, () => this.openUnderlyingTerminal(active))),
+          ),
       );
   }
 
   renderEmptyState(t, active, entry) {
     const reading = entry.pendingHistory || (!entry.sessionId && this.conversation(active.address)?.lane.running);
     const name = active.program?.name || "the agent";
-    return v_flex().id("chat-empty").w_full().pt(64).gap(10).items_center()
-      .child(h_flex().size(40).items_center().justify_center().rounded(RADIUS.card).bg(t.surface)
-        .child(programIcon(active.program, 20, t.foreground)))
-      .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground)
-        .child(reading ? "Reading the conversation…" : "Start a conversation with " + name))
-      .when(!reading, col => col.child(div().text_size(TEXT.ui).text_color(t.dim)
-        .child("Ctrl+Enter sends · / opens commands · drop files to reference them")));
+    return v_flex()
+      .id("chat-empty")
+      .w_full()
+      .pt(64)
+      .gap(10)
+      .items_center()
+      .child(
+        h_flex()
+          .size(40)
+          .items_center()
+          .justify_center()
+          .rounded(RADIUS.card)
+          .bg(t.surface)
+          .child(programIcon(active.program, 20, t.foreground)),
+      )
+      .child(
+        div()
+          .text_size(TEXT.title)
+          .font_semibold()
+          .text_color(t.foreground)
+          .child(reading ? "Reading the conversation…" : "Start a conversation with " + name),
+      )
+      .when(!reading, (col) =>
+        col.child(div().text_size(TEXT.ui).text_color(t.dim).child("Ctrl+Enter sends · / opens commands · drop files to reference them")),
+      );
   }
 
   /** What the working rows show; equal keys draw the same rows. */
   workKey(active) {
     const entry = active ? this.entryOf(active.address) : null;
     const meta = entry?.termParsed?.meta;
-    return JSON.stringify([active?.address ?? null, active?.status ?? null, meta?.activity ?? null,
-      meta?.outputPreview ?? null, this.openTerminalOutput === active?.address, Boolean(entry?.termParsed?.messages?.length),
-      pendingBlockedRequest(active, entry)]);
+    return JSON.stringify([
+      active?.address ?? null,
+      active?.status ?? null,
+      meta?.activity ?? null,
+      meta?.outputPreview ?? null,
+      this.openTerminalOutput === active?.address,
+      Boolean(entry?.termParsed?.messages?.length),
+      pendingBlockedRequest(active, entry),
+    ]);
   }
 
   /**
@@ -2266,32 +2923,102 @@ export default class AgentChat extends View {
     const termMeta = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
     const preview = termMeta && entry.termParsed.messages?.length ? recentOutput(termMeta.outputPreview) : null;
     const open = this.openTerminalOutput === active.address;
-    return v_flex().w_full().gap(18)
-      .when(Boolean(preview), el => el.child(h_flex().w_full().justify_center().px(24).child(
-        v_flex().w_full().max_w(760).rounded(RADIUS.card).border_1().border_color(t.border)
-          .child(h_flex().w_full().min_w(0).items_center().gap(8).px(12).py(6)
-            .child(actionButton(t, "chat-live-output", `${open ? "Collapse" : "Expand"} recent terminal output`).flex_1().min_w(0).items_center().gap(6).text_size(TEXT.ui)
-              .text_color(t.muted)
-              .cursor_pointer().on_click((_e, cx) => {
-                this.openTerminalOutput = open ? null : active.address;
-                cx.notify();
-              }).child(icon(open ? "chevron-down" : "chevron-right", 11, t.muted))
-              .child("Recent terminal output"))
-            .child(actionButton(t, "output-open-terminal", "Open terminal").text_size(TEXT.meta).text_color(t.accent)
-              .cursor_pointer().on_click(() => this.openUnderlyingTerminal(active)).child("Open terminal")))
-          .when(open, el => el.child(div().px(12).pb(8).max_h(200).overflow_y_scrollbar()
-            .font_family("monospace").text_size(TEXT.ui).line_height("17px").text_color(t.foreground).child(preview))))))
-      .child(h_flex().w_full().justify_center().px(24)
-        .child(h_flex().w_full().max_w(760).pl(30).gap(8).items_center()
-          .child(div().w(14).flex_none().text_size(TEXT.body).text_color(t.working).frames(SPIN, 90).child(SPIN[0]))
-          .child(div().min_w(0).truncate().text_size(TEXT.body).text_color(t.muted).child(termMeta?.activity || "Working…"))));
+    return v_flex()
+      .w_full()
+      .gap(18)
+      .when(Boolean(preview), (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .justify_center()
+            .px(24)
+            .child(
+              v_flex()
+                .w_full()
+                .max_w(760)
+                .rounded(RADIUS.card)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .min_w(0)
+                    .items_center()
+                    .gap(8)
+                    .px(12)
+                    .py(6)
+                    .child(
+                      actionButton(t, "chat-live-output", `${open ? "Collapse" : "Expand"} recent terminal output`)
+                        .flex_1()
+                        .min_w(0)
+                        .items_center()
+                        .gap(6)
+                        .text_size(TEXT.ui)
+                        .text_color(t.muted)
+                        .cursor_pointer()
+                        .on_click((_e, cx) => {
+                          this.openTerminalOutput = open ? null : active.address;
+                          cx.notify();
+                        })
+                        .child(icon(open ? "chevron-down" : "chevron-right", 11, t.muted))
+                        .child("Recent terminal output"),
+                    )
+                    .child(
+                      actionButton(t, "output-open-terminal", "Open terminal")
+                        .text_size(TEXT.meta)
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .on_click(() => this.openUnderlyingTerminal(active))
+                        .child("Open terminal"),
+                    ),
+                )
+                .when(open, (el) =>
+                  el.child(
+                    div()
+                      .px(12)
+                      .pb(8)
+                      .max_h(200)
+                      .overflow_y_scrollbar()
+                      .font_family("monospace")
+                      .text_size(TEXT.ui)
+                      .line_height("17px")
+                      .text_color(t.foreground)
+                      .child(preview),
+                  ),
+                ),
+            ),
+        ),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .justify_center()
+          .px(24)
+          .child(
+            h_flex()
+              .w_full()
+              .max_w(760)
+              .pl(30)
+              .gap(8)
+              .items_center()
+              .child(div().w(14).flex_none().text_size(TEXT.body).text_color(t.working).frames(SPIN, 90).child(SPIN[0]))
+              .child(
+                div()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(TEXT.body)
+                  .text_color(t.muted)
+                  .child(termMeta?.activity || "Working…"),
+              ),
+          ),
+      );
   }
 
   /** A redraw of the chat can change what the live parts show; they redraw only when notified. */
   syncLiveParts(active, cx) {
     if (this.liveSyncScheduled || (this.pillKey(active) === this.liveDrawn.pill && this.workKey(active) === this.liveDrawn.work)) return;
     this.liveSyncScheduled = true;
-    cx.timer.after(0, cx => {
+    cx.timer.after(0, (cx) => {
       this.liveSyncScheduled = false;
       const { active } = this.resolveActiveTarget();
       if (this.pillKey(active) !== this.liveDrawn.pill) cx.notify(this.livePill);
@@ -2310,12 +3037,29 @@ export default class AgentChat extends View {
 
     if (entry?.hasEarlier) {
       const loading = Boolean(this.conversation(active.address)?.loadingOlder);
-      rows.push(h_flex().id("history-previous-page").h(28).justify_center().items_center()
-        .child(actionButton(t, "chat-load-earlier", loading ? "Loading earlier messages" : "Load earlier messages").disabled(loading)
-          .px(12).py(4).rounded(RADIUS.control).text_size(TEXT.ui).text_color(t.muted)
-          .when(!loading, el => el.cursor_pointer().hover(s => s.bg(t.hover))
-            .on_click((_e, cx) => this.loadEarlier(active.address, cx)))
-          .child(loading ? "Loading earlier messages…" : "Load earlier messages")));
+      rows.push(
+        h_flex()
+          .id("history-previous-page")
+          .h(28)
+          .justify_center()
+          .items_center()
+          .child(
+            actionButton(t, "chat-load-earlier", loading ? "Loading earlier messages" : "Load earlier messages")
+              .disabled(loading)
+              .px(12)
+              .py(4)
+              .rounded(RADIUS.control)
+              .text_size(TEXT.ui)
+              .text_color(t.muted)
+              .when(!loading, (el) =>
+                el
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => this.loadEarlier(active.address, cx)),
+              )
+              .child(loading ? "Loading earlier messages…" : "Load earlier messages"),
+          ),
+      );
     }
 
     this.turnDurations = turnDurations(messages, active.status === "working");
@@ -2331,9 +3075,13 @@ export default class AgentChat extends View {
     }
 
     if (active.status === "working" && !picker && !approvalLines.length) {
-      rows.push(h_flex().id(`working-${active.address}`).w_full()
-        .on_size_change((sz, cx) => this.handleRowSizeChange(`${active.address}:working`, sz, cx))
-        .child(this.liveWork));
+      rows.push(
+        h_flex()
+          .id(`working-${active.address}`)
+          .w_full()
+          .on_size_change((sz, cx) => this.handleRowSizeChange(`${active.address}:working`, sz, cx))
+          .child(this.liveWork),
+      );
     }
 
     if (approvalLines.length > 0 || (active.status === "blocked" && !picker)) {
@@ -2347,7 +3095,7 @@ export default class AgentChat extends View {
     if (this.restorePosition && entry && !this.conversation(active.address)?.loadingOlder) {
       const anchor = this.restorePosition;
       this.restorePosition = null;
-      const index = anchor.sessionId === entry.sessionId ? messages.findIndex(m => m.id === anchor.messageId) : -1;
+      const index = anchor.sessionId === entry.sessionId ? messages.findIndex((m) => m.id === anchor.messageId) : -1;
       if (index >= 0) {
         this.pendingScrollBottom = false;
         this.stickToBottom = false;
@@ -2392,7 +3140,7 @@ export default class AgentChat extends View {
   renderComposer(t, active, entry, cx) {
     const editor = this.answer?.editor ?? this.composer;
     const questionKey = this.answer?.key;
-    const send = cx => {
+    const send = (cx) => {
       if (this.currentAddress === active?.address && this.answer?.key === questionKey) this.sendMessage(cx);
     };
     const controls = this.composerControls();
@@ -2409,8 +3157,7 @@ export default class AgentChat extends View {
     // A native picker replaces the agent's editor, so the draft box stays usable beside it.
     const inputShown = !waitingForChoice || Boolean(prompt?.picker);
     const pickerCard = prompt && !prompt.approvalLines?.length ? prompt.picker : null;
-    this.blockedReply = prompt && (active?.status === "blocked" || hasAnswerField(prompt))
-      ? { ...this.messageTarget, prompt } : null;
+    this.blockedReply = prompt && (active?.status === "blocked" || hasAnswerField(prompt)) ? { ...this.messageTarget, prompt } : null;
     const errText =
       this.sendErrors.get(active?.address) ||
       entry?.error ||
@@ -2421,8 +3168,12 @@ export default class AgentChat extends View {
     let hint = `/ commands · @ files · ${shortcut} send`;
     if (props()?.overlay) hint += " · Esc close";
     if (hasAnswerField(prompt)) hint = `${shortcut} answers this question`;
-    if (waitingForChoice) hint = ["auth", "permission", "opencode-permission", "pi-input"].includes(prompt?.approvalKind) ||
-      ["sign-in", "terminal-only"].includes(prompt?.picker?.kind) ? "Continue in the terminal" : "Choose an option above to continue";
+    if (waitingForChoice)
+      hint =
+        ["auth", "permission", "opencode-permission", "pi-input"].includes(prompt?.approvalKind) ||
+        ["sign-in", "terminal-only"].includes(prompt?.picker?.kind)
+          ? "Continue in the terminal"
+          : "Choose an option above to continue";
     if (isSending) hint = "Sending…";
     if (attaching) hint = "Adding files…";
     const canSuggest = Boolean(draft) && !waitingForChoice && !this.blockedReply;
@@ -2463,167 +3214,187 @@ export default class AgentChat extends View {
                 .text_color(t.ansi1)
                 .child(div().flex_1().min_w(0).child(errText))
                 // Reading recovers by itself; Retry asks for the full transcript now.
-                .when(!this.sendErrors.get(active?.address), row => row.child(
-                  actionButton(t, "chat-retry-read", "Read the conversation again").flex_none().px(8).py(2).rounded(RADIUS.control)
-                    .text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover))
-                    .on_click((_e, cx) => this.refresh(cx, true)).child("Retry")))
-            )
+                .when(!this.sendErrors.get(active?.address), (row) =>
+                  row.child(
+                    actionButton(t, "chat-retry-read", "Read the conversation again")
+                      .flex_none()
+                      .px(8)
+                      .py(2)
+                      .rounded(RADIUS.control)
+                      .text_color(t.foreground)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => this.refresh(cx, true))
+                      .child("Retry"),
+                  ),
+                ),
+            ),
           )
-          .when(Boolean(progress), el => el.child(progress))
-          .when(Boolean(pickerCard), col => col.child(this.renderPickerCard(t, active, pickerCard)))
-          .when(inputShown, col => col.child(
-            v_flex().relative()
-              .when(Boolean(active) && !this.blockedReply && !waitingForChoice,
-                el => el.on_drop((event, cx) => this.attachFiles(active, cx, event.paths)))
-              .when(items.length > 0, (el) => {
-                el = el.key_context("AgentChatMenu");
-                for (const action of new Set(Object.values(MENU_KEYS))) {
-                  el = el.on_action(`agent-chat-menu-${action}`, (_e, cx) => {
-                    if (this.handleMenuAction(action, active, cx, true)) cx.stop_propagation();
-                  });
-                }
-                return el;
-              })
-              .on_key_up((e, cx) => {
-                if (["left", "right", "home", "end", "up", "down"].includes(e.key)) {
-                  this.notifyComposerControls(cx);
-                }
-              })
-              .on_mouse_up("left", (_e, cx) => this.notifyComposerControls(cx))
-              .w_full()
-              .px(14)
-              .pt(10)
-              .pb(9)
-              .gap(8)
-              .rounded(RADIUS.card)
-              .bg(t.surface)
-              .border_1()
-              .border_color((this.answer ? this.answerFocused : this.composerFocused) ? t.accent : t.input)
-              .on_mouse_down("left", (_e, cx) => {
-                editor.focus();
-                cx.stop_propagation();
-              })
-              .child(
-                Textarea.new(editor).accessibility_label(this.answer ? "Answer the current question" : "Message to agent")
-                  .w_full()
-                  .text_size(TEXT.read)
-                  .text_color(t.foreground)
-              )
-              .child(
-                h_flex()
-                  .w_full()
-                  .items_center()
-                  .justify_between()
-                  .gap(10)
-                  .child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(8)
-                      .items_center()
-                      .when(Boolean(active), (el) =>
-                        el
-                          .when(!this.blockedReply && inputShown, row => row.child(
-                            Button.new("attach-files").tab_stop(true).disabled(attaching).accessibility_label("Add file references")
-                              .focus(s => s.bg(t.selected))
-                              .tooltip(machineOf(active.address) ? "Copy files to " + machineOf(active.address) + " and add their paths to the draft" : "Add file paths to the draft")
-                              .size(24).flex_none().items_center().justify_center().rounded(RADIUS.control)
-                              .when(!attaching, b => b.cursor_pointer().hover(s => s.bg(t.hover))
-                                .on_click((_e, cx) => this.attachFiles(active, cx)))
-                              .child(icon("file", 14, attaching ? t.dim : t.muted))))
-                          .when(!this.answer && !waitingForChoice, row => row.child(
-                            Button.new("chat-slash-btn").tab_stop(true).accessibility_label("Agent commands")
-                              .focus(s => s.border_color(t.accent))
-                              .size(24)
-                              .flex_none()
+          .when(Boolean(progress), (el) => el.child(progress))
+          .when(Boolean(pickerCard), (col) => col.child(this.renderPickerCard(t, active, pickerCard)))
+          .when(inputShown, (col) =>
+            col.child(
+              v_flex()
+                .relative()
+                .when(Boolean(active) && !this.blockedReply && !waitingForChoice, (el) =>
+                  el.on_drop((event, cx) => this.attachFiles(active, cx, event.paths)),
+                )
+                .when(items.length > 0, (el) => {
+                  el = el.key_context("AgentChatMenu");
+                  for (const action of new Set(Object.values(MENU_KEYS))) {
+                    el = el.on_action(`agent-chat-menu-${action}`, (_e, cx) => {
+                      if (this.handleMenuAction(action, active, cx, true)) cx.stop_propagation();
+                    });
+                  }
+                  return el;
+                })
+                .on_key_up((e, cx) => {
+                  if (["left", "right", "home", "end", "up", "down"].includes(e.key)) {
+                    this.notifyComposerControls(cx);
+                  }
+                })
+                .on_mouse_up("left", (_e, cx) => this.notifyComposerControls(cx))
+                .w_full()
+                .px(14)
+                .pt(10)
+                .pb(9)
+                .gap(8)
+                .rounded(RADIUS.card)
+                .bg(t.surface)
+                .border_1()
+                .border_color((this.answer ? this.answerFocused : this.composerFocused) ? t.accent : t.input)
+                .on_mouse_down("left", (_e, cx) => {
+                  editor.focus();
+                  cx.stop_propagation();
+                })
+                .child(
+                  Textarea.new(editor)
+                    .accessibility_label(this.answer ? "Answer the current question" : "Message to agent")
+                    .w_full()
+                    .text_size(TEXT.read)
+                    .text_color(t.foreground),
+                )
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(10)
+                    .child(
+                      h_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(8)
+                        .items_center()
+                        .when(Boolean(active), (el) =>
+                          el
+                            .when(!this.blockedReply && inputShown, (row) =>
+                              row.child(
+                                Button.new("attach-files")
+                                  .tab_stop(true)
+                                  .disabled(attaching)
+                                  .accessibility_label("Add file references")
+                                  .focus((s) => s.bg(t.selected))
+                                  .tooltip(
+                                    machineOf(active.address)
+                                      ? "Copy files to " + machineOf(active.address) + " and add their paths to the draft"
+                                      : "Add file paths to the draft",
+                                  )
+                                  .size(24)
+                                  .flex_none()
+                                  .items_center()
+                                  .justify_center()
+                                  .rounded(RADIUS.control)
+                                  .when(!attaching, (b) =>
+                                    b
+                                      .cursor_pointer()
+                                      .hover((s) => s.bg(t.hover))
+                                      .on_click((_e, cx) => this.attachFiles(active, cx)),
+                                  )
+                                  .child(icon("file", 14, attaching ? t.dim : t.muted)),
+                              ),
+                            )
+                            .when(!this.answer && !waitingForChoice, (row) =>
+                              row.child(
+                                Button.new("chat-slash-btn")
+                                  .tab_stop(true)
+                                  .accessibility_label("Agent commands")
+                                  .focus((s) => s.border_color(t.accent))
+                                  .size(24)
+                                  .flex_none()
+                                  .items_center()
+                                  .justify_center()
+                                  .rounded(RADIUS.control)
+                                  .bg(t.raised)
+                                  .border_1()
+                                  .border_color(t.border)
+                                  .cursor_pointer()
+                                  .tooltip("Agent commands, skills and settings (/)")
+                                  .hover((s) => s.bg(t.hover))
+                                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                                  .on_click(() => this.openCommands(active, "/"))
+                                  .child(icon("slash", 13, t.muted)),
+                              ),
+                            ),
+                        )
+                        .when(Boolean(contextBadge), (el) =>
+                          el.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(contextBadge)),
+                        )
+                        .child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(hint)),
+                    )
+                    .child(
+                      h_flex()
+                        .flex_none()
+                        .gap(6)
+                        .items_center()
+                        .when(isWorking, (el) =>
+                          el.child(
+                            Button.new("chat-stop-btn")
+                              .tab_stop(true)
+                              .accessibility_label("Interrupt agent")
+                              .focus((s) => s.border_color(t.accent))
+                              .size(30)
                               .items_center()
                               .justify_center()
-                              .rounded(RADIUS.control)
+                              .rounded_full()
                               .bg(t.raised)
                               .border_1()
                               .border_color(t.border)
                               .cursor_pointer()
-                              .tooltip("Agent commands, skills and settings (/)")
+                              .tooltip("Interrupt agent")
                               .hover((s) => s.bg(t.hover))
-                              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                              .on_click(() => this.openCommands(active, "/"))
-                              .child(icon("slash", 13, t.muted))
-                          ))
-                      )
-                      .when(Boolean(contextBadge), (el) =>
-                        el.child(
-                          div()
-                            .truncate()
-                            .text_size(TEXT.meta)
-                            .text_color(t.dim)
-                            .child(contextBadge)
+                              .on_click((_e, cx) => this.interruptAgent(cx, stopRequest))
+                              .child(icon("stop", 13, t.foreground)),
+                          ),
                         )
-                      )
-                      .child(
-                        div()
-                          .truncate()
-                          .text_size(TEXT.meta)
-                          .text_color(t.dim)
-                          .child(hint)
-                      )
-                  )
-                  .child(
-                    h_flex()
-                      .flex_none()
-                      .gap(6)
-                      .items_center()
-                      .when(isWorking, (el) =>
-                        el.child(
-                          Button.new("chat-stop-btn").tab_stop(true).accessibility_label("Interrupt agent")
-                            .focus(s => s.border_color(t.accent))
+                        .child(
+                          Button.new("chat-send-btn")
+                            .tab_stop(true)
+                            .disabled(!canSend)
+                            .accessibility_label(sendLabel)
+                            .tooltip(`${sendLabel} (${shortcut})`)
+                            .focus((s) => s.border_color(t.accent))
                             .size(30)
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(t.raised)
+                            .bg(canSend ? t.solid : t.raised)
                             .border_1()
-                            .border_color(t.border)
-                            .cursor_pointer()
-                            .tooltip("Interrupt agent")
-                            .hover((s) => s.bg(t.hover))
-                            .on_click((_e, cx) => this.interruptAgent(cx, stopRequest))
-                            .child(icon("stop", 13, t.foreground))
-                        )
-                      )
-                      .child(
-                        Button.new("chat-send-btn").tab_stop(true).disabled(!canSend).accessibility_label(sendLabel)
-                          .tooltip(`${sendLabel} (${shortcut})`)
-                          .focus(s => s.border_color(t.accent))
-                          .size(30)
-                          .items_center()
-                          .justify_center()
-                          .rounded_full()
-                          .bg(canSend ? t.solid : t.raised)
-                          .border_1()
-                          .border_color(canSend ? t.solid : t.border)
-                          .when(canSend, (el) =>
-                            el.cursor_pointer().hover((s) => s.opacity(0.88))
-                          )
-                          .on_click((_e, cx) => {
-                            if (canSend) {
-                              send(cx);
-                              this.focusEditor();
-                            }
-                          })
-                          .child(
-                            icon(
-                              "send",
-                              15,
-                              canSend ? t.solid_foreground : t.dim
-                            )
-                          )
-                      )
-                  )
-              )
-              .when(paletteVisible, (el) => el.child(
-                this.renderSuggestions(t, draft, items, loading, error)
-              ))
-          ))
+                            .border_color(canSend ? t.solid : t.border)
+                            .when(canSend, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
+                            .on_click((_e, cx) => {
+                              if (canSend) {
+                                send(cx);
+                                this.focusEditor();
+                              }
+                            })
+                            .child(icon("send", 15, canSend ? t.solid_foreground : t.dim)),
+                        ),
+                    ),
+                )
+                .when(paletteVisible, (el) => el.child(this.renderSuggestions(t, draft, items, loading, error))),
+            ),
+          ),
       );
   }
 
@@ -2639,7 +3410,8 @@ export default class AgentChat extends View {
       // The chat's own header has the way back to the terminal; floating over the chat or
       // the pane header would cover their controls.
       if (!this.isConversationTarget(active) || stack.active === "chat") return div();
-      return actionButton(t, "chat-float-toggle", "Chat").tooltip("Show the chat")
+      return actionButton(t, "chat-float-toggle", "Chat")
+        .tooltip("Show the chat")
         .h(28)
         .px(10)
         .gap(6)
@@ -2692,7 +3464,7 @@ export default class AgentChat extends View {
         this.schedulePoll(cx);
       }
 
-      const entry = active ? this.entryOf(active.address) ?? null : null;
+      const entry = active ? (this.entryOf(active.address) ?? null) : null;
       this.syncAnswer(active, entry);
       const overlay = props()?.overlay;
       const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
@@ -2712,7 +3484,7 @@ export default class AgentChat extends View {
         .on_size_change((size, cx) => {
           const before = this.bodyWidth ?? 800;
           this.bodyWidth = size.width;
-          if ((before < 550) !== (size.width < 550)) cx.notify();
+          if (before < 550 !== size.width < 550) cx.notify();
         })
         .on_key_down((e, cx) => {
           if (MENU_KEYS[e.keystroke] && this.handleMenuAction(MENU_KEYS[e.keystroke], active, cx)) {
@@ -2730,16 +3502,33 @@ export default class AgentChat extends View {
         })
         .child(this.renderHeader(t, active, entry, tabPanes, activeTabId))
         .child(this.renderMessages(t, active, entry))
-        .when(!this.stickToBottom, (row) => row.child(
-          h_flex().w_full().flex_none().justify_center().child(
-            Button.new("chat-latest").tab_stop(true).focus(s => s.border_color(t.accent)).accessibility_label("Go to latest message").items_center().gap(5).px(10).py(4)
-              .rounded_full().bg(t.raised).border_1().border_color(t.border)
-              .cursor_pointer().hover((style) => style.bg(t.hover))
-              .on_click((_e, cx) => this.followLatest(cx))
-              .child(icon("chevron-down", 12, t.muted))
-              .child(div().text_size(TEXT.ui).text_color(t.foreground).child("Latest"))
-          )
-            ))
+        .when(!this.stickToBottom, (row) =>
+          row.child(
+            h_flex()
+              .w_full()
+              .flex_none()
+              .justify_center()
+              .child(
+                Button.new("chat-latest")
+                  .tab_stop(true)
+                  .focus((s) => s.border_color(t.accent))
+                  .accessibility_label("Go to latest message")
+                  .items_center()
+                  .gap(5)
+                  .px(10)
+                  .py(4)
+                  .rounded_full()
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .cursor_pointer()
+                  .hover((style) => style.bg(t.hover))
+                  .on_click((_e, cx) => this.followLatest(cx))
+                  .child(icon("chevron-down", 12, t.muted))
+                  .child(div().text_size(TEXT.ui).text_color(t.foreground).child("Latest")),
+              ),
+          ),
+        )
         .child(this.renderComposer(t, active, entry, cx));
     } finally {
       this.frameSnapshot = null;

@@ -5,9 +5,7 @@ import { fileURLToPath } from "node:url";
 import { iconFor } from "../mods/review/icons.js";
 import { wrapPoints } from "../mods/review/diff.js";
 import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.js";
-import {
-  checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv,
-} from "../mods/review/parse.js";
+import { checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv } from "../mods/review/parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "../mods/review/tree.ts";
 
 test("treeRows groups files, joins single-child chains and sums changes", () => {
@@ -18,15 +16,26 @@ test("treeRows groups files, joins single-child chains and sums changes", () => 
     { path: "docs/x/y/z.md" },
   ];
   const all = treeRows(entries, () => true);
-  assert.deepEqual(all.map((r) => [r.depth, r.name]), [
-    [0, "docs/x/y"], [1, "z.md"], [0, "src/lib"], [1, "a.js"], [1, "b.js"], [0, "README.md"],
-  ]);
+  assert.deepEqual(
+    all.map((r) => [r.depth, r.name]),
+    [
+      [0, "docs/x/y"],
+      [1, "z.md"],
+      [0, "src/lib"],
+      [1, "a.js"],
+      [1, "b.js"],
+      [0, "README.md"],
+    ],
+  );
   const src = all.find((r) => r.dir === "src/lib");
   assert.deepEqual([src.add, src.del, src.changed], [2, 1, true]);
   assert.equal(all.find((r) => r.dir === "docs/x/y").changed, false);
 
   const closed = treeRows(entries, (_dir, changed) => changed);
-  assert.deepEqual(closed.map((r) => r.key), ["d:docs/x/y", "d:src/lib", "f:src/lib/a.js", "f:src/lib/b.js", "f:README.md"]);
+  assert.deepEqual(
+    closed.map((r) => r.key),
+    ["d:docs/x/y", "d:src/lib", "f:src/lib/a.js", "f:src/lib/b.js", "f:README.md"],
+  );
   assert.deepEqual(parentsOf("a/b/c.txt"), ["a", "a/b"]);
   assert.deepEqual(parentsOf("top.txt"), []);
 });
@@ -47,16 +56,41 @@ test("wrapPoints breaks at a column count and counts wide characters twice", () 
 });
 
 test("tokenize finds keywords, strings, comments, numbers, types and calls", () => {
-  const kinds = (text, lang) => tokenize(text, lang).filter((s) => s.kind).map((s) => [s.kind, s.text]);
+  const kinds = (text, lang) =>
+    tokenize(text, lang)
+      .filter((s) => s.kind)
+      .map((s) => [s.kind, s.text]);
   assert.deepEqual(kinds('const x = foo("a\\"b", 42); // done', "c"), [
-    ["keyword", "const"], ["call", "foo"], ["string", '"a\\"b"'], ["number", "42"], ["comment", "// done"],
+    ["keyword", "const"],
+    ["call", "foo"],
+    ["string", '"a\\"b"'],
+    ["number", "42"],
+    ["comment", "// done"],
   ]);
   assert.deepEqual(kinds("def run(self): return None  # hi", "py"), [
-    ["keyword", "def"], ["call", "run"], ["keyword", "self"], ["keyword", "return"], ["keyword", "None"], ["comment", "# hi"],
+    ["keyword", "def"],
+    ["call", "run"],
+    ["keyword", "self"],
+    ["keyword", "return"],
+    ["keyword", "None"],
+    ["comment", "# hi"],
   ]);
-  assert.deepEqual(kinds("let m: Map = a /* note */ + v2", "c"), [["keyword", "let"], ["type", "Map"], ["comment", "/* note */"]]);
-  assert.deepEqual(kinds("SELECT id FROM t", "sql"), [["keyword", "SELECT"], ["keyword", "FROM"]]);
-  for (const text of ['x = "open', "a + b", ""]) assert.equal(tokenize(text, "c").map((s) => s.text).join(""), text);
+  assert.deepEqual(kinds("let m: Map = a /* note */ + v2", "c"), [
+    ["keyword", "let"],
+    ["type", "Map"],
+    ["comment", "/* note */"],
+  ]);
+  assert.deepEqual(kinds("SELECT id FROM t", "sql"), [
+    ["keyword", "SELECT"],
+    ["keyword", "FROM"],
+  ]);
+  for (const text of ['x = "open', "a + b", ""])
+    assert.equal(
+      tokenize(text, "c")
+        .map((s) => s.text)
+        .join(""),
+      text,
+    );
   assert.deepEqual(tokenize("plain", null), [{ text: "plain", kind: null }]);
   assert.equal(languageOf("src/a.ts"), "c");
   assert.equal(languageOf("Dockerfile"), "sh");
@@ -64,8 +98,16 @@ test("tokenize finds keywords, strings, comments, numbers, types and calls", () 
 });
 
 test("sliceSpans cuts spans to a character range", () => {
-  const spans = [{ text: "abc", kind: "keyword" }, { text: "de", kind: null }, { text: "fgh", kind: "string" }];
-  assert.deepEqual(sliceSpans(spans, 2, 6), [{ text: "c", kind: "keyword" }, { text: "de", kind: null }, { text: "f", kind: "string" }]);
+  const spans = [
+    { text: "abc", kind: "keyword" },
+    { text: "de", kind: null },
+    { text: "fgh", kind: "string" },
+  ];
+  assert.deepEqual(sliceSpans(spans, 2, 6), [
+    { text: "c", kind: "keyword" },
+    { text: "de", kind: null },
+    { text: "f", kind: "string" },
+  ]);
   assert.deepEqual(sliceSpans(spans, 3, 5), [{ text: "de", kind: null }]);
 });
 
@@ -74,20 +116,27 @@ test("git output parsers", () => {
   assert.deepEqual(log[1], { hash: "bbb", short: "b1", subject: "add", author: "Bo", when: "3 days ago" });
   assert.equal(log.length, 2);
 
-  const worktrees = parseWorktrees("worktree /r\nHEAD 111\nbranch refs/heads/main\n\nworktree /r2\nHEAD 222\ndetached\n\nworktree /bare\nbare\n");
+  const worktrees = parseWorktrees(
+    "worktree /r\nHEAD 111\nbranch refs/heads/main\n\nworktree /r2\nHEAD 222\ndetached\n\nworktree /bare\nbare\n",
+  );
   assert.deepEqual(worktrees, [
     { path: "/r", branch: "main", head: "111", bare: false, detached: false },
     { path: "/r2", branch: null, head: "222", bare: false, detached: true },
   ]);
 
   assert.deepEqual(parseGrep("a.js\x0012\x00  let x = 1\nb/c.py\x003\x00x\0y\n", 10), [
-    { path: "a.js", line: 12, text: "let x = 1" }, { path: "b/c.py", line: 3, text: "x\0y" },
+    { path: "a.js", line: 12, text: "let x = 1" },
+    { path: "b/c.py", line: 3, text: "x\0y" },
   ]);
   assert.equal(parseGrep("a\x001\x00x\na\x002\x00y\n", 1).length, 1);
 });
 
 test("commitRange orders the pick newest first", () => {
-  const log = [{ hash: "c", short: "c1" }, { hash: "b", short: "b1" }, { hash: "a", short: "a1" }];
+  const log = [
+    { hash: "c", short: "c1" },
+    { hash: "b", short: "b1" },
+    { hash: "a", short: "a1" },
+  ];
   assert.deepEqual(commitRange(log, "a", "c"), { tip: "c", older: "a", count: 3, label: "a1..c1" });
   assert.deepEqual(commitRange(log, "b", "b"), { tip: "b", older: "b", count: 1, label: "b1" });
   assert.equal(commitRange(log, "x", "b"), null);
@@ -100,9 +149,20 @@ test("templateArgv splits on quotes and fills placeholders", () => {
 
 test("parsePr builds cards from reviews, comments and threads", () => {
   const view = {
-    number: 9, title: "T", url: "https://github.com/o/r/pull/9", body: "b", state: "OPEN", isDraft: true,
-    headRefName: "feat", headRefOid: "abc", baseRefName: "main", mergeable: "CONFLICTING", mergeStateStatus: "DIRTY",
-    reviewDecision: "CHANGES_REQUESTED", isCrossRepository: false, author: { login: "me" },
+    number: 9,
+    title: "T",
+    url: "https://github.com/o/r/pull/9",
+    body: "b",
+    state: "OPEN",
+    isDraft: true,
+    headRefName: "feat",
+    headRefOid: "abc",
+    baseRefName: "main",
+    mergeable: "CONFLICTING",
+    mergeStateStatus: "DIRTY",
+    reviewDecision: "CHANGES_REQUESTED",
+    isCrossRepository: false,
+    author: { login: "me" },
     statusCheckRollup: [
       { __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE" },
       { __typename: "CheckRun", name: "lint", status: "IN_PROGRESS", conclusion: "" },
@@ -115,20 +175,47 @@ test("parsePr builds cards from reviews, comments and threads", () => {
     ],
     comments: [{ author: null, body: "hello", createdAt: "2026-01-01T00:00:00Z" }],
   };
-  const threads = { data: { repository: { pullRequest: { reviewThreads: { nodes: [{
-    isResolved: true, isOutdated: false, path: "a.js", line: 5, startLine: 3, diffSide: "LEFT",
-    comments: { nodes: [
-      { author: { login: "rev" }, body: "why?", createdAt: "2026-01-04T00:00:00Z", diffHunk: "@@\n-x" },
-      { author: { login: "me" }, body: "because", createdAt: "2026-01-05T00:00:00Z" },
-    ] },
-  }] } } } } };
+  const threads = {
+    data: {
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            nodes: [
+              {
+                isResolved: true,
+                isOutdated: false,
+                path: "a.js",
+                line: 5,
+                startLine: 3,
+                diffSide: "LEFT",
+                comments: {
+                  nodes: [
+                    { author: { login: "rev" }, body: "why?", createdAt: "2026-01-04T00:00:00Z", diffHunk: "@@\n-x" },
+                    { author: { login: "me" }, body: "because", createdAt: "2026-01-05T00:00:00Z" },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
   const pr = parsePr(view, threads);
   assert.deepEqual([pr.state, pr.draft, pr.merge, pr.head, pr.base], ["open", true, "conflicting", "feat", "main"]);
-  assert.deepEqual(pr.checks.map((c) => c.status), ["failure", "running", "success", "skipped"]);
+  assert.deepEqual(
+    pr.checks.map((c) => c.status),
+    ["failure", "running", "success", "skipped"],
+  );
   assert.equal(checksSummary(pr.checks), "1 failing · 1 running · 1 passed · 1 skipped");
-  assert.deepEqual(pr.cards.map((c) => [c.kind, c.author, c.anchor]), [
-    ["finding", "rev", "a.js:3-5 (removed)"], ["review", "rev", "requested changes"], ["comment", "ghost", "comment"],
-  ]);
+  assert.deepEqual(
+    pr.cards.map((c) => [c.kind, c.author, c.anchor]),
+    [
+      ["finding", "rev", "a.js:3-5 (removed)"],
+      ["review", "rev", "requested changes"],
+      ["comment", "ghost", "comment"],
+    ],
+  );
   const finding = pr.cards[0];
   assert.deepEqual([finding.resolved, finding.path, finding.line, finding.replies.length], [true, "a.js", 5, 1]);
   assert.deepEqual(repoOfUrl(pr.url), { owner: "o", name: "r" });

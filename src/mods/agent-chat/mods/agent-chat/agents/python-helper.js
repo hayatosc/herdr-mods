@@ -44,7 +44,7 @@ function uploadChunks(source, key) {
         start = end;
         break;
       }
-      end = start + Math.floor((end - start) * budget / units);
+      end = start + Math.floor(((end - start) * budget) / units);
     }
   }
   return chunks.length ? chunks : ['""'];
@@ -62,7 +62,10 @@ async function findPython(machine) {
   ];
   for (const candidate of candidates) {
     try {
-      const res = await exec(candidate.bin, [...candidate.args, "-I", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], { on: machine, timeout: 6000 });
+      const res = await exec(candidate.bin, [...candidate.args, "-I", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], {
+        on: machine,
+        timeout: 6000,
+      });
       const version = res.stdout.trim();
       const [major, minor] = version.split(".").map(Number);
       if (res.code === 0 && major === 3 && minor >= 9) return candidate;
@@ -72,7 +75,9 @@ async function findPython(machine) {
     }
   }
   const detail = reason ? ` Last error: ${reason.split("\n")[0].slice(0, 160)}` : "";
-  throw new Error(`Python 3.9 or newer is required on ${machine ?? "the terminal machine"} for transcript history and command discovery. Install or upgrade python3 there and retry.${detail}`);
+  throw new Error(
+    `Python 3.9 or newer is required on ${machine ?? "the terminal machine"} for transcript history and command discovery. Install or upgrade python3 there and retry.${detail}`,
+  );
 }
 
 async function python(machine, args, timeout) {

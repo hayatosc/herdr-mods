@@ -29,7 +29,10 @@ INTEGRITY = "sha512-IRjOqhhqX0ELmXCVMvNcnLmvE/ARlSTfTF7OtiFQWQSMcD9F0uZSZY/5og+C
 
 MODS = Path(__file__).resolve().parent.parent / "src" / "mods"
 # Each mod keeps its own copy: a mod folder is installed and shared on its own.
-TARGETS = [MODS / "files-plus" / "mods" / "files-plus", MODS / "review" / "mods" / "review"]
+TARGETS = [
+    MODS / "files-plus" / "mods" / "files-plus",
+    MODS / "review" / "mods" / "review",
+]
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "herdr-mods"
 
 EXTENSIONS = """
@@ -85,19 +88,80 @@ skills memory .mise .direnv
 
 # Material Icon Theme resolves these through VS Code language ids, not extensions.
 LANGUAGE_IDS = {
-    "py": "python", "pyi": "python", "js": "javascript", "mjs": "javascript", "cjs": "javascript",
-    "jsx": "javascriptreact", "ts": "typescript", "mts": "typescript", "cts": "typescript",
-    "tsx": "typescriptreact", "json": "json", "jsonc": "jsonc", "md": "markdown", "markdown": "markdown",
-    "html": "html", "htm": "html", "css": "css", "scss": "scss", "sass": "sass", "less": "less",
-    "yml": "yaml", "yaml": "yaml", "xml": "xml", "xsd": "xml", "sh": "shellscript", "bash": "shellscript",
-    "zsh": "shellscript", "fish": "shellscript", "ps1": "powershell", "psm1": "powershell", "bat": "bat",
-    "cmd": "bat", "rb": "ruby", "go": "go", "rs": "rust", "java": "java", "c": "c", "h": "c", "cpp": "cpp",
-    "cc": "cpp", "cxx": "cpp", "hpp": "cpp", "hh": "cpp", "cs": "csharp", "fs": "fsharp", "fsx": "fsharp",
-    "php": "php", "lua": "lua", "sql": "sql", "swift": "swift", "kt": "kotlin", "kts": "kotlin",
-    "dart": "dart", "r": "r", "pl": "perl", "vb": "vb", "txt": "plaintext", "ini": "ini", "diff": "diff",
-    "patch": "diff", "tex": "latex", "bib": "bibtex", "clj": "clojure", "groovy": "groovy",
-    "hs": "haskell", "jl": "julia", "ml": "ocaml", "scala": "scala", "vue": "vue", "svelte": "svelte",
-    "dockerfile": "dockerfile", "makefile": "makefile", "toml": "toml", "ipynb": "jupyter",
+    "py": "python",
+    "pyi": "python",
+    "js": "javascript",
+    "mjs": "javascript",
+    "cjs": "javascript",
+    "jsx": "javascriptreact",
+    "ts": "typescript",
+    "mts": "typescript",
+    "cts": "typescript",
+    "tsx": "typescriptreact",
+    "json": "json",
+    "jsonc": "jsonc",
+    "md": "markdown",
+    "markdown": "markdown",
+    "html": "html",
+    "htm": "html",
+    "css": "css",
+    "scss": "scss",
+    "sass": "sass",
+    "less": "less",
+    "yml": "yaml",
+    "yaml": "yaml",
+    "xml": "xml",
+    "xsd": "xml",
+    "sh": "shellscript",
+    "bash": "shellscript",
+    "zsh": "shellscript",
+    "fish": "shellscript",
+    "ps1": "powershell",
+    "psm1": "powershell",
+    "bat": "bat",
+    "cmd": "bat",
+    "rb": "ruby",
+    "go": "go",
+    "rs": "rust",
+    "java": "java",
+    "c": "c",
+    "h": "c",
+    "cpp": "cpp",
+    "cc": "cpp",
+    "cxx": "cpp",
+    "hpp": "cpp",
+    "hh": "cpp",
+    "cs": "csharp",
+    "fs": "fsharp",
+    "fsx": "fsharp",
+    "php": "php",
+    "lua": "lua",
+    "sql": "sql",
+    "swift": "swift",
+    "kt": "kotlin",
+    "kts": "kotlin",
+    "dart": "dart",
+    "r": "r",
+    "pl": "perl",
+    "vb": "vb",
+    "txt": "plaintext",
+    "ini": "ini",
+    "diff": "diff",
+    "patch": "diff",
+    "tex": "latex",
+    "bib": "bibtex",
+    "clj": "clojure",
+    "groovy": "groovy",
+    "hs": "haskell",
+    "jl": "julia",
+    "ml": "ocaml",
+    "scala": "scala",
+    "vue": "vue",
+    "svelte": "svelte",
+    "dockerfile": "dockerfile",
+    "makefile": "makefile",
+    "toml": "toml",
+    "ipynb": "jupyter",
 }
 
 
@@ -106,13 +170,21 @@ def package():
     path = CACHE / f"material-icon-theme-{VERSION}.tgz"
     data = path.read_bytes() if path.exists() else None
     algorithm, digest = INTEGRITY.split("-", 1)
+
     def valid(blob):
-        return blob is not None and base64.b64encode(hashlib.new(algorithm, blob).digest()).decode() == digest
+        return (
+            blob is not None
+            and base64.b64encode(hashlib.new(algorithm, blob).digest()).decode()
+            == digest
+        )
+
     if not valid(data):
         with urllib.request.urlopen(TARBALL, timeout=60) as response:
             data = response.read()
         if not valid(data):
-            sys.exit(f"material-icon-theme {VERSION}: the download does not match its integrity hash")
+            sys.exit(
+                f"material-icon-theme {VERSION}: the download does not match its integrity hash"
+            )
         CACHE.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".part")
         tmp.write_bytes(data)
@@ -125,11 +197,15 @@ def main():
     if sys.argv[1:] and not force:
         sys.exit(__doc__)
     stamp = f"{VERSION} {hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}"
-    if not force and all((mod / "material" / ".stamp").exists()
-                         and (mod / "material" / ".stamp").read_text() == stamp for mod in TARGETS):
+    if not force and all(
+        (mod / "material" / ".stamp").exists()
+        and (mod / "material" / ".stamp").read_text() == stamp
+        for mod in TARGETS
+    ):
         return
 
     with tarfile.open(fileobj=io.BytesIO(package()), mode="r:gz") as tar:
+
         def read(name: str) -> str:
             member = tar.getmember(f"package/{name}")
             stream = tar.extractfile(member)
@@ -164,7 +240,12 @@ def main():
 
         # Light themes swap some icons for darker variants (`<icon>_light`).
         light_icons = {}
-        for section in ("fileExtensions", "fileNames", "folderNames", "folderNamesExpanded"):
+        for section in (
+            "fileExtensions",
+            "fileNames",
+            "folderNames",
+            "folderNamesExpanded",
+        ):
             for icon in light.get(section, {}).values():
                 base = icon[: -len("_light")] if icon.endswith("_light") else None
                 if base in used:
@@ -211,10 +292,15 @@ def main():
             if not target.exists() or target.read_text() != text:
                 target.write_text(text)
         (out / "LICENSE").write_text(license_text)
-        if not (mod / "material-icons.js").exists() or (mod / "material-icons.js").read_text() != script:
+        if (
+            not (mod / "material-icons.js").exists()
+            or (mod / "material-icons.js").read_text() != script
+        ):
             (mod / "material-icons.js").write_text(script)
         (out / ".stamp").write_text(stamp)
-    print(f"material icons: {len(icons)} icons for {', '.join(mod.name for mod in TARGETS)}")
+    print(
+        f"material icons: {len(icons)} icons for {', '.join(mod.name for mod in TARGETS)}"
+    )
 
 
 if __name__ == "__main__":

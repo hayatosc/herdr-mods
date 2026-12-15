@@ -16,7 +16,7 @@ function list(root, rels) {
 }
 
 function names(listing, rel) {
-  return sortEntries(listing.folders.get(rel)).map(e => (e.dir ? e.name + "/" : e.name));
+  return sortEntries(listing.folders.get(rel)).map((e) => (e.dir ? e.name + "/" : e.name));
 }
 
 test("one shell lists every requested folder and asks Git which entries are ignored", () => {
@@ -27,7 +27,8 @@ test("one shell lists every requested folder and asks Git which entries are igno
     mkdirSync(join(root, "node_modules", "x"), { recursive: true });
     mkdirSync(join(root, "src", "empty"), { recursive: true });
     mkdirSync(join(root, "with space"));
-    for (const file of ["a.log", "src/main.ts", "src/debug.log", "with space/it's \"quoted\".md", ".env"]) writeFileSync(join(root, file), "");
+    for (const file of ["a.log", "src/main.ts", "src/debug.log", 'with space/it\'s "quoted".md', ".env"])
+      writeFileSync(join(root, file), "");
 
     const listing = list(root, ["", "src", "src/empty", "with space", "gone"]);
     assert.equal(listing.top, spawnSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout.trim());
@@ -84,10 +85,21 @@ test("file and folder icons follow Material Icon Theme's names, extensions and l
 });
 
 test("folders above a change show it, up to the repository root", () => {
-  const marks = { "/repo/src/a.js": "A", "/repo/src/lib/b.js": "M", "/repo/docs/c.md": "D", "/repo/docs/d.md": "D",
-    "/repo/x/y/z.js": "U", "/repo/x/w.js": "A", "/repo/top.js": "M" };
+  const marks = {
+    "/repo/src/a.js": "A",
+    "/repo/src/lib/b.js": "M",
+    "/repo/docs/c.md": "D",
+    "/repo/docs/d.md": "D",
+    "/repo/x/y/z.js": "U",
+    "/repo/x/w.js": "A",
+    "/repo/top.js": "M",
+  };
   assert.deepEqual(folderMarks(marks, "/repo/"), {
-    "/repo/src": "M", "/repo/src/lib": "M", "/repo/docs": "D", "/repo/x": "U", "/repo/x/y": "U",
+    "/repo/src": "M",
+    "/repo/src/lib": "M",
+    "/repo/docs": "D",
+    "/repo/x": "U",
+    "/repo/x/y": "U",
   });
   assert.deepEqual(folderMarks({ "/repo/new/one.txt": "A", "/repo/new/two.txt": "A" }, "/repo"), { "/repo/new": "A" });
 });

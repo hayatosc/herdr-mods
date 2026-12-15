@@ -34,17 +34,19 @@ function parseFeed(text) {
 }
 
 export function controlEpoch(target) {
-  return JSON.stringify([target.app || target.program?.key, target.processId, target.status,
-    target.reportedAt ?? target.seq, target.turn]);
+  return JSON.stringify([target.app || target.program?.key, target.processId, target.status, target.reportedAt ?? target.seq, target.turn]);
 }
 
 /** A blocked terminal whose request this view has not yet read from its current screen. */
 export function pendingBlockedRequest(target, entry) {
   if (target?.status !== "blocked") return false;
   const parsed = entry?.termParsed;
-  return !parsed || Boolean(entry.error || parsed.retryControls) ||
+  return (
+    !parsed ||
+    Boolean(entry.error || parsed.retryControls) ||
     (parsed.controlEpoch != null && parsed.controlEpoch !== controlEpoch(target)) ||
-    !(parsed.meta.picker || parsed.meta.approvalLines?.length);
+    !(parsed.meta.picker || parsed.meta.approvalLines?.length)
+  );
 }
 
 function messagesSignature(parsed) {
@@ -128,7 +130,7 @@ export class ConversationSync {
     if (conv.screenRead.busy) return;
     conv.screenRead.busy = true;
     const token = conv.capture();
-    cx.spawn(async cx => {
+    cx.spawn(async (cx) => {
       try {
         const read = await readScreen(this.host.hc, target.address, history);
         if (!conv.owns(token)) return;
@@ -152,7 +154,7 @@ export class ConversationSync {
     trust.checking = true;
     const token = conv.capture();
     const rows = this.host.terminalRows;
-    cx.spawn(async cx => {
+    cx.spawn(async (cx) => {
       try {
         const before = readView(rows, target.address, target.rows);
         const core = await readScreen(this.host.hc, target.address, 0);
@@ -175,14 +177,26 @@ export class ConversationSync {
     const prev = conv.screen;
     const status = target.status;
     const epoch = controlEpoch(target);
-    const statusKind = status === "blocked" ? target.statusKind ?? null : null;
+    const statusKind = status === "blocked" ? (target.statusKind ?? null) : null;
     const rawText = read.text ?? prev?.rawText ?? "";
     const error = read.error ?? null;
-    const options = { agentKey: conv.agentKey || target.app, status, statusKind, sentPrompts: conv.receipts,
-      beforeReset: conv.reset?.baseline };
-    const controlScreen = controlRead ? controlRead.text ?? null : read.text ?? null;
-    if (prev && prev.rawText === rawText && prev.status === status && prev.epoch === epoch &&
-        (prev.error ?? null) === error && prev.controlScreen === controlScreen) return;
+    const options = {
+      agentKey: conv.agentKey || target.app,
+      status,
+      statusKind,
+      sentPrompts: conv.receipts,
+      beforeReset: conv.reset?.baseline,
+    };
+    const controlScreen = controlRead ? (controlRead.text ?? null) : (read.text ?? null);
+    if (
+      prev &&
+      prev.rawText === rawText &&
+      prev.status === status &&
+      prev.epoch === epoch &&
+      (prev.error ?? null) === error &&
+      prev.controlScreen === controlScreen
+    )
+      return;
 
     let parsed = parseTerminalOutput(rawText, options);
     const wantsControls = status === "blocked" || parsed.meta.picker || parsed.meta.approvalLines.length;
@@ -208,7 +222,9 @@ export class ConversationSync {
     const before = conv.entry;
     conv.entry = composeEntry(conv, target);
     const statusChanged = prev?.status !== status || prev?.epoch !== epoch;
-    const visible = !prev || visibleControlsChanged(prev, next) ||
+    const visible =
+      !prev ||
+      visibleControlsChanged(prev, next) ||
       (conv.entry.source !== "session" && messagesSignature(prev.parsed) !== messagesSignature(parsed)) ||
       Boolean(before?.sideChat) !== Boolean(conv.entry.sideChat);
     if (visible) this.hooks.changed(conv, cx, "screen");
@@ -224,8 +240,7 @@ export class ConversationSync {
     const session = conv.session;
     const meta = conv.screen?.parsed?.meta;
     const status = target.status;
-    const piStreaming = conv.agentKey === "pi" && !conv.reset &&
-      (status === "working" || status === "blocked" || Boolean(meta?.activity));
+    const piStreaming = conv.agentKey === "pi" && !conv.reset && (status === "working" || status === "blocked" || Boolean(meta?.activity));
     return {
       agent: conv.agentKey,
       termMeta: { fgArgv: target.foregroundArgv, fgName: target.foregroundName, launchCwd: target.launchCwd },
@@ -239,7 +254,7 @@ export class ConversationSync {
       lastResolvedSession: conv.lastResolvedSession,
       progressSource: session?.progressSource,
       progressRev: force ? null : session?.progressRev,
-      prevRev: force ? null : session?.rev ?? null,
+      prevRev: force ? null : (session?.rev ?? null),
       prevSessionId: session?.id ?? null,
       prevSessionPath: session?.path ?? null,
       keepPrevOnStreaming: piStreaming && Boolean(session?.path) && session?.processId === target.processId,
@@ -263,7 +278,7 @@ export class ConversationSync {
 
   readOnce(conv, cx) {
     conv.lane.immediate = true;
-    cx.spawn(async cx => {
+    cx.spawn(async (cx) => {
       try {
         await this.fetchAndApply(conv, cx, false);
       } finally {
@@ -274,14 +289,16 @@ export class ConversationSync {
 
   runLane(conv, cx) {
     conv.lane.running = true;
-    cx.spawn(async cx => {
+    cx.spawn(async (cx) => {
       try {
         for (;;) {
           if (!conv.alive || !this.hooks.visible(conv)) break;
           const canWatch = Boolean(conv.session && conv.watch.sig && conv.watch.paths?.length) && !conv.lane.force && !conv.lane.again;
           conv.lane.again = false;
-          const outcome = canWatch && conv.stateDir && this.host.readTextFile && !conv.lane.noFeed ? await this.followFeed(conv, cx) :
-            await this.fetchAndApply(conv, cx, canWatch);
+          const outcome =
+            canWatch && conv.stateDir && this.host.readTextFile && !conv.lane.noFeed
+              ? await this.followFeed(conv, cx)
+              : await this.fetchAndApply(conv, cx, canWatch);
           if (outcome === "gone") break;
           if (outcome === "failed") {
             await cx.sleep(FAILURE_RETRY_MS);
@@ -318,13 +335,17 @@ export class ConversationSync {
     conv.lane.watching = true;
     cx.spawn(async () => {
       try {
-        await fetchAgentSession(target, { ...lookup, watch: { paths: conv.watch.paths, sig: conv.watch.sig, timeoutMs: 0 },
-          feed: { key, id, seconds: FEED_SECONDS } });
+        await fetchAgentSession(target, {
+          ...lookup,
+          watch: { paths: conv.watch.paths, sig: conv.watch.sig, timeoutMs: 0 },
+          feed: { key, id, seconds: FEED_SECONDS },
+        });
       } finally {
         feed.ended = true;
       }
     });
-    let applied = 0, lastHead = null;
+    let applied = 0,
+      lastHead = null;
     try {
       for (;;) {
         if (!conv.owns(token)) return conv.alive ? "again" : "gone";
@@ -336,7 +357,7 @@ export class ConversationSync {
         if (head?.id === id && head.seq > applied) {
           // The helper inlines a small log into the head, saving a read.
           const log = head.entries ? head : parseFeed(await this.host.readTextFile(base + ".log", { on }));
-          const entries = log?.id === id ? log.entries.filter(entry => entry.seq > applied) : [];
+          const entries = log?.id === id ? log.entries.filter((entry) => entry.seq > applied) : [];
           if (!entries.length || entries[0].seq !== applied + 1) return "again";
           for (const entry of entries) {
             const current = this.hooks.target(conv);
@@ -374,8 +395,9 @@ export class ConversationSync {
     conv.lane.force = false;
     const seq = ++conv.lane.issued;
     const lookup = this.lookupFor(conv, target, force);
-    const request = watching ? { ...lookup, watch: { paths: conv.watch.paths, sig: conv.watch.sig, timeoutMs: WATCH_MS } } :
-      { ...lookup, watch: conv.watch.paths?.length ? { paths: conv.watch.paths, sig: null, timeoutMs: 0 } : undefined };
+    const request = watching
+      ? { ...lookup, watch: { paths: conv.watch.paths, sig: conv.watch.sig, timeoutMs: WATCH_MS } }
+      : { ...lookup, watch: conv.watch.paths?.length ? { paths: conv.watch.paths, sig: null, timeoutMs: 0 } : undefined };
     if (watching) conv.lane.watching = true;
     conv.lane.lastReadAt = Date.now();
     let result;
@@ -403,8 +425,10 @@ export class ConversationSync {
     if (result?.ok && result.unchanged) {
       if (prev && result.sessionId === prev.id) {
         Object.assign(prev, {
-          rev: result.rev ?? prev.rev, historyRev: result.historyRev ?? result.rev ?? prev.historyRev,
-          path: result.sessionPath ?? prev.path, dir: result.sessionDir ?? prev.dir,
+          rev: result.rev ?? prev.rev,
+          historyRev: result.historyRev ?? result.rev ?? prev.historyRev,
+          path: result.sessionPath ?? prev.path,
+          dir: result.sessionDir ?? prev.dir,
         });
         if (result.progressRev) prev.progressRev = result.progressRev;
         const progressChanged = result.progress && JSON.stringify(prev.progress) !== JSON.stringify(result.progress);
@@ -441,14 +465,14 @@ export class ConversationSync {
         title: result.title ?? null,
         messages,
         hasEarlier: Boolean(result.hasEarlier),
-        firstUser: result.firstUser !== undefined ? result.firstUser : (result.hasEarlier && delta ? prev?.firstUser ?? null : null),
+        firstUser: result.firstUser !== undefined ? result.firstUser : result.hasEarlier && delta ? (prev?.firstUser ?? null) : null,
         worktreeRoot: result.worktreeRoot ?? (delta ? prev?.worktreeRoot : undefined),
         progress: result.progress ?? (result.sessionId === prev?.id ? prev?.progress : null),
         progressRev: result.progressRev,
         progressSource: result.progressSource,
         legacyGoal: result.legacyGoal,
         syncMembers: result.syncMembers,
-        candidates: result.candidates ?? (delta ? prev?.candidates ?? [] : []),
+        candidates: result.candidates ?? (delta ? (prev?.candidates ?? []) : []),
         processId: target.processId,
         pane: target.pane,
       };
@@ -461,10 +485,13 @@ export class ConversationSync {
       return "ok";
     }
 
-    const error = result?.noSession ? null : result?.error ?? "Could not read the conversation history.";
+    const error = result?.noSession ? null : (result?.error ?? "Could not read the conversation history.");
     const meta = conv.screen?.parsed?.meta;
     // A model menu or a long unpersisted thought can hide the text that identifies a Pi log.
-    const piTransient = conv.agentKey === "pi" && result?.noSession && !conv.reset &&
+    const piTransient =
+      conv.agentKey === "pi" &&
+      result?.noSession &&
+      !conv.reset &&
       (meta?.picker?.kind === "pi" || target.status === "working" || target.status === "blocked" || Boolean(meta?.activity));
     conv.loadingOlder = false;
     if ((error || piTransient) && prev && prev.processId === target.processId) {
@@ -492,5 +519,3 @@ export class ConversationSync {
     if (JSON.stringify(paths) !== JSON.stringify(conv.watch.paths)) conv.watch = { paths, sig: null };
   }
 }
-
-

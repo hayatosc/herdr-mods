@@ -8,7 +8,10 @@ for (const [name, limit] of Object.entries(budgets)) {
     const output = `dist/mods/${name}`;
     const source = `src/mods/${name}/mods/${name}`;
     const files = await readdir(output);
-    assert.deepEqual(files.filter(file => file.endsWith(".js")), ["main.js"]);
+    assert.deepEqual(
+      files.filter((file) => file.endsWith(".js")),
+      ["main.js"],
+    );
     const code = await readFile(`${output}/main.js`, "utf8");
     const bytes = Buffer.byteLength(code);
     console.log(`${name}: ${bytes} / ${limit} bytes`);

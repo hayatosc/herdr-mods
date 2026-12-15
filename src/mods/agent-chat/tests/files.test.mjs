@@ -5,20 +5,35 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  checkedAttachmentPath, localAttachmentPath, matchingFiles, mentionText, panelMention, parseFileMention, projectFiles,
+  checkedAttachmentPath,
+  localAttachmentPath,
+  matchingFiles,
+  mentionText,
+  panelMention,
+  parseFileMention,
+  projectFiles,
 } from "../mods/agent-chat/chat/files.js";
 
 test("native and guest paths stay literal, and malformed source and destination paths are rejected", async () => {
   const noProcess = () => assert.fail("an already usable path started a converter");
-  for (const [path, wsl] of [["C:\\Users\\My File.png", false], ["/project/a b.png", "Ubuntu"]]) {
+  for (const [path, wsl] of [
+    ["C:\\Users\\My File.png", false],
+    ["/project/a b.png", "Ubuntu"],
+  ]) {
     assert.equal(await localAttachmentPath(path, wsl, noProcess), path);
   }
   for (const path of ["", null, "/evil\nreply", "/out\x1b", "/DEL\x7f", "/C1\u009b"]) {
     assert.throws(() => checkedAttachmentPath(path), /Invalid attachment path/);
     await assert.rejects(localAttachmentPath(path, true, noProcess), /Invalid attachment path/);
   }
-  await assert.rejects(localAttachmentPath("C:\\unmounted", true, async () => ({ code: 1 })), /WSL/);
-  await assert.rejects(localAttachmentPath("C:\\bad", true, async () => ({ code: 0, stdout: "relative" })), /WSL/);
+  await assert.rejects(
+    localAttachmentPath("C:\\unmounted", true, async () => ({ code: 1 })),
+    /WSL/,
+  );
+  await assert.rejects(
+    localAttachmentPath("C:\\bad", true, async () => ({ code: 0, stdout: "relative" })),
+    /WSL/,
+  );
 });
 
 test("a real file picked through the WSL share resolves to the original guest filename and bytes", async (t) => {
@@ -53,7 +68,10 @@ test("a quoted or scoped file reference completes the whole token at the caret",
 
 test("filename and path prefixes precede fuzzy file references", () => {
   const paths = ["packages/relay-node.ts", "rln/index.ts", "release-notes.md", "src/rln.ts"];
-  assert.deepEqual(matchingFiles(paths, "rln").map(x => x.name), ["src/rln.ts", "rln/index.ts", "release-notes.md", "packages/relay-node.ts"]);
+  assert.deepEqual(
+    matchingFiles(paths, "rln").map((x) => x.name),
+    ["src/rln.ts", "rln/index.ts", "release-notes.md", "packages/relay-node.ts"],
+  );
   assert.equal(matchingFiles(["dir/release notes.md"], "./dir/release")[0].dispatch, '@"dir/release notes.md"');
   const broad = Array.from({ length: 1000 }, (_, i) => `src/file-${i}-component`);
   const limited = matchingFiles([...broad, "file-"], "file-");
@@ -99,6 +117,9 @@ test("Files panel requests become @ references relative to the conversation's fo
   assert.equal(panelMention(request("/home/me/project/x", { at: now - 60_000 }), target, now), null);
   assert.equal(panelMention(request("/home/me/project/x", { on: "vps" }), target, now), null);
   assert.equal(panelMention(request("/home/me/project/bad\nname"), target, now), null);
-  assert.equal(panelMention({ ...request("/srv/app/x"), on: "vps", address: "vps/t3" }, { address: "vps/t3", machine: "vps", cwd: "/srv/app" }, now), "@x");
+  assert.equal(
+    panelMention({ ...request("/srv/app/x"), on: "vps", address: "vps/t3" }, { address: "vps/t3", machine: "vps", cwd: "/srv/app" }, now),
+    "@x",
+  );
   assert.equal(mentionText('say "hi".md'), '@"say \\"hi\\".md"');
 });

@@ -1,14 +1,18 @@
 import { register } from "node:module";
 
-const moduleUrl = source => "data:text/javascript," + encodeURIComponent(source);
+const moduleUrl = (source) => "data:text/javascript," + encodeURIComponent(source);
 
 export async function loadNativeView(host) {
-  if (!/\bterminalRows\b/.test(host)) host += "\nexport const terminalRows = (...args) => globalThis.fixture?.terminalRows?.(...args) ?? null;";
+  if (!/\bterminalRows\b/.test(host))
+    host += "\nexport const terminalRows = (...args) => globalThis.fixture?.terminalRows?.(...args) ?? null;";
   host += "\nexport const Button = { new: id => { globalThis.testNativeButtons?.add(id); return h_flex().id(id); } };";
-  if (!/\bopenOverlay\b/.test(host)) host += "\nexport const openOverlay = spec => globalThis.fixture?.openOverlay?.(spec) ?? \"o1\";";
-  if (!/\breadTextFile\b/.test(host)) host += "\nexport const readTextFile = async (...args) => globalThis.fixture?.readTextFile?.(...args) ?? null;";
-  host += "\nexport const shared = key => globalThis.testSharedState?.get(key) ?? null, setShared = (key, value) => globalThis.testSharedState?.set(key, value);";
-  register(moduleUrl(`
+  if (!/\bopenOverlay\b/.test(host)) host += '\nexport const openOverlay = spec => globalThis.fixture?.openOverlay?.(spec) ?? "o1";';
+  if (!/\breadTextFile\b/.test(host))
+    host += "\nexport const readTextFile = async (...args) => globalThis.fixture?.readTextFile?.(...args) ?? null;";
+  host +=
+    "\nexport const shared = key => globalThis.testSharedState?.get(key) ?? null, setShared = (key, value) => globalThis.testSharedState?.set(key, value);";
+  register(
+    moduleUrl(`
     import { readFile } from "node:fs/promises";
     export async function load(url, context, next) {
       if (!url.endsWith(".py")) return next(url, context);
@@ -19,7 +23,8 @@ export async function loadNativeView(host) {
       if (["gpui-kit", "gpui-base", "herdr"].includes(name)) return { url: ${JSON.stringify(moduleUrl(host))}, shortCircuit: true };
       return next(name, context);
     }
-  `));
+  `),
+  );
   return (await import("../mods/agent-chat/main.js")).default;
 }
 

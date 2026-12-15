@@ -5,9 +5,9 @@ import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
 function storage() {
   const entries = new Map();
   return {
-    getItem: key => entries.get(key),
+    getItem: (key) => entries.get(key),
     setItem: (key, value) => entries.set(key, value),
-    removeItem: key => entries.delete(key),
+    removeItem: (key) => entries.delete(key),
   };
 }
 

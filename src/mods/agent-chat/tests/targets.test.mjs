@@ -22,9 +22,18 @@ test("native shells and TUIs keep their pane, including after an agent leaves or
   const shell = { key: "shell", shell: true };
   globalThis.fixture = {
     spaces: [{ id: "sp", active: true, tabs: [{ id: "tb", active: true }] }],
-    panes: [{ tab: "tb", terminal: "t1", program: pi }, { tab: "tb", terminal: "t2", program: shell, focused: true }],
-    terminals: [{ address: "t1", foreground: { name: "node", pid: 1 } }, { address: "t2", foreground: { name: "zsh", pid: 2 } }],
-    focus: { tab: "tb", terminal: "t2" }, run: (name, args) => { calls.push([name, args]); },
+    panes: [
+      { tab: "tb", terminal: "t1", program: pi },
+      { tab: "tb", terminal: "t2", program: shell, focused: true },
+    ],
+    terminals: [
+      { address: "t1", foreground: { name: "node", pid: 1 } },
+      { address: "t2", foreground: { name: "zsh", pid: 2 } },
+    ],
+    focus: { tab: "tb", terminal: "t2" },
+    run: (name, args) => {
+      calls.push([name, args]);
+    },
   };
   const calls = [];
   assert.equal(chat.resolveActiveTarget().active.address, "t2");
@@ -55,8 +64,20 @@ test("a tab of mod panes only shows no chat, though focus still names another ta
   const chat = new Chat();
   const pi = { key: "pi", agent: true };
   globalThis.fixture = {
-    spaces: [{ id: "sp", active: true, tabs: [{ id: "tb", active: false }, { id: "review", active: true }] }],
-    panes: [{ pane: "p1", tab: "tb", terminal: "t1", program: pi, status: "working" }, { pane: "p2", tab: "review", terminal: null, mod: "review", focused: true }],
+    spaces: [
+      {
+        id: "sp",
+        active: true,
+        tabs: [
+          { id: "tb", active: false },
+          { id: "review", active: true },
+        ],
+      },
+    ],
+    panes: [
+      { pane: "p1", tab: "tb", terminal: "t1", program: pi, status: "working" },
+      { pane: "p2", tab: "review", terminal: null, mod: "review", focused: true },
+    ],
     terminals: [{ address: "t1", foreground: { name: "node", pid: 1 } }],
     focus: { tab: "review", pane: "p1", terminal: "t1" },
   };
@@ -73,12 +94,16 @@ test("the stack controller rechecks deferred selection, keeps explicit terminal 
   const shell = { address: "r/t2", program: { shell: true } };
   const agent = { address: "r/t1", app: "pi", processId: 88, program: { agent: true }, foregroundName: "pi" };
   let active = shell;
-  const calls = [], timers = [];
+  const calls = [],
+    timers = [];
   const stack = { id: "main-stack", active: "chat" };
-  globalThis.fixture = { layout: stack, run: (name, args) => {
-    calls.push([name, args]);
-    if (name === "layout.select") stack.active = args.child;
-  } };
+  globalThis.fixture = {
+    layout: stack,
+    run: (name, args) => {
+      calls.push([name, args]);
+      if (name === "layout.select") stack.active = args.child;
+    },
+  };
   view.resolveActiveTarget = () => ({ active });
   const cx = { notify() {}, timer: { after: (_delay, callback) => timers.push(callback) } };
   view.scheduleStackSync(stack, active, cx);
@@ -114,27 +139,41 @@ test("the stack controller rechecks deferred selection, keeps explicit terminal 
 test("palette commands go to the open chat dialog, and a command reaches the shown terminal's own editor", (t) => {
   const active = { address: "r/t1", app: "codex", processId: 34, program: { agent: true } };
   const stack = { id: "main-stack", active: "main" };
-  const calls = [], timers = [];
+  const calls = [],
+    timers = [];
   const spawned = [];
-  const cx = { notify() {}, spawn: fn => spawned.push(fn), timer: { after: (_delay, callback) => timers.push(callback) } };
-  const makeChat = () => Object.assign(new Chat(), {
-    currentAddress: active.address, resolveActiveTarget: () => ({ active }), focusEditor() {},
-  });
+  const cx = { notify() {}, spawn: (fn) => spawned.push(fn), timer: { after: (_delay, callback) => timers.push(callback) } };
+  const makeChat = () =>
+    Object.assign(new Chat(), {
+      currentAddress: active.address,
+      resolveActiveTarget: () => ({ active }),
+      focusEditor() {},
+    });
   const controller = Object.assign(makeChat(), { isTogglePart: true, rawChoices: new ComposerState(null) });
   controller.rawChoices.write("terminal-view", active.address, controller.rawOwner(active));
-  const background = makeChat(), dialog = makeChat();
-  const select = view => { fixture.props = view === dialog ? { overlay: "new-chat" } : { stack: stack.id }; };
+  const background = makeChat(),
+    dialog = makeChat();
+  const select = (view) => {
+    fixture.props = view === dialog ? { overlay: "new-chat" } : { stack: stack.id };
+  };
   const deliver = (cmd, views) => {
     for (const view of views) {
       select(view);
       view.handleCommand(cmd, cx);
     }
   };
-  const broadcast = cmd => deliver(cmd, stack.active === "main" ? [controller] : [controller, background]);
-  globalThis.fixture = { layout: stack, run(name, args) {
-    calls.push(name);
-    if (name === "layout.select") stack.active = args.child;
-  }, hc: async args => { calls.push(args.join(" ")); return { code: 0, stdout: "" }; } };
+  const broadcast = (cmd) => deliver(cmd, stack.active === "main" ? [controller] : [controller, background]);
+  globalThis.fixture = {
+    layout: stack,
+    run(name, args) {
+      calls.push(name);
+      if (name === "layout.select") stack.active = args.child;
+    },
+    hc: async (args) => {
+      calls.push(args.join(" "));
+      return { code: 0, stdout: "" };
+    },
+  };
   select(dialog);
   dialog.listenForCommands(cx);
   t.after(() => dialog.close());
@@ -164,19 +203,26 @@ test("a delayed history reader cannot hide a live request, acknowledge delivery,
   let active = { address: addr, app: "codex", status: "blocked", processId: 41, turn: 2, reportedAt: 15 };
   const oldRows = [{ id: "previous", role: "user", text: "Keep the saved transcript" }];
   const view = Object.assign(new Chat(), {
-    resolveActiveTarget: () => ({ active }), isChatShown: () => true, currentAddress: addr,
-    liveTargetOf: conv => conv.alive && active.processId === 41 ? active : null,
+    resolveActiveTarget: () => ({ active }),
+    isChatShown: () => true,
+    currentAddress: addr,
+    liveTargetOf: (conv) => (conv.alive && active.processId === 41 ? active : null),
     ensureCommandsLoaded() {},
   });
   const conv = seed(view, active);
   conv.session = { id: "thread-a", rev: "revision-a", messages: oldRows, raw: {}, processId: 41 };
   assert.equal(view.waitingForChoice(active), true);
-  const historyStarted = Promise.withResolvers(), historyRelease = Promise.withResolvers();
+  const historyStarted = Promise.withResolvers(),
+    historyRelease = Promise.withResolvers();
   globalThis.fixture = {
-    exec: async () => { historyStarted.resolve(); await historyRelease.promise; return { code: 1, stderr: "offline" }; },
+    exec: async () => {
+      historyStarted.resolve();
+      await historyRelease.promise;
+      return { code: 1, stderr: "offline" };
+    },
   };
   const tasks = [];
-  const cx = { spawn: fn => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
+  const cx = { spawn: (fn) => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
   view.sync.requestRead(conv, cx, true);
   await historyStarted.promise;
   const screen = "Select an option\n❯ Continue\n  Cancel\nEnter to confirm";
@@ -196,23 +242,39 @@ test("a delayed history reader cannot hide a live request, acknowledge delivery,
 });
 
 test("quoting an excerpt replaces the selected draft text in one native edit", () => {
-  const active = { address: "t1" }, saved = [], edits = [];
-  let value = "前📝\n差し替え\n\n後", range = { start: 4, end: 8 };
-  const view = Object.assign(new Chat(), { currentAddress: "t1", resolveActiveTarget: () => ({ active }),
-    isConversationTarget: () => true, saveCurrentDraft: () => saved.push(value),
-    composer: { value: () => value, selected_range: () => range, focus() {}, replace: text => {
-      edits.push(text);
-      value = value.slice(0, range.start) + text + value.slice(range.end);
-    } } });
-  view.appendContext("> 引用", {notify() {}});
+  const active = { address: "t1" },
+    saved = [],
+    edits = [];
+  let value = "前📝\n差し替え\n\n後",
+    range = { start: 4, end: 8 };
+  const view = Object.assign(new Chat(), {
+    currentAddress: "t1",
+    resolveActiveTarget: () => ({ active }),
+    isConversationTarget: () => true,
+    saveCurrentDraft: () => saved.push(value),
+    composer: {
+      value: () => value,
+      selected_range: () => range,
+      focus() {},
+      replace: (text) => {
+        edits.push(text);
+        value = value.slice(0, range.start) + text + value.slice(range.end);
+      },
+    },
+  });
+  view.appendContext("> 引用", { notify() {} });
   assert.deepEqual(edits, ["\n> 引用"]);
   assert.deepEqual(saved, ["前📝\n\n> 引用\n\n後"]);
 });
 
 test("machine-local labels on a remote child resolve to that machine's workspace", () => {
-  globalThis.fixture = { spaces: [{ id: "sp", name: "local", tabs: [] },
-    { id: "box/sp", name: "remote", tabs: [{ id: "box/tb", name: "Review" }] }],
-    terminals: [{ address: "box/t7", labels: { "herdr.space": "sp", "herdr.tab": "tb" } }] };
+  globalThis.fixture = {
+    spaces: [
+      { id: "sp", name: "local", tabs: [] },
+      { id: "box/sp", name: "remote", tabs: [{ id: "box/tb", name: "Review" }] },
+    ],
+    terminals: [{ address: "box/t7", labels: { "herdr.space": "sp", "herdr.tab": "tb" } }],
+  };
   const target = new Chat().buildTargetRecord("box/t7");
   assert.equal(target.space_id, "box/sp");
   assert.equal(target.tab_name, "Review");
@@ -225,20 +287,34 @@ test("machine-local labels on a remote child resolve to that machine's workspace
 test("attachments use the returned destination on the target, retain partial success and cancel on a switch", async () => {
   let active = { address: "box/t7", app: "pi", processId: 77 };
   const request = active;
-  const added = [], calls = [], tasks = [];
+  const added = [],
+    calls = [],
+    tasks = [];
   const view = Object.assign(new Chat(), {
     currentAddress: active.address,
-    attachingTo: new Map(), sendErrors: new Map(), isChatShown: () => true,
-    resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
-    appendContext: path => added.push(path),
+    attachingTo: new Map(),
+    sendErrors: new Map(),
+    isChatShown: () => true,
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => false,
+    appendContext: (path) => added.push(path),
   });
   seed(view, active);
-  const cx = { notify() {}, spawn(task) { tasks.push(task); } };
-  globalThis.fixture = { pick: () => ["C:/文 件", "C:/文 件", "C:/next"], hc: args => {
-    calls.push(args);
-    return args.at(-1) === "C:/next" ? { code: 1, stderr: "no space" } :
-      { code: 0, stdout: JSON.stringify({ path: "/received/file_1" }) };
-  } };
+  const cx = {
+    notify() {},
+    spawn(task) {
+      tasks.push(task);
+    },
+  };
+  globalThis.fixture = {
+    pick: () => ["C:/文 件", "C:/文 件", "C:/next"],
+    hc: (args) => {
+      calls.push(args);
+      return args.at(-1) === "C:/next"
+        ? { code: 1, stderr: "no space" }
+        : { code: 0, stdout: JSON.stringify({ path: "/received/file_1" }) };
+    },
+  };
   view.attachFiles(request, cx);
   view.attachFiles(request, cx);
   assert.equal(tasks.length, 1);
@@ -247,7 +323,10 @@ test("attachments use the returned destination on the target, retain partial suc
   assert.deepEqual(added, ["Attached file: /received/file_1"]);
   assert.equal(calls.length, 2);
   assert.equal(view.sendErrors.get(request.address), "next: no space");
-  fixture.pick = () => { active = { ...active, processId: 88 }; return ["C:/other"]; };
+  fixture.pick = () => {
+    active = { ...active, processId: 88 };
+    return ["C:/other"];
+  };
   view.attachFiles(request, cx);
   await tasks.shift()(cx);
   assert.equal(calls.length, 2);
@@ -263,39 +342,53 @@ test("attachments use the returned destination on the target, retain partial suc
 });
 
 test("a desktop drop stages each reachable WSL file and reports only the files that failed", async () => {
-  const active = { address: "remote/t5", app: "pi", processId: 1 }, address = active.address;
-  const added = [], sources = [], copies = [], tasks = [];
+  const active = { address: "remote/t5", app: "pi", processId: 1 },
+    address = active.address;
+  const added = [],
+    sources = [],
+    copies = [],
+    tasks = [];
   const view = Object.assign(new Chat(), {
     currentAddress: address,
-    attachingTo: new Map(), sendErrors: new Map(), isChatShown: () => true,
-    resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
-    appendContext: ref => added.push(ref),
+    attachingTo: new Map(),
+    sendErrors: new Map(),
+    isChatShown: () => true,
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => false,
+    appendContext: (ref) => added.push(ref),
   });
   const conv = seed(view, active);
-  const cx = { notify() {}, spawn(task) { tasks.push(task); } };
-  globalThis.fixture = { settings: { wsl: "Ubuntu" }, pick: () => assert.fail("a drop must not open the picker"),
+  const cx = {
+    notify() {},
+    spawn(task) {
+      tasks.push(task);
+    },
+  };
+  globalThis.fixture = {
+    settings: { wsl: "Ubuntu" },
+    pick: () => assert.fail("a drop must not open the picker"),
     exec: (program, args) => {
       assert.equal(program, "wslpath");
       const path = args.at(-1);
       sources.push(path);
       return { code: 0, stdout: "/mnt/c/" + path.slice(3) + "\n" };
     },
-    hc: args => {
+    hc: (args) => {
       const path = args.at(-1);
       copies.push(path);
       if (path === "/mnt/c/bad") {
         view.attachFiles(active, cx, ["C:/画像 1.png", "C:/second-drop"]);
       }
-      return path.endsWith("/bad") ? { code: 1, stderr: "out of space" } :
-        { code: 0, stdout: JSON.stringify({ path: path.replace("/mnt/c/", "/staged/") }) };
+      return path.endsWith("/bad")
+        ? { code: 1, stderr: "out of space" }
+        : { code: 0, stdout: JSON.stringify({ path: path.replace("/mnt/c/", "/staged/") }) };
     },
   };
   view.attachFiles(active, cx, ["C:/bad", "C:/unsafe\x7f", "C:/画像 1.png", "C:/画像 1.png", "C:/last.txt"]);
   await tasks.shift()(cx);
   assert.deepEqual(sources, ["C:/bad", "C:/画像 1.png", "C:/last.txt", "C:/second-drop"]);
   assert.deepEqual(copies, ["/mnt/c/bad", "/mnt/c/画像 1.png", "/mnt/c/last.txt", "/mnt/c/second-drop"]);
-  assert.deepEqual(added, ["Attached file: /staged/画像 1.png", "Attached file: /staged/last.txt",
-    "Attached file: /staged/second-drop"]);
+  assert.deepEqual(added, ["Attached file: /staged/画像 1.png", "Attached file: /staged/last.txt", "Attached file: /staged/second-drop"]);
   assert.equal(view.sendErrors.get(address), "bad: out of space\nunsafe: Invalid attachment path.");
   for (const changeDestination of [
     () => conv.clear({ clearedSessions: new Set() }),
@@ -314,20 +407,30 @@ test("a desktop drop stages each reachable WSL file and reports only the files t
 });
 
 test("adding a reference during editing keeps the user's current selection and reading position", () => {
-  let value = "draft 👩‍💻 結論", range = { start: 6, end: 11 };
-  const active = { address: "t4" }, cx = { notify() {} };
-  const view = Object.assign(new Chat(), { currentAddress: active.address,
-    resolveActiveTarget: () => ({ active }), isConversationTarget: () => true,
+  let value = "draft 👩‍💻 結論",
+    range = { start: 6, end: 11 };
+  const active = { address: "t4" },
+    cx = { notify() {} };
+  const view = Object.assign(new Chat(), {
+    currentAddress: active.address,
+    resolveActiveTarget: () => ({ active }),
+    isConversationTarget: () => true,
     closeHistory: () => assert.fail("an asynchronous attachment must not close history"),
     saveCurrentDraft() {},
     composer: {
-      value: () => value, selected_range: () => range,
+      value: () => value,
+      selected_range: () => range,
       replace(v) {
         assert.deepEqual(range, { start: value.length, end: value.length });
         value += v;
         range = { start: value.length, end: value.length };
       },
-      set_selected_range(v) { range = v; }, focus() { assert.fail("file completion stole focus"); },
+      set_selected_range(v) {
+        range = v;
+      },
+      focus() {
+        assert.fail("file completion stole focus");
+      },
     },
   });
   view.appendContext("Attached file: /tmp/diagram.png", cx, true);
@@ -337,20 +440,32 @@ test("adding a reference during editing keeps the user's current selection and r
 
 test("only the completed turn still visible at the end of the live timeline is marked seen", async () => {
   const active = { address: "work/t1", app: "pi", status: "done", processId: 10, turn: 2, seq: 7 };
-  let selected = active, response;
-  const calls = [], tasks = [];
+  let selected = active,
+    response;
+  const calls = [],
+    tasks = [];
   const view = Object.assign(new Chat(), {
-    currentAddress: active.address, lastRowCount: 2, stickToBottom: true, isChatShown: () => true, isNearBottom: () => true,
+    currentAddress: active.address,
+    lastRowCount: 2,
+    stickToBottom: true,
+    isChatShown: () => true,
+    isNearBottom: () => true,
     scroll: { viewport_size: () => ({ height: 400 }) },
     resolveActiveTarget: () => ({ active: selected }),
   });
   seed(view, active, { messages: [{}] });
-  globalThis.fixture = { hc: async args => {
-    if (args[0] === "get") return response.promise;
-    calls.push(args);
-    return { code: 0 };
-  } };
-  const cx = { spawn(fn) { tasks.push(fn()); } };
+  globalThis.fixture = {
+    hc: async (args) => {
+      if (args[0] === "get") return response.promise;
+      calls.push(args);
+      return { code: 0 };
+    },
+  };
+  const cx = {
+    spawn(fn) {
+      tasks.push(fn());
+    },
+  };
   view.stickToBottom = false;
   view.maybeMarkSeen(active, cx);
   assert.equal(tasks.length, 0);
@@ -377,35 +492,62 @@ test("a slow file refresh keeps the last project matches available while replaci
   let finish;
   const pending = Promise.withResolvers();
   const timers = [];
-  const cx = { spawn(fn) { finish = fn(cx); }, notify() {}, timer: { after: (_ms, fn) => timers.push(fn) } };
+  const cx = {
+    spawn(fn) {
+      finish = fn(cx);
+    },
+    notify() {},
+    timer: { after: (_ms, fn) => timers.push(fn) },
+  };
   globalThis.fixture = { exec: () => pending.promise };
-  assert.deepEqual(view.suggestions(target, draft, cx).items.map(i => i.name), ["a-old"]);
+  assert.deepEqual(
+    view.suggestions(target, draft, cx).items.map((i) => i.name),
+    ["a-old"],
+  );
   assert.equal(view.fileIndexes.size, 1);
   // Suggestions are drawn during render; the read starts once it is over.
   assert.equal(finish, undefined);
   timers.shift()(cx);
   pending.resolve({ code: 0, stdout: "a-new\0" });
   await finish;
-  assert.deepEqual(view.suggestions(target, draft, cx).items.map(i => i.name), ["a-new"]);
+  assert.deepEqual(
+    view.suggestions(target, draft, cx).items.map((i) => i.name),
+    ["a-new"],
+  );
 });
 
 test("a terminal action verifies against Herdr's in-process record and rejects a write once its status, turn or process moved on", async () => {
   const foreground = { name: "agy", argv: ["agy"], pid: 123 };
   const active = { address: "t6", app: "antigravity", processId: 123, status: "idle", reportedAt: 100, turn: 20 };
-  const terminal = { address: active.address, foreground, turn: 20, status_ms: 100, created_ms: 1,
-    report: { app: "antigravity", state: "idle" } };
+  const terminal = {
+    address: active.address,
+    foreground,
+    turn: 20,
+    status_ms: 100,
+    created_ms: 1,
+    report: { app: "antigravity", state: "idle" },
+  };
   const calls = [];
-  globalThis.fixture = { terminals: [terminal], hc: async args => {
-    calls.push(args);
-    return args[0] === "read" ? { code: 0, stdout: '{"text":"Ready"}' } : { code: 0, stdout: "" };
-  } };
-  const view = Object.assign(new Chat(), { currentAddress: active.address,
-    resolveActiveTarget: () => ({ active }), isChatShown: () => true });
+  globalThis.fixture = {
+    terminals: [terminal],
+    hc: async (args) => {
+      calls.push(args);
+      return args[0] === "read" ? { code: 0, stdout: '{"text":"Ready"}' } : { code: 0, stdout: "" };
+    },
+  };
+  const view = Object.assign(new Chat(), {
+    currentAddress: active.address,
+    resolveActiveTarget: () => ({ active }),
+    isChatShown: () => true,
+  });
   seed(view, active);
   const snapshot = view.actionSnapshot(active);
   const send = () => view.verifiedAction(snapshot, { kind: "message", text: "/model" }, null);
   await send();
-  assert.deepEqual(calls.filter(args => args[0] !== "read"), [["send", "--if", "idle", "--", "t6", "/model"]]);
+  assert.deepEqual(
+    calls.filter((args) => args[0] !== "read"),
+    [["send", "--if", "idle", "--", "t6", "/model"]],
+  );
   terminal.status_ms++;
   await assert.rejects(send, /changed/i);
   terminal.status_ms--;
@@ -414,5 +556,5 @@ test("a terminal action verifies against Herdr's in-process record and rejects a
   terminal.turn--;
   terminal.foreground = { ...foreground, pid: 124 };
   await assert.rejects(send, /changed/i);
-  assert.equal(calls.filter(args => args[0] === "send").length, 1);
+  assert.equal(calls.filter((args) => args[0] === "send").length, 1);
 });

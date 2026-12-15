@@ -1,4 +1,3 @@
-
 import base64
 import bz2
 import csv
@@ -46,7 +45,12 @@ def cell(v):
     if isinstance(v, bytes):
         return f"<{len(v)} bytes>"
     s = "" if v is None else str(v)
-    s = s.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    s = (
+        s.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
     return s if len(s) <= 120 else s[:119] + "..."
 
 
@@ -54,9 +58,12 @@ def table(header, rows, cols=30):
     header = list(header)[:cols]
     if not header:
         return ""
-    lines = ["| " + " | ".join(cell(h) or " " for h in header) + " |", "|" + "---|" * len(header)]
+    lines = [
+        "| " + " | ".join(cell(h) or " " for h in header) + " |",
+        "|" + "---|" * len(header),
+    ]
     for r in rows:
-        r = (list(r) + [""] * len(header))[:len(header)]
+        r = (list(r) + [""] * len(header))[: len(header)]
         lines.append("| " + " | ".join(cell(v) for v in r) + " |")
     return "\n".join(lines)
 
@@ -78,29 +85,55 @@ def which(*names):
 
 def run(argv, timeout=20):
     try:
-        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        r = subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
+        )
         return r.stdout if r.returncode == 0 else None
     except Exception:
         return None
 
 
 def png(data):
-    return {"base64": base64.b64encode(data).decode("ascii"), "ext": "png"} if data else None
+    return (
+        {"base64": base64.b64encode(data).decode("ascii"), "ext": "png"}
+        if data
+        else None
+    )
 
 
 SIGNATURES = [
-    (b"%PDF", "pdf"), (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"SQLite format 3\x00", "sqlite"),
-    (b"\x1f\x8b", "gzip"), (b"BZh", "bz2"), (b"\xfd7zXZ\x00", "xz"), (b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
-    (b"Rar!", "RAR archive"), (b"\x28\xb5\x2f\xfd", "Zstandard data"), (b"\x00asm", "WebAssembly module"),
-    (b"\x7fELF", "ELF executable"), (b"MZ", "Windows executable"), (b"\xca\xfe\xba\xbe", "Java class or Mach-O"),
-    (b"\xcf\xfa\xed\xfe", "Mach-O executable"), (b"OTTO", "font"), (b"\x00\x01\x00\x00", "font"), (b"true", "font"),
-    (b"ttcf", "font"), (b"wOFF", "font"), (b"wOF2", "font"), (b"ID3", "media"), (b"OggS", "media"),
-    (b"fLaC", "media"), (b"\x1aE\xdf\xa3", "media"),
+    (b"%PDF", "pdf"),
+    (b"PK\x03\x04", "zip"),
+    (b"PK\x05\x06", "zip"),
+    (b"SQLite format 3\x00", "sqlite"),
+    (b"\x1f\x8b", "gzip"),
+    (b"BZh", "bz2"),
+    (b"\xfd7zXZ\x00", "xz"),
+    (b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
+    (b"Rar!", "RAR archive"),
+    (b"\x28\xb5\x2f\xfd", "Zstandard data"),
+    (b"\x00asm", "WebAssembly module"),
+    (b"\x7fELF", "ELF executable"),
+    (b"MZ", "Windows executable"),
+    (b"\xca\xfe\xba\xbe", "Java class or Mach-O"),
+    (b"\xcf\xfa\xed\xfe", "Mach-O executable"),
+    (b"OTTO", "font"),
+    (b"\x00\x01\x00\x00", "font"),
+    (b"true", "font"),
+    (b"ttcf", "font"),
+    (b"wOFF", "font"),
+    (b"wOF2", "font"),
+    (b"ID3", "media"),
+    (b"OggS", "media"),
+    (b"fLaC", "media"),
+    (b"\x1aE\xdf\xa3", "media"),
 ]
 
 
 def sniff(head):
-    if head[4:8] == b"ftyp" or (head[:4] == b"RIFF" and head[8:12] in (b"WAVE", b"AVI ")):
+    if head[4:8] == b"ftyp" or (
+        head[:4] == b"RIFF" and head[8:12] in (b"WAVE", b"AVI ")
+    ):
         return "media"
     if len(head) >= 262 and head[257:262] == b"ustar":
         return "tar"
@@ -113,11 +146,13 @@ def sniff(head):
 def hexdump(label, data, size):
     rows = []
     for i in range(0, len(data), 16):
-        chunk = data[i:i + 16]
+        chunk = data[i : i + 16]
         text = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
         rows.append(f"{i:08x}  {chunk.hex(' '):47}  {text}")
     more = f"\n\nFirst {len(data)} bytes." if size > len(data) else ""
-    return "**{}** · {}\n\n{}{}".format(label, human(size), fence("\n".join(rows)), more)
+    return "**{}** · {}\n\n{}{}".format(
+        label, human(size), fence("\n".join(rows)), more
+    )
 
 
 # Archives and documents inside a ZIP container.
@@ -165,12 +200,19 @@ def xlsx(z):
     if "xl/sharedStrings.xml" in names:
         for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(S + "si"):
             shared.append("".join(t.text or "" for t in si.iter(S + "t")))
-    sheets = [(s.get("name", ""), s.get(REL + "id")) for s in ET.fromstring(z.read("xl/workbook.xml")).iter(S + "sheet")]
+    sheets = [
+        (s.get("name", ""), s.get(REL + "id"))
+        for s in ET.fromstring(z.read("xl/workbook.xml")).iter(S + "sheet")
+    ]
     targets = {}
     if "xl/_rels/workbook.xml.rels" in names:
-        for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")).iter(PKG + "Relationship"):
+        for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")).iter(
+            PKG + "Relationship"
+        ):
             target = r.get("Target", "")
-            targets[r.get("Id")] = target.lstrip("/") if target.startswith("/") else "xl/" + target
+            targets[r.get("Id")] = (
+                target.lstrip("/") if target.startswith("/") else "xl/" + target
+            )
     out = ["**Excel workbook** · sheets: " + ", ".join(n for n, _ in sheets)]
     for name, rid in sheets[:3]:
         target = targets.get(rid)
@@ -195,19 +237,38 @@ def xlsx(z):
                 values[column(c.get("r"))] = value
             el.clear()
             if values:
-                rows.append([values.get(i, "") for i in range(min(max(values) + 1, 30))])
+                rows.append(
+                    [values.get(i, "") for i in range(min(max(values) + 1, 30))]
+                )
             if len(rows) > 100:
                 break
         width = max((len(r) for r in rows), default=0)
-        out.append("## " + name + "\n\n" + (table(rows[0] + [""] * (width - len(rows[0])), rows[1:100]) if rows else "_Empty sheet_"))
+        out.append(
+            "## "
+            + name
+            + "\n\n"
+            + (
+                table(rows[0] + [""] * (width - len(rows[0])), rows[1:100])
+                if rows
+                else "_Empty sheet_"
+            )
+        )
     return "\n\n".join(out)
 
 
 def pptx(z):
-    slides = sorted((int(m.group(1)), n) for n in z.namelist() for m in [re.match(r"ppt/slides/slide(\d+)\.xml$", n)] if m)
+    slides = sorted(
+        (int(m.group(1)), n)
+        for n in z.namelist()
+        for m in [re.match(r"ppt/slides/slide(\d+)\.xml$", n)]
+        if m
+    )
     out = [f"**PowerPoint presentation** · {len(slides)} slides"]
     for number, name in slides[:100]:
-        paras = ["".join(t.text or "" for t in p.iter(A + "t")).strip() for p in ET.fromstring(z.read(name)).iter(A + "p")]
+        paras = [
+            "".join(t.text or "" for t in p.iter(A + "t")).strip()
+            for p in ET.fromstring(z.read(name)).iter(A + "p")
+        ]
         out.append(f"## Slide {number}\n\n" + "\n\n".join(p for p in paras if p))
     return "\n\n".join(out)
 
@@ -220,7 +281,9 @@ def odf(z):
             text = "".join(el.itertext()).strip()
             if text:
                 out.append(("## " if el.tag == ODF + "h" else "") + text)
-    return "**OpenDocument** ({})\n\n".format(z.read("mimetype").decode("ascii", "replace").split(".")[-1]) + "\n\n".join(out)
+    return "**OpenDocument** ({})\n\n".format(
+        z.read("mimetype").decode("ascii", "replace").split(".")[-1]
+    ) + "\n\n".join(out)
 
 
 def archive_zip():
@@ -235,9 +298,15 @@ def archive_zip():
         if "content.xml" in names and "mimetype" in names:
             emit(odf(z))
         infos = z.infolist()
-        rows = [(i.filename, "" if i.is_dir() else human(i.file_size)) for i in infos[:500]]
+        rows = [
+            (i.filename, "" if i.is_dir() else human(i.file_size)) for i in infos[:500]
+        ]
         md = f"**ZIP archive** · {len(infos)} entries · {human(sum(i.file_size for i in infos))} unpacked\n\n"
-        emit(md + table(["Name", "Size"], rows) + ("\n\nFirst 500 entries." if len(infos) > 500 else ""))
+        emit(
+            md
+            + table(["Name", "Size"], rows)
+            + ("\n\nFirst 500 entries." if len(infos) > 500 else "")
+        )
 
 
 def archive_tar():
@@ -247,8 +316,17 @@ def archive_tar():
             if len(rows) == 500:
                 more = True
                 break
-            rows.append((member.name + ("/" if member.isdir() else ""), "" if member.isdir() else human(member.size)))
-    emit("**tar archive**\n\n" + table(["Name", "Size"], rows) + ("\n\nFirst 500 entries." if more else ""))
+            rows.append(
+                (
+                    member.name + ("/" if member.isdir() else ""),
+                    "" if member.isdir() else human(member.size),
+                )
+            )
+    emit(
+        "**tar archive**\n\n"
+        + table(["Name", "Size"], rows)
+        + ("\n\nFirst 500 entries." if more else "")
+    )
 
 
 def compressed(kind):
@@ -260,20 +338,39 @@ def compressed(kind):
     with opener(path) as f:
         data = f.read(256 * 1024)
     if b"\0" in data:
-        emit(hexdump(f"Compressed binary ({kind}), unpacked start", data[:2048], len(data)))
-    emit(f"**{kind}-compressed text** · unpacked start\n\n" + fence(data.decode("utf-8", "replace")))
+        emit(
+            hexdump(
+                f"Compressed binary ({kind}), unpacked start", data[:2048], len(data)
+            )
+        )
+    emit(
+        f"**{kind}-compressed text** · unpacked start\n\n"
+        + fence(data.decode("utf-8", "replace"))
+    )
 
 
 # Databases, notebooks and tables.
 
+
 def database():
-    con = sqlite3.connect("file:" + quote(os.path.abspath(path)) + "?mode=ro", uri=True, timeout=1)
-    objects = con.execute("select type, name, sql from sqlite_master where type in ('table', 'view') and name not like 'sqlite_%' order by type, name").fetchall()
+    con = sqlite3.connect(
+        "file:" + quote(os.path.abspath(path)) + "?mode=ro", uri=True, timeout=1
+    )
+    objects = con.execute(
+        "select type, name, sql from sqlite_master where type in ('table', 'view') and name not like 'sqlite_%' order by type, name"
+    ).fetchall()
     out = [f"**SQLite database** · {len(objects)} tables and views"]
     for kind, name, sql in objects[:30]:
         cur = con.execute('select * from "{}" limit 10'.format(name.replace('"', '""')))
         header = [d[0] for d in cur.description]
-        out.append("## {}{}\n\n{}\n\n{}".format(name, " (view)" if kind == "view" else "", fence(sql or "", "sql"), table(header, cur.fetchall())))
+        out.append(
+            "## {}{}\n\n{}\n\n{}".format(
+                name,
+                " (view)" if kind == "view" else "",
+                fence(sql or "", "sql"),
+                table(header, cur.fetchall()),
+            )
+        )
     if len(objects) > 30:
         out.append("First 30 tables and views; each shows its first 10 rows.")
     emit("\n\n".join(out))
@@ -283,9 +380,15 @@ def notebook():
     with open(path, encoding="utf-8") as f:
         nb = json.load(f)
     meta = nb.get("metadata", {})
-    lang = meta.get("language_info", {}).get("name") or meta.get("kernelspec", {}).get("language") or "python"
+    lang = (
+        meta.get("language_info", {}).get("name")
+        or meta.get("kernelspec", {}).get("language")
+        or "python"
+    )
+
     def text(v):
         return "".join(v) if isinstance(v, list) else str(v or "")
+
     out = []
     for c in nb.get("cells", []):
         src = text(c.get("source"))
@@ -305,7 +408,11 @@ def notebook():
                     body = ""
                 lines = body.splitlines()
                 if body:
-                    out.append(fence("\n".join(lines[:40]) + ("\n..." if len(lines) > 40 else "")))
+                    out.append(
+                        fence(
+                            "\n".join(lines[:40]) + ("\n..." if len(lines) > 40 else "")
+                        )
+                    )
                 if any(k.startswith("image/") for k in data):
                     out.append("_[image output]_")
         else:
@@ -326,12 +433,16 @@ def delimited(tsv):
         rows = list(itertools.islice(csv.reader(f, delimiter=delimiter), 201))
     if not rows:
         emit("_Empty file_")
-    emit(table(rows[0], rows[1:200]) + ("\n\nFirst 200 rows." if len(rows) > 200 else ""))
+    emit(
+        table(rows[0], rows[1:200]) + ("\n\nFirst 200 rows." if len(rows) > 200 else "")
+    )
 
 
 # PDF: the first page through poppler or mupdf when installed, and text from simple fonts.
 
-PDF_TOKEN = re.compile(rb"\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>|-?\d*\.?\d+|T[dDj*J]|'|\"|\[|\]")
+PDF_TOKEN = re.compile(
+    rb"\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>|-?\d*\.?\d+|T[dDj*J]|'|\"|\[|\]"
+)
 ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}
 
 
@@ -340,8 +451,22 @@ def pdf_string(tok):
         digits = re.sub(rb"\s", b"", tok[1:-1]).decode()
         raw = bytes.fromhex(digits + "0" * (len(digits) % 2))
     else:
-        raw = re.sub(rb"\\([0-7]{1,3}|[\s\S])", lambda m: bytes([int(m.group(1), 8) & 255]) if m.group(1)[:1].isdigit() else ESCAPES.get(m.group(1), b"" if m.group(1) in b"\r\n" else m.group(1)), tok[1:-1])
-    return raw.decode("utf-16-be", "replace") if raw[:2] == b"\xfe\xff" else raw.decode("latin-1")
+        raw = re.sub(
+            rb"\\([0-7]{1,3}|[\s\S])",
+            lambda m: (
+                bytes([int(m.group(1), 8) & 255])
+                if m.group(1)[:1].isdigit()
+                else ESCAPES.get(
+                    m.group(1), b"" if m.group(1) in b"\r\n" else m.group(1)
+                )
+            ),
+            tok[1:-1],
+        )
+    return (
+        raw.decode("utf-16-be", "replace")
+        if raw[:2] == b"\xfe\xff"
+        else raw.decode("latin-1")
+    )
 
 
 def pdf_text(data):
@@ -350,8 +475,8 @@ def pdf_text(data):
         end = data.find(b"endstream", m.end())
         if end < 0:
             break
-        head = data[data.rfind(b"<<", 0, m.start()):m.start()]
-        raw = data[m.end():end]
+        head = data[data.rfind(b"<<", 0, m.start()) : m.start()]
+        raw = data[m.end() : end]
         if b"/FlateDecode" in head:
             try:
                 raw = zlib.decompressobj().decompress(raw)
@@ -395,35 +520,94 @@ def pdf():
     try:
         poppler, mupdf = which("pdftoppm"), which("mutool")
         if poppler:
-            run([poppler, "-png", "-f", "1", "-l", "1", "-scale-to", "1400", "-singlefile", path, os.path.join(tmp, "page")])
+            run(
+                [
+                    poppler,
+                    "-png",
+                    "-f",
+                    "1",
+                    "-l",
+                    "1",
+                    "-scale-to",
+                    "1400",
+                    "-singlefile",
+                    path,
+                    os.path.join(tmp, "page"),
+                ]
+            )
         elif mupdf:
-            run([mupdf, "draw", "-q", "-w", "1400", "-o", os.path.join(tmp, "page.png"), path, "1"])
+            run(
+                [
+                    mupdf,
+                    "draw",
+                    "-q",
+                    "-w",
+                    "1400",
+                    "-o",
+                    os.path.join(tmp, "page.png"),
+                    path,
+                    "1",
+                ]
+            )
         if os.path.exists(os.path.join(tmp, "page.png")):
             with open(os.path.join(tmp, "page.png"), "rb") as f:
                 image = png(f.read())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    out = [f"**PDF** · {pages} page{'' if pages == 1 else 's'} · {human(os.path.getsize(path))}"]
+    out = [
+        f"**PDF** · {pages} page{'' if pages == 1 else 's'} · {human(os.path.getsize(path))}"
+    ]
     if title:
         out[0] += " · " + cell(pdf_string(title.group(1)))
     if not image:
-        out.append("_Install poppler-utils (pdftoppm) or mupdf (mutool) on this machine to see the first page._")
+        out.append(
+            "_Install poppler-utils (pdftoppm) or mupdf (mutool) on this machine to see the first page._"
+        )
     text = pdf_text(data)
-    out.append(fence(text) if text else "_No extractable text (scanned pages or embedded font encodings)._")
+    out.append(
+        fence(text)
+        if text
+        else "_No extractable text (scanned pages or embedded font encodings)._"
+    )
     emit("\n\n".join(out), image)
 
 
 # Audio and video through ffprobe/ffmpeg when installed.
 
+
 def media():
     probe, ffmpeg = which("ffprobe"), which("ffmpeg")
     size = os.path.getsize(path)
     if not probe:
-        emit(f"**Media file** · {human(size)}\n\n_Install ffmpeg on this machine for duration, streams and a frame._")
-    info = json.loads((run([probe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path]) or b"{}").decode("utf-8", "replace"))
+        emit(
+            f"**Media file** · {human(size)}\n\n_Install ffmpeg on this machine for duration, streams and a frame._"
+        )
+    info = json.loads(
+        (
+            run(
+                [
+                    probe,
+                    "-v",
+                    "error",
+                    "-show_format",
+                    "-show_streams",
+                    "-of",
+                    "json",
+                    path,
+                ]
+            )
+            or b"{}"
+        ).decode("utf-8", "replace")
+    )
     fmt, streams = info.get("format", {}), info.get("streams", [])
     duration = float(fmt.get("duration") or 0)
-    lines = ["**{}** · {}{}".format(fmt.get("format_long_name") or "Media file", human(size), " · {}:{:02d}".format(*divmod(int(duration), 60)) if duration else "")]
+    lines = [
+        "**{}** · {}{}".format(
+            fmt.get("format_long_name") or "Media file",
+            human(size),
+            " · {}:{:02d}".format(*divmod(int(duration), 60)) if duration else "",
+        )
+    ]
     for key, value in sorted((fmt.get("tags") or {}).items()):
         if key.lower() in ("title", "artist", "album", "date", "genre", "comment"):
             lines.append(f"- **{key.capitalize()}:** {cell(value)}")
@@ -434,26 +618,55 @@ def media():
             if s.get("disposition", {}).get("attached_pic"):
                 detail += " cover art"
         elif kind == "audio":
-            detail = "{} Hz, {} channels".format(s.get("sample_rate"), s.get("channels"))
+            detail = "{} Hz, {} channels".format(
+                s.get("sample_rate"), s.get("channels")
+            )
         else:
             detail = ""
-        lines.append("- {}: {} {}".format(kind or "stream", s.get("codec_name", ""), detail))
+        lines.append(
+            "- {}: {} {}".format(kind or "stream", s.get("codec_name", ""), detail)
+        )
     image = None
     video = [s for s in streams if s.get("codec_type") == "video"]
     if ffmpeg and video:
-        seek = [] if video[0].get("disposition", {}).get("attached_pic") or not duration else ["-ss", f"{min(1.0, duration / 2):.2f}"]
-        image = png(run([ffmpeg, "-v", "error"] + seek + ["-i", path, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-f", "image2pipe", "-c:v", "png", "-"]))
+        seek = (
+            []
+            if video[0].get("disposition", {}).get("attached_pic") or not duration
+            else ["-ss", f"{min(1.0, duration / 2):.2f}"]
+        )
+        image = png(
+            run(
+                [ffmpeg, "-v", "error"]
+                + seek
+                + [
+                    "-i",
+                    path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(1280,iw)':-2",
+                    "-f",
+                    "image2pipe",
+                    "-c:v",
+                    "png",
+                    "-",
+                ]
+            )
+        )
     emit("\n".join(lines), image)
 
 
 # Fonts: names and glyph count from the sfnt tables.
 
+
 def sfnt(data, base=0):
-    count = struct.unpack(">H", data[base + 4:base + 6])[0]
+    count = struct.unpack(">H", data[base + 4 : base + 6])[0]
     tables = {}
     for i in range(count):
-        tag, _, offset, length = struct.unpack(">4sIII", data[base + 12 + 16 * i:base + 28 + 16 * i])
-        tables[tag] = data[offset:offset + length]
+        tag, _, offset, length = struct.unpack(
+            ">4sIII", data[base + 12 + 16 * i : base + 28 + 16 * i]
+        )
+        tables[tag] = data[offset : offset + length]
     return tables
 
 
@@ -461,8 +674,10 @@ def woff(data):
     count = struct.unpack(">H", data[12:14])[0]
     tables = {}
     for i in range(count):
-        tag, offset, comp, orig, _ = struct.unpack(">4sIIII", data[44 + 20 * i:64 + 20 * i])
-        raw = data[offset:offset + comp]
+        tag, offset, comp, orig, _ = struct.unpack(
+            ">4sIIII", data[44 + 20 * i : 64 + 20 * i]
+        )
+        raw = data[offset : offset + comp]
         tables[tag] = zlib.decompress(raw) if comp < orig else raw
     return tables
 
@@ -472,28 +687,49 @@ def font():
         data = f.read(64 * 1024 * 1024)
     sig = data[:4]
     if sig == b"wOF2":
-        emit(f"**WOFF2 font** · {human(len(data))}\n\n_WOFF2 tables are Brotli-compressed; names are not shown._")
+        emit(
+            f"**WOFF2 font** · {human(len(data))}\n\n_WOFF2 tables are Brotli-compressed; names are not shown._"
+        )
     if sig == b"wOFF":
         tables, label = woff(data), "WOFF font"
     elif sig == b"ttcf":
         fonts = struct.unpack(">I", data[8:12])[0]
-        tables, label = sfnt(data, struct.unpack(">I", data[12:16])[0]), f"Font collection ({fonts} fonts)"
+        tables, label = (
+            sfnt(data, struct.unpack(">I", data[12:16])[0]),
+            f"Font collection ({fonts} fonts)",
+        )
     else:
-        tables, label = sfnt(data), "OpenType font (CFF)" if sig == b"OTTO" else "TrueType font"
+        tables, label = (
+            sfnt(data),
+            "OpenType font (CFF)" if sig == b"OTTO" else "TrueType font",
+        )
     names = {}
     table_ = tables.get(b"name", b"")
     if len(table_) >= 6:
         count, start = struct.unpack(">HH", table_[2:6])
         for i in range(count):
-            platform, encoding, language, name_id, length, offset = struct.unpack(">HHHHHH", table_[6 + 12 * i:18 + 12 * i])
-            raw = table_[start + offset:start + offset + length]
+            platform, encoding, language, name_id, length, offset = struct.unpack(
+                ">HHHHHH", table_[6 + 12 * i : 18 + 12 * i]
+            )
+            raw = table_[start + offset : start + offset + length]
             if platform == 3 and (name_id not in names or language == 0x409):
                 names[name_id] = raw.decode("utf-16-be", "replace")
             elif platform == 1 and name_id not in names:
                 names[name_id] = raw.decode("latin-1")
-    glyphs = struct.unpack(">H", tables[b"maxp"][4:6])[0] if len(tables.get(b"maxp", b"")) >= 6 else None
+    glyphs = (
+        struct.unpack(">H", tables[b"maxp"][4:6])[0]
+        if len(tables.get(b"maxp", b"")) >= 6
+        else None
+    )
     lines = [f"**{label}** · {human(os.path.getsize(path))}"]
-    for name_id, key in ((1, "Family"), (2, "Style"), (4, "Full name"), (5, "Version"), (0, "Copyright"), (13, "License")):
+    for name_id, key in (
+        (1, "Family"),
+        (2, "Style"),
+        (4, "Full name"),
+        (5, "Version"),
+        (0, "Copyright"),
+        (13, "License"),
+    ):
         if names.get(name_id):
             lines.append(f"- **{key}:** {cell(names[name_id])}")
     if glyphs:
@@ -507,9 +743,18 @@ def main():
         head = f.read(4096)
     kind = hint if hint != "auto" else sniff(head)
     handlers = {
-        "pdf": pdf, "zip": archive_zip, "tar": archive_tar, "sqlite": database, "notebook": notebook,
-        "csv": lambda: delimited(False), "tsv": lambda: delimited(True), "media": media, "font": font,
-        "gzip": lambda: compressed("gzip"), "bz2": lambda: compressed("bz2"), "xz": lambda: compressed("xz"),
+        "pdf": pdf,
+        "zip": archive_zip,
+        "tar": archive_tar,
+        "sqlite": database,
+        "notebook": notebook,
+        "csv": lambda: delimited(False),
+        "tsv": lambda: delimited(True),
+        "media": media,
+        "font": font,
+        "gzip": lambda: compressed("gzip"),
+        "bz2": lambda: compressed("bz2"),
+        "xz": lambda: compressed("xz"),
     }
     if kind in handlers:
         try:
@@ -517,8 +762,15 @@ def main():
         except SystemExit:
             raise
         except Exception as e:
-            emit(f"_Cannot read this file as {kind}: {cell(e)}_\n\n" + hexdump("Binary file", head[:1024], size))
-    emit(hexdump(kind if kind and kind not in handlers else "Binary file", head[:1024], size))
+            emit(
+                f"_Cannot read this file as {kind}: {cell(e)}_\n\n"
+                + hexdump("Binary file", head[:1024], size)
+            )
+    emit(
+        hexdump(
+            kind if kind and kind not in handlers else "Binary file", head[:1024], size
+        )
+    )
 
 
 main()

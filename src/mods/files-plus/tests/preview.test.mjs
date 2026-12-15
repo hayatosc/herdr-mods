@@ -150,10 +150,15 @@ test("images cross exec as base64 with a stamp, and their headers give size and 
   const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0x01, 0xe0, 0x02, 0x80, 3, 0, 0, 0]);
   assert.deepEqual(imageInfo(jpeg), { format: "JPEG", width: 640, height: 480 });
   const webp = new Uint8Array(30);
-  webp.set(Buffer.from("RIFF"), 0); webp.set(Buffer.from("WEBPVP8X"), 8);
+  webp.set(Buffer.from("RIFF"), 0);
+  webp.set(Buffer.from("WEBPVP8X"), 8);
   webp.set([99, 0, 0, 49, 0, 0], 24);
   assert.deepEqual(imageInfo(webp), { format: "WebP", width: 100, height: 50 });
-  assert.deepEqual(svgInfo(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">')), { format: "SVG", width: 24, height: 12 });
+  assert.deepEqual(svgInfo(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12">')), {
+    format: "SVG",
+    width: 24,
+    height: 12,
+  });
   assert.equal(imageInfo(Uint8Array.from([1, 2, 3])), null);
 });
 
@@ -182,9 +187,21 @@ test("every file previews somewhere, and code uses a syntax Herdr's highlighter 
     assert.equal(kind(name), "rich", name);
   }
   assert.equal(kind("main.ts"), "text");
-  for (const [name, language] of [["main.ts", "js"], ["App.tsx", "js"], ["Cargo.toml", "yaml"], ["Dockerfile", "sh"],
-    ["Makefile", "makefile"], [".env.local", "properties"], ["build.gradle.kts", "java"], ["x.scss", "css"],
-    ["page.vue", "html"], ["main.rs", "rs"], ["notes", "txt"], ["Gemfile", "rb"], ["tsconfig.json", "json"]]) {
+  for (const [name, language] of [
+    ["main.ts", "js"],
+    ["App.tsx", "js"],
+    ["Cargo.toml", "yaml"],
+    ["Dockerfile", "sh"],
+    ["Makefile", "makefile"],
+    [".env.local", "properties"],
+    ["build.gradle.kts", "java"],
+    ["x.scss", "css"],
+    ["page.vue", "html"],
+    ["main.rs", "rs"],
+    ["notes", "txt"],
+    ["Gemfile", "rb"],
+    ["tsconfig.json", "json"],
+  ]) {
     assert.equal(languageFor(name), language, name);
   }
 });

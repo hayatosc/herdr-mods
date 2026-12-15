@@ -11,7 +11,12 @@ const FIRST_CLASS_MAP = [
 // A Node process can exec a different entry point without changing the pane
 // or PID. Bind a pending terminal write to its observed launcher and script.
 export function foregroundProgram(name, argv) {
-  const binary = String(argv?.[0] || name || "").replace(/\\/g, "/").split("/").pop().toLowerCase().replace(/\.exe$/, "");
+  const binary = String(argv?.[0] || name || "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()
+    .toLowerCase()
+    .replace(/\.exe$/, "");
   if (!binary) return null;
   if (!["node", "bun", "deno"].includes(binary) || !argv?.[1]) return binary;
   const args = argv[1].startsWith("-") ? argv.slice(1) : [argv[1]];
@@ -22,19 +27,16 @@ export function foregroundProgram(name, argv) {
 export function detectFirstClassAgent(target, termMeta = null) {
   const argv = Array.isArray(termMeta?.fgArgv) ? termMeta.fgArgv : [];
   const script = /(?:^|[/\\])(?:node|bun|deno)(?:\.exe)?$/i.test(argv[0] ?? "") ? argv[1] : null;
-  const candidates = [
-    target?.app,
-    target?.program?.key,
-    termMeta?.fgName,
-    argv[0],
-    script,
-  ]
+  const candidates = [target?.app, target?.program?.key, termMeta?.fgName, argv[0], script]
     .filter(Boolean)
     .map((s) => String(s).toLowerCase());
 
   for (const raw of candidates) {
     const path = raw.trim().replace(/\\/g, "/");
-    const base = path.split("/").pop().replace(/\.(exe|cmd|js|mjs|cjs)$/, "");
+    const base = path
+      .split("/")
+      .pop()
+      .replace(/\.(exe|cmd|js|mjs|cjs)$/, "");
     for (const [agent, needles] of FIRST_CLASS_MAP) {
       if (needles.includes(base)) {
         return agent;

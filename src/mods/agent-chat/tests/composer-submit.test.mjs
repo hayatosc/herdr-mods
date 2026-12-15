@@ -19,9 +19,15 @@ const AgentChat = await loadNativeView(host);
 function input(value = "") {
   let range = { start: value.length, end: value.length };
   return {
-    value: () => value, selected_range: () => range,
-    set_value(next) { value = next; range = { start: next.length, end: next.length }; },
-    set_selected_range(next) { range = next; },
+    value: () => value,
+    selected_range: () => range,
+    set_value(next) {
+      value = next;
+      range = { start: next.length, end: next.length };
+    },
+    set_selected_range(next) {
+      range = next;
+    },
   };
 }
 
@@ -29,13 +35,28 @@ function questionView(draftStore = new ComposerState(null)) {
   const active = { address: "t2", app: "codex", processId: 88, turn: 3, status: "working" };
   const address = active.address;
   const view = new AgentChat();
-  const tasks = [], writes = [];
-  const cx = { notify() {}, sleep() {}, spawn(f) { tasks.push(f); } };
+  const tasks = [],
+    writes = [];
+  const cx = {
+    notify() {},
+    sleep() {},
+    spawn(f) {
+      tasks.push(f);
+    },
+  };
   Object.assign(view, {
-    currentAddress: address, composer: input("Unsent chat draft"), answerEditor: input(), draftStore,
-    sendingAnswers: new Map(), sendingTo: new Set(), sendErrors: new Map(), messageTarget: active,
-    resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
-    promptReceipt: () => ({}), refresh() {},
+    currentAddress: address,
+    composer: input("Unsent chat draft"),
+    answerEditor: input(),
+    draftStore,
+    sendingAnswers: new Map(),
+    sendingTo: new Set(),
+    sendErrors: new Map(),
+    messageTarget: active,
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => false,
+    promptReceipt: () => ({}),
+    refresh() {},
     async verifiedAction(_request, action, _cx, stillCurrent) {
       assert.ok(stillCurrent());
       writes.push(action);
@@ -44,9 +65,12 @@ function questionView(draftStore = new ComposerState(null)) {
   });
   draftStore.saveDraft(address, view.composer.value(), { start: 1, end: 3 });
   const show = (question, seconds = 59, page = "1/1", mode = "codex-answer") => {
-    const meta = question ? { approvalKind: mode, approvalLines: [
-      `Question ${page} · auto-resolves in ${seconds}s`, question, "› Type your answer", "enter to submit all",
-    ] } : { approvalLines: [] };
+    const meta = question
+      ? {
+          approvalKind: mode,
+          approvalLines: [`Question ${page} · auto-resolves in ${seconds}s`, question, "› Type your answer", "enter to submit all"],
+        }
+      : { approvalLines: [] };
     view.blockedReply = question ? { ...active, prompt: meta } : null;
     view.syncAnswer(active, { termParsed: { meta } });
   };
@@ -146,7 +170,10 @@ test("a closed question defers recovering in-flight text until the send result p
     h.view.answer.editor.set_value("release");
     h.view.sendMessage(h.cx);
     let finish;
-    h.view.verifiedAction = () => new Promise(resolve => { finish = resolve; });
+    h.view.verifiedAction = () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      });
     const flight = h.tasks.shift()(h.cx);
     h.view.answer.editor.set_value("release" + later);
     h.show(null);
@@ -164,29 +191,70 @@ test("only modified Enter submits a textarea and plain Enter can complete an ope
   globalThis.localStorage = {};
   try {
     // Stop after the real shortcuts are installed, before starting any IO.
-    assert.throws(() => view.init({}, { focus_handle() {}, new: () => ({}), bind_keys(keys) {
-      bindings = keys;
-      throw new Error("bindings captured");
-    }}), /bindings captured/);
-  } finally { delete globalThis.localStorage; }
+    assert.throws(
+      () =>
+        view.init(
+          {},
+          {
+            focus_handle() {},
+            new: () => ({}),
+            bind_keys(keys) {
+              bindings = keys;
+              throw new Error("bindings captured");
+            },
+          },
+        ),
+      /bindings captured/,
+    );
+  } finally {
+    delete globalThis.localStorage;
+  }
   for (const editor of [view.composer, view.answerEditor]) {
     // GPUI emits this *after* modifying a textarea on plain and Shift+Enter.
     assert.equal(editor.events.has("submit"), false);
   }
-  for (const [context, action] of [["AgentChatComposer", "agent-chat-send"], ["AgentChatMenu", "agent-chat-send"]]) {
-    const selected = bindings.filter(b => b.context === context + " > Input" && b.action === action);
-    assert.deepEqual(selected.map(b => b.keystroke), ["ctrl-enter", "cmd-enter"]);
+  for (const [context, action] of [
+    ["AgentChatComposer", "agent-chat-send"],
+    ["AgentChatMenu", "agent-chat-send"],
+  ]) {
+    const selected = bindings.filter((b) => b.context === context + " > Input" && b.action === action);
+    assert.deepEqual(
+      selected.map((b) => b.keystroke),
+      ["ctrl-enter", "cmd-enter"],
+    );
   }
-  assert.deepEqual(bindings.filter(b => b.keystroke === "enter").map(b => b.action), ["agent-chat-menu-activate"]);
-  assert.deepEqual(bindings.filter(b => b.keystroke === "tab").map(b => b.action), ["agent-chat-menu-complete"]);
+  assert.deepEqual(
+    bindings.filter((b) => b.keystroke === "enter").map((b) => b.action),
+    ["agent-chat-menu-activate"],
+  );
+  assert.deepEqual(
+    bindings.filter((b) => b.keystroke === "tab").map((b) => b.action),
+    ["agent-chat-menu-complete"],
+  );
 });
 
 test("pasting a clipboard image explains file intake without changing the draft or losing a delivery warning", () => {
-  const view = new AgentChat(), active = { address: "t1" };
+  const view = new AgentChat(),
+    active = { address: "t1" };
   globalThis.localStorage = {};
   try {
-    assert.throws(() => view.init({}, { focus_handle() {}, new: () => ({}), bind_keys() { throw new Error("inputs ready"); } }), /inputs ready/);
-  } finally { delete globalThis.localStorage; }
+    assert.throws(
+      () =>
+        view.init(
+          {},
+          {
+            focus_handle() {},
+            new: () => ({}),
+            bind_keys() {
+              throw new Error("inputs ready");
+            },
+          },
+        ),
+      /inputs ready/,
+    );
+  } finally {
+    delete globalThis.localStorage;
+  }
   view.currentAddress = active.address;
   seed(view, active);
   view.resolveActiveTarget = () => ({ active });
@@ -206,15 +274,40 @@ test("a send shows the literal multiline prompt at once, keeps later edits, and 
   const original = "  Confirm this turn.\n\n🌱 Keep this line.\n";
   let value = original;
   const emitted = [];
-  const cx = { tasks: [], notify() {}, sleep() {}, spawn(f) { this.tasks.push(f); } };
+  const cx = {
+    tasks: [],
+    notify() {},
+    sleep() {},
+    spawn(f) {
+      this.tasks.push(f);
+    },
+  };
   Object.assign(view, {
-    currentAddress: active.address, messageTarget: active,
-    composer: { value: () => value, selected_range: () => ({ start: 10, end: 10 }), set_value(s) { value = s; } },
-    sendingTo: new Set(), sendErrors: new Map(), draftStore: { saveDraft() {} },
-    resolveActiveTarget: () => ({ active }), waitingForChoice: () => false,
-    getCommandCatalog: () => ({ items: [] }), ownsPromptReceipt: () => true, promptReceipt: () => ({}),
-    recordSentPrompt: () => shown.push(value), refresh() {}, saveCurrentDraft() {}, conversation: () => null,
-    async verifiedAction(_target, action) { emitted.push(action.text); return { code: failing ? 1 : 0, stderr: "refused" }; },
+    currentAddress: active.address,
+    messageTarget: active,
+    composer: {
+      value: () => value,
+      selected_range: () => ({ start: 10, end: 10 }),
+      set_value(s) {
+        value = s;
+      },
+    },
+    sendingTo: new Set(),
+    sendErrors: new Map(),
+    draftStore: { saveDraft() {} },
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => false,
+    getCommandCatalog: () => ({ items: [] }),
+    ownsPromptReceipt: () => true,
+    promptReceipt: () => ({}),
+    recordSentPrompt: () => shown.push(value),
+    refresh() {},
+    saveCurrentDraft() {},
+    conversation: () => null,
+    async verifiedAction(_target, action) {
+      emitted.push(action.text);
+      return { code: failing ? 1 : 0, stderr: "refused" };
+    },
   });
   const shown = [];
   let failing = false;
@@ -248,8 +341,11 @@ test("a late send result cannot add a bubble to a replacement conversation on th
   const addr = "host/t1";
   view.currentAddress = addr;
   view.sendSerial = 0;
-  const conv = seed(view, { address: addr, app: "codex", processId: 42 },
-    { sessionId: "A", source: "session", messages: [], sessionMessages: [] });
+  const conv = seed(
+    view,
+    { address: addr, app: "codex", processId: 42 },
+    { sessionId: "A", source: "session", messages: [], sessionMessages: [] },
+  );
   const receipt = view.promptReceipt(addr, "continue");
   conv.entry.sessionId = "B";
   view.recordSentPrompt(addr, "continue", {}, receipt);
@@ -263,16 +359,39 @@ test("a late send result cannot add a bubble to a replacement conversation on th
 function commandView() {
   const active = { address: "lab/t1", app: "opencode", processId: 42 };
   const entry = { source: "session", sessionId: "session-a", sessionMessages: [], termParsed: { meta: {} } };
-  const tasks = [], timers = [];
-  const cx = { notify() {}, sleep() {}, spawn(task) { tasks.push(task); }, timer: { after(ms, run) { timers.push({ ms, run }); } } };
+  const tasks = [],
+    timers = [];
+  const cx = {
+    notify() {},
+    sleep() {},
+    spawn(task) {
+      tasks.push(task);
+    },
+    timer: {
+      after(ms, run) {
+        timers.push({ ms, run });
+      },
+    },
+  };
   const view = new AgentChat();
   seed(view, active, entry);
   Object.assign(view, {
-    currentAddress: active.address, composer: input("/status"),
-    resolveActiveTarget: () => ({ active }), schedulePoll() {}, finishDraft() {}, isChatShown: () => true,
+    currentAddress: active.address,
+    composer: input("/status"),
+    resolveActiveTarget: () => ({ active }),
+    schedulePoll() {},
+    finishDraft() {},
+    isChatShown: () => true,
   });
-  return { active, entry, tasks, timers, cx, view, dispatch: () =>
-    view.dispatchSlashCommand({ mode: "immediate", dispatch: "/status" }, "/status", active, { ...active, pid: 42 }, cx) };
+  return {
+    active,
+    entry,
+    tasks,
+    timers,
+    cx,
+    view,
+    dispatch: () => view.dispatchSlashCommand({ mode: "immediate", dispatch: "/status" }, "/status", active, { ...active, pid: 42 }, cx),
+  };
 }
 
 test("a live Codex side chat detaches the parent history", async () => {
@@ -285,7 +404,9 @@ test("a live Codex side chat detaches the parent history", async () => {
   conv.session = { id: entry.sessionId, messages: entry.messages, raw: {} };
   const receipt = view.promptReceipt(active.address, "late follow-up");
   Object.assign(view, {
-    ensureCommandsLoaded() { assert.fail("looked up a command in the parent session"); },
+    ensureCommandsLoaded() {
+      assert.fail("looked up a command in the parent session");
+    },
     conversationChanged() {},
   });
   view.sync.applyScreen(conv, active, { text: "Parent conversation\n" + side }, { text: side }, cx);

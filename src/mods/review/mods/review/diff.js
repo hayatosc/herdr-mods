@@ -14,7 +14,8 @@ if [ -f "$idx" ]; then cp "$idx" "$tmp"; else rm -f "$tmp"; fi
 GIT_INDEX_FILE=$tmp git -c core.fsmonitor=false add -A
 GIT_INDEX_FILE=$tmp git write-tree`;
 
-const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
+const wideGlyph =
+  /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
 
 export function displayColumns(text) {
   let columns = text.length;
@@ -28,17 +29,22 @@ const wide = new RegExp(wideGlyph.source, "u");
 export function wrapPoints(text, columns) {
   const points = [0];
   if (columns < 2) return points;
-  let width = 0, i = 0;
+  let width = 0,
+    i = 0;
   for (const ch of text) {
     const w = wide.test(ch) ? 2 : 1;
-    if (width + w > columns) { points.push(i); width = 0; }
-    width += w; i += ch.length;
+    if (width + w > columns) {
+      points.push(i);
+      width = 0;
+    }
+    width += w;
+    i += ch.length;
   }
   return points;
 }
 
 // GPUI draws a tab as nothing: pad each to the next 4-column stop.
-export const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+export const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd(s.length - 1 - ((s.length - 1) % 4) + 4));
 
 /** `git diff --numstat -z` → { path: { add, del, binary } }. */
 export function parseNumstat(out) {
@@ -53,7 +59,8 @@ export function parseNumstat(out) {
 
 /** `git diff --name-status -z --no-renames` → [{ path, status }]. */
 export function parseNameStatus(out) {
-  const parts = out.split("\0"), files = [];
+  const parts = out.split("\0"),
+    files = [];
   for (let i = 0; i + 1 < parts.length; i += 2) {
     if (!parts[i]) break;
     files.push({ status: parts[i][0], path: parts[i + 1] });
@@ -69,18 +76,24 @@ export function diffRows(text) {
   const lines = text.replace(/\n$/, "").split("\n");
   const first = lines.findIndex((l) => l.startsWith("@@"));
   if (first < 0) return [];
-  let old = 0, next = 0;
+  let old = 0,
+    next = 0;
   const rows = [];
   for (const line of lines.slice(first)) {
-    if (rows.length >= MAX_ROWS) { rows.push({ kind: "", text: `… diff truncated at ${MAX_ROWS} lines`, raw: "" }); break; }
+    if (rows.length >= MAX_ROWS) {
+      rows.push({ kind: "", text: `… diff truncated at ${MAX_ROWS} lines`, raw: "" });
+      break;
+    }
     const raw = line.length > MAX_LINE ? line.slice(0, MAX_LINE) + "…" : line;
     const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
     if (match) {
-      old = +match[1]; next = +match[2];
+      old = +match[1];
+      next = +match[2];
       rows.push({ kind: "@", text: line, raw: line, old, new: next });
       continue;
     }
-    const kind = line[0], body = untab(raw.slice(1)) || " ";
+    const kind = line[0],
+      body = untab(raw.slice(1)) || " ";
     if (kind === "-") rows.push({ kind, old: old++, text: body, raw });
     else if (kind === "+") rows.push({ kind, new: next++, text: body, raw });
     else if (kind === " ") rows.push({ kind, old: old++, new: next++, text: body, raw });
@@ -95,14 +108,18 @@ export function diffRows(text) {
  */
 export function splitRows(rows) {
   const out = [];
-  let dels = [], adds = [];
+  let dels = [],
+    adds = [];
   const flush = () => {
     for (let i = 0; i < Math.max(dels.length, adds.length); i++) out.push({ left: dels[i] ?? null, right: adds[i] ?? null });
-    dels = []; adds = [];
+    dels = [];
+    adds = [];
   };
   for (const row of rows) {
-    if (row.kind === "-") { if (adds.length) flush(); dels.push(row); }
-    else if (row.kind === "+") adds.push(row);
+    if (row.kind === "-") {
+      if (adds.length) flush();
+      dels.push(row);
+    } else if (row.kind === "+") adds.push(row);
     else {
       flush();
       if (row.kind === " ") out.push({ left: row, right: row });
@@ -131,8 +148,10 @@ export function anchorFor(rows, from, to, file, prefer = null) {
   const numbers = picked.map((r) => lineOf(r, side)).filter((n) => n !== undefined);
   if (!numbers.length) return null;
   return {
-    file, side,
-    start: Math.min(...numbers), end: Math.max(...numbers),
+    file,
+    side,
+    start: Math.min(...numbers),
+    end: Math.max(...numbers),
     lines: picked.map((r) => r.raw).join("\n"),
   };
 }
@@ -144,29 +163,36 @@ export function location(c) {
 }
 
 // Blank lines inside a comment would read as the separator between comments.
-const normalize = (text) => text.replace(/\r/g, "").split("\n").map((l) => l.trimEnd()).filter((l) => l.trim()).join("\n");
+const normalize = (text) =>
+  text
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim())
+    .join("\n");
 
 /** The review as one message: optional prefix, the worktree, then each comment by file and line. */
 export function formatReview(root, comments, prefix = "") {
-  const sorted = [...comments].sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start);
+  const sorted = [...comments].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start));
   const head = prefix.replace(/\r/g, "").trimEnd();
-  return [
-    ...(head ? [head] : []),
-    `Worktree: ${root}`,
-    ...sorted.map((c) => `${location(c)}\n${c.lines}\n${normalize(c.text)}`),
-  ].join("\n\n");
+  return [...(head ? [head] : []), `Worktree: ${root}`, ...sorted.map((c) => `${location(c)}\n${c.lines}\n${normalize(c.text)}`)].join(
+    "\n\n",
+  );
 }
 
 /** Index of the unified row a comment ends on, or -1 when its line is not in this diff. */
 export function rowOfComment(rows, c) {
-  return rows.findIndex((r) => r.kind !== "@" && r.kind !== "" && lineOf(r, c.side) === c.end &&
-    (c.side === "new" ? r.kind !== "-" : r.kind !== "+"));
+  return rows.findIndex(
+    (r) => r.kind !== "@" && r.kind !== "" && lineOf(r, c.side) === c.end && (c.side === "new" ? r.kind !== "-" : r.kind !== "+"),
+  );
 }
 
 /** Indexes of hunk headers, for next/previous change. */
 export function hunkStarts(rows) {
   const out = [];
-  rows.forEach((r, i) => { if (r.kind === "@") out.push(i); });
+  rows.forEach((r, i) => {
+    if (r.kind === "@") out.push(i);
+  });
   return out;
 }
 

@@ -11,9 +11,9 @@ type Entry = { path: string; change?: Change | null };
 type Folder = { dirs: Map<string, Folder>; files: { name: string; entry: Entry }[] };
 type Totals = { add: number; del: number; changed: boolean };
 type Row = Totals & { key: string; depth: number; name: string } & (
-  | { dir: string; open: boolean }
-  | { path: string; change: Change | null }
-);
+    | { dir: string; open: boolean }
+    | { path: string; change: Change | null }
+  );
 
 export function treeRows(entries: Entry[], open: (path: string, changed: boolean) => boolean): Row[] {
   const root: Folder = { dirs: new Map(), files: [] };
@@ -34,11 +34,20 @@ export function treeRows(entries: Entry[], open: (path: string, changed: boolean
   const sum = (node: Folder): Totals => {
     const cached = sums.get(node);
     if (cached) return cached;
-    let add = 0, del = 0, changed = false;
-    for (const d of node.dirs.values()) { const s = sum(d); add += s.add; del += s.del; changed ||= s.changed; }
+    let add = 0,
+      del = 0,
+      changed = false;
+    for (const d of node.dirs.values()) {
+      const s = sum(d);
+      add += s.add;
+      del += s.del;
+      changed ||= s.changed;
+    }
     for (const f of node.files) {
       if (!f.entry.change) continue;
-      add += f.entry.change.add; del += f.entry.change.del; changed = true;
+      add += f.entry.change.add;
+      del += f.entry.change.del;
+      changed = true;
     }
     const s = { add, del, changed };
     sums.set(node, s);
@@ -53,16 +62,27 @@ export function treeRows(entries: Entry[], open: (path: string, changed: boolean
         const first = child.dirs.entries().next();
         if (first.done) break;
         const [next, grand] = first.value;
-        name += "/" + next; path += "/" + next; child = grand;
+        name += "/" + next;
+        path += "/" + next;
+        child = grand;
       }
-      const s = sum(child), expanded = open(path, s.changed);
+      const s = sum(child),
+        expanded = open(path, s.changed);
       rows.push({ key: `d:${path}`, depth, name, dir: path, open: expanded, ...s });
       if (expanded) walk(child, path + "/", depth + 1);
     }
     for (const f of [...node.files].sort((a, b) => a.name.localeCompare(b.name))) {
       const c = f.entry.change;
-      rows.push({ key: `f:${f.entry.path}`, depth, name: f.name, path: f.entry.path, change: c ?? null,
-        add: c?.add ?? 0, del: c?.del ?? 0, changed: Boolean(c) });
+      rows.push({
+        key: `f:${f.entry.path}`,
+        depth,
+        name: f.name,
+        path: f.entry.path,
+        change: c ?? null,
+        add: c?.add ?? 0,
+        del: c?.del ?? 0,
+        changed: Boolean(c),
+      });
     }
   };
   walk(root, "", 0);
@@ -71,23 +91,28 @@ export function treeRows(entries: Entry[], open: (path: string, changed: boolean
 
 /** Directories that contain `path`, outermost first ("a", "a/b"). */
 export function parentsOf(path: string): string[] {
-  const parts = path.split("/").slice(0, -1), out = [];
+  const parts = path.split("/").slice(0, -1),
+    out = [];
   for (let i = 1; i <= parts.length; i++) out.push(parts.slice(0, i).join("/"));
   return out;
 }
 
 /** Subsequence fuzzy score of `query` in `text` (lower is better), or -1 when absent. */
 export function fuzzyScore(query: string, text: string): number {
-  const q = query.toLowerCase(), s = text.toLowerCase();
+  const q = query.toLowerCase(),
+    s = text.toLowerCase();
   if (!q) return 0;
   const direct = s.indexOf(q);
   if (direct >= 0) return direct + (s.lastIndexOf("/") < direct ? 0 : 10000);
-  let at = 0, gaps = 0, last = -1;
+  let at = 0,
+    gaps = 0,
+    last = -1;
   for (const ch of q) {
     const i = s.indexOf(ch, at);
     if (i < 0) return -1;
     if (last >= 0) gaps += i - last - 1;
-    last = i; at = i + 1;
+    last = i;
+    at = i + 1;
   }
   return 100000 + gaps;
 }

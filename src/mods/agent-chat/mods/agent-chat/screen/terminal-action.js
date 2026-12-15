@@ -3,26 +3,43 @@ import { detectFirstClassAgent, foregroundProgram } from "../agents/agent-detect
 import { requestControls, requestIdentity, requestMenu, requestMenuIdentity } from "./terminal-request.js";
 
 const changed = () => new Error("The terminal or prompt changed. Review the refreshed conversation and try again.");
-const clean = text => String(text ?? "").trim();
+const clean = (text) => String(text ?? "").trim();
 
 function pickerContent(picker) {
-  if (picker.kind) return JSON.stringify([picker.kind, picker.title, picker.total, picker.notice, picker.searchQuery,
-    picker.options.map(o => [o.ordinal, o.provider, o.text, o.current, o.description, o.group, o.available])]);
-  const options = new Map(picker.options.map(option => [option.lineIndex, option.text]));
-  return JSON.stringify([picker.title, picker.lines.map((line, i) => clean(options.get(i) ?? line)),
-    picker.options.map(option => clean(option.text))]);
+  if (picker.kind)
+    return JSON.stringify([
+      picker.kind,
+      picker.title,
+      picker.total,
+      picker.notice,
+      picker.searchQuery,
+      picker.options.map((o) => [o.ordinal, o.provider, o.text, o.current, o.description, o.group, o.available]),
+    ]);
+  const options = new Map(picker.options.map((option) => [option.lineIndex, option.text]));
+  return JSON.stringify([
+    picker.title,
+    picker.lines.map((line, i) => clean(options.get(i) ?? line)),
+    picker.options.map((option) => clean(option.text)),
+  ]);
 }
 
 function sameModelOption(left, right) {
-  return left && right && left.text === right.text && left.provider === right.provider &&
-    left.ordinal === right.ordinal && left.group === right.group;
+  return (
+    left &&
+    right &&
+    left.text === right.text &&
+    left.provider === right.provider &&
+    left.ordinal === right.ordinal &&
+    left.group === right.group
+  );
 }
 
 export function pickerPageSteps(picker, direction) {
   if (!["pi", "pi-choice"].includes(picker?.kind) || !["up", "down"].includes(direction)) return 0;
   const { position, total, selectedOptionIdx: cursor, options } = picker;
   if (!Number.isSafeInteger(position) || !Number.isSafeInteger(total) || !options?.[cursor]?.selected) return 0;
-  const first = position - cursor, last = first + options.length - 1;
+  const first = position - cursor,
+    last = first + options.length - 1;
   if (first < 1 || last > total) return 0;
   if (direction === "up") return first > 1 ? Math.min(options.length, position - 1) : 0;
   return last < total ? Math.min(options.length, total - position) : 0;
@@ -30,11 +47,16 @@ export function pickerPageSteps(picker, direction) {
 
 export function pickerRowAvailable(picker, index) {
   const option = picker?.options?.[index];
-  if (!option || option.available === false || !picker.options[picker.selectedOptionIdx]?.selected ||
-      picker.options.filter(row => row.selected).length !== 1) return false;
+  if (
+    !option ||
+    option.available === false ||
+    !picker.options[picker.selectedOptionIdx]?.selected ||
+    picker.options.filter((row) => row.selected).length !== 1
+  )
+    return false;
   // Generic selectors use the exact row position and grid. In a scrolling
   // catalog the same truncated model name may identify multiple options.
-  return !picker.kind || picker.options.filter(row => sameModelOption(option, row)).length === 1;
+  return !picker.kind || picker.options.filter((row) => sameModelOption(option, row)).length === 1;
 }
 
 export function isInfoPanel(picker) {
@@ -44,13 +66,20 @@ export function isInfoPanel(picker) {
 export function promptDismissKey(prompt, state) {
   if (!prompt) return null;
   if (prompt.picker && !prompt.approvalLines?.length) {
-    return (prompt.picker.selectedOptionIdx >= 0 || typeof prompt.picker.searchQuery === "string" || isInfoPanel(prompt.picker)) && prompt.picker.cancelLabel ? "escape" : null;
+    return (prompt.picker.selectedOptionIdx >= 0 || typeof prompt.picker.searchQuery === "string" || isInfoPanel(prompt.picker)) &&
+      prompt.picker.cancelLabel
+      ? "escape"
+      : null;
   }
-  if (!prompt.approvalKind || (state !== "blocked" && !["codex-decision", "pi-answer", "pi-input"].includes(prompt.approvalKind))) return null;
+  if (!prompt.approvalKind || (state !== "blocked" && !["codex-decision", "pi-answer", "pi-input"].includes(prompt.approvalKind)))
+    return null;
   // Esc can also reject a grant or interrupt a turn. Only the explicit
   // Cancel/Go back action may handle a keyboard dismissal of the chat card.
-  return requestControls(prompt.approvalKind, prompt.approvalLines ?? []).find(row =>
-    row.lineIndex == null && ["Cancel", "Go back"].includes(row.label))?.key ?? null;
+  return (
+    requestControls(prompt.approvalKind, prompt.approvalLines ?? []).find(
+      (row) => row.lineIndex == null && ["Cancel", "Go back"].includes(row.label),
+    )?.key ?? null
+  );
 }
 
 // Pi handles these in its editor before streaming input is routed to the
@@ -72,16 +101,27 @@ function actionArgs(request, action, state, fresh, agent) {
   if (!shown) throw changed();
   if (shown.picker && !shown.approvalLines?.length) {
     const picker = fresh.picker;
-    if (!picker || fresh.approvalLines?.length || pickerContent(shown.picker) !== pickerContent(picker) ||
-        shown.picker.confirmKey !== picker.confirmKey) throw changed();
+    if (
+      !picker ||
+      fresh.approvalLines?.length ||
+      pickerContent(shown.picker) !== pickerContent(picker) ||
+      shown.picker.confirmKey !== picker.confirmKey
+    )
+      throw changed();
     if (picker.kind === "sign-in" || picker.kind === "terminal-only") throw changed();
     if (isInfoPanel(picker) && (action.kind !== "key" || action.key !== "escape")) throw changed();
-    if (action.kind === "key" && action.key === "escape" && (!picker.cancelLabel || picker.cancelLabel !== shown.picker.cancelLabel)) throw changed();
+    if (action.kind === "key" && action.key === "escape" && (!picker.cancelLabel || picker.cancelLabel !== shown.picker.cancelLabel))
+      throw changed();
     if (action.kind === "key" && ["left", "right", "tab"].includes(action.key)) {
-      if (!["antigravity", "claude"].includes(picker.kind) || !picker.adjustment || picker.adjustment !== shown.picker.adjustment ||
-          (action.key === "tab" && !picker.multipleFields) ||
-          picker.selectedOptionIdx !== shown.picker.selectedOptionIdx ||
-          JSON.stringify(picker.details) !== JSON.stringify(shown.picker.details)) throw changed();
+      if (
+        !["antigravity", "claude"].includes(picker.kind) ||
+        !picker.adjustment ||
+        picker.adjustment !== shown.picker.adjustment ||
+        (action.key === "tab" && !picker.multipleFields) ||
+        picker.selectedOptionIdx !== shown.picker.selectedOptionIdx ||
+        JSON.stringify(picker.details) !== JSON.stringify(shown.picker.details)
+      )
+        throw changed();
       return ["keys", addr, action.key];
     }
     if (action.kind === "page") {
@@ -94,26 +134,38 @@ function actionArgs(request, action, state, fresh, agent) {
       if (!Number.isInteger(index) || !pickerRowAvailable(picker, index)) throw changed();
       if (picker.kind === "copilot-permissions") return ["keys", addr, String(picker.options[index].ordinal)];
       const delta = index - picker.selectedOptionIdx;
-      if (!delta && picker.kind !== "antigravity" && JSON.stringify(picker.details) !== JSON.stringify(shown.picker.details)) throw changed();
-      if (picker.kind === "antigravity") return delta ?
-        ["keys", addr, ...Array(Math.abs(delta)).fill(delta < 0 ? "up" : "down")] : null;
+      if (!delta && picker.kind !== "antigravity" && JSON.stringify(picker.details) !== JSON.stringify(shown.picker.details))
+        throw changed();
+      if (picker.kind === "antigravity") return delta ? ["keys", addr, ...Array(Math.abs(delta)).fill(delta < 0 ? "up" : "down")] : null;
       const horizontal = ["claude-effort", "antigravity-effort"].includes(picker.kind);
-      const move = horizontal ? (delta < 0 ? "left" : "right") : (delta < 0 ? "up" : "down");
+      const move = horizontal ? (delta < 0 ? "left" : "right") : delta < 0 ? "up" : "down";
       return ["keys", addr, ...Array(Math.abs(delta)).fill(move), picker.confirmKey || "enter"];
     }
-    if (action.kind !== "key" || !["up", "down", "enter", "escape"].includes(action.key) ||
-        (action.key === "enter" && (picker.selectedOptionIdx !== shown.picker.selectedOptionIdx ||
-          !pickerRowAvailable(picker, picker.selectedOptionIdx) || JSON.stringify(picker.details) !== JSON.stringify(shown.picker.details)))) throw changed();
+    if (
+      action.kind !== "key" ||
+      !["up", "down", "enter", "escape"].includes(action.key) ||
+      (action.key === "enter" &&
+        (picker.selectedOptionIdx !== shown.picker.selectedOptionIdx ||
+          !pickerRowAvailable(picker, picker.selectedOptionIdx) ||
+          JSON.stringify(picker.details) !== JSON.stringify(shown.picker.details)))
+    )
+      throw changed();
     return ["keys", addr, action.key === "enter" ? picker.confirmKey || "enter" : action.key];
   }
-  const native = ["opencode-permission", "codex-answer", "codex-question", "codex-decision", "pi-answer", "pi-input"].includes(fresh.approvalKind);
+  const native = ["opencode-permission", "codex-answer", "codex-question", "codex-decision", "pi-answer", "pi-input"].includes(
+    fresh.approvalKind,
+  );
   const id = requestIdentity(shown);
   if ((!native && state !== "blocked") || !id || id !== requestIdentity(fresh)) throw changed();
   if (action.kind === "reply" && ["unknown", "codex-answer", "pi-answer"].includes(fresh.approvalKind)) {
     return ["send", "--force", "--", addr, action.text];
   }
-  if (action.kind !== "key" || typeof action.key !== "string" ||
-      !requestControls(fresh.approvalKind, fresh.approvalLines).some(item => item.key === action.key)) throw changed();
+  if (
+    action.kind !== "key" ||
+    typeof action.key !== "string" ||
+    !requestControls(fresh.approvalKind, fresh.approvalLines).some((item) => item.key === action.key)
+  )
+    throw changed();
   // Some TUIs accept y/n immediately. Extra Enter would act on the following
   // screen. Line-buffered prompts have a separate, revalidated Enter action.
   return ["keys", addr, action.key];
@@ -126,11 +178,21 @@ function successful(result) {
 
 async function sendText(hc, args) {
   let result;
-  try { result = await hc(args); } catch { /* The connection can fail after the terminal received the text. */ }
+  try {
+    result = await hc(args);
+  } catch {
+    /* The connection can fail after the terminal received the text. */
+  }
   if (result?.code === 0) return result;
   let refusal;
-  try { refusal = JSON.parse(result?.stderr || result?.stdout).error; } catch { /* The bridge may supply plain text. */ }
-  if (["status_mismatch", "blocked", "finished", "not_found", "machine_unknown", "invalid_params", "usage", "config"].includes(refusal?.kind)) {
+  try {
+    refusal = JSON.parse(result?.stderr || result?.stdout).error;
+  } catch {
+    /* The bridge may supply plain text. */
+  }
+  if (
+    ["status_mismatch", "blocked", "finished", "not_found", "machine_unknown", "invalid_params", "usage", "config"].includes(refusal?.kind)
+  ) {
     return { ...result, stderr: [refusal.message, refusal.hint].filter(Boolean).join(". ") || refusal.kind };
   }
   const error = new Error("Herdr could not confirm delivery. Check the conversation before sending again.");
@@ -150,7 +212,11 @@ async function presentScreen(controls, address) {
   // The transcript includes history; only the present screen can authorize
   // a key. A closed picker may still be visible in the scrollback.
   const output = successful(await controls.hc(["read", "--json", "--lines", "0", address])) ?? "";
-  try { return JSON.parse(output).text ?? output; } catch { return output; }
+  try {
+    return JSON.parse(output).text ?? output;
+  } catch {
+    return output;
+  }
 }
 
 // `selected` resolves the view's exact split (including a local override).
@@ -160,8 +226,8 @@ async function presentScreen(controls, address) {
 export async function sendVerifiedAction(request, action, controls) {
   const { hc, selected, identify, pause } = controls;
   if (!request || !selected(request)) throw changed();
-  const openCodeStop = ["interrupt", "confirm-interrupt"].includes(action.kind) &&
-    (request.agentKey || identify(request.app)) === "opencode";
+  const openCodeStop =
+    ["interrupt", "confirm-interrupt"].includes(action.kind) && (request.agentKey || identify(request.app)) === "opencode";
   const needsPrompt = action.kind !== "interrupt" || openCodeStop || request.agentKey === "codex" || request.app === "codex";
   const [core, screen] = await Promise.all([
     coreSnapshot(controls, request.address),
@@ -171,15 +237,23 @@ export async function sendVerifiedAction(request, action, controls) {
   const foreground = core.foreground ?? { name: core.argv?.[0], argv: core.argv, pid: core.pid };
   const pid = foreground.pid ?? core.pid;
   const state = core.status?.state ?? null;
-  if (action.queued && (!core.status?.app ||
-      (!["idle", "done"].includes(state) && !(action.recoverFromError && state === "error")))) throw changed();
-  const command = String(foreground.name || foreground.argv?.[0] || "").split(/[\\/]/u).pop().replace(/\.exe$/i, "");
-  if (!pid || !request.pid || pid !== request.pid ||
-      (request.createdMs != null && core.created_ms !== request.createdMs) ||
-      (request.identity != null && core.identity !== request.identity) ||
-      (request.statusMs != null && core.status_ms != null && core.status_ms !== request.statusMs) ||
-      (request.turn != null && core.turn != null && request.turn !== core.turn) ||
-      /^(?:sh|bash|dash|ash|zsh|fish|ksh|tcsh|csh|pwsh|powershell|cmd|nu|nushell)$/i.test(command)) throw changed();
+  if (action.queued && (!core.status?.app || (!["idle", "done"].includes(state) && !(action.recoverFromError && state === "error"))))
+    throw changed();
+  const command = String(foreground.name || foreground.argv?.[0] || "")
+    .split(/[\\/]/u)
+    .pop()
+    .replace(/\.exe$/i, "");
+  if (
+    !pid ||
+    !request.pid ||
+    pid !== request.pid ||
+    (request.createdMs != null && core.created_ms !== request.createdMs) ||
+    (request.identity != null && core.identity !== request.identity) ||
+    (request.statusMs != null && core.status_ms != null && core.status_ms !== request.statusMs) ||
+    (request.turn != null && core.turn != null && request.turn !== core.turn) ||
+    /^(?:sh|bash|dash|ash|zsh|fish|ksh|tcsh|csh|pwsh|powershell|cmd|nu|nushell)$/i.test(command)
+  )
+    throw changed();
   const reported = core.status?.app;
   const expected = request.agentKey || identify(request.app);
   if (request.foregroundProgram && request.foregroundProgram !== foregroundProgram(foreground.name, foreground.argv)) throw changed();
@@ -187,13 +261,19 @@ export async function sendVerifiedAction(request, action, controls) {
   if (request.agentKey && foregroundAgent && foregroundAgent !== expected) throw changed();
   const sameProcess = identify(foreground.name, foreground.argv) === expected;
   const withoutReport = action.kind === "message" || request.prompt?.picker || request.prompt?.approvalKind;
-  const sameApp = reported ? identify(reported) === expected || (sameProcess && identify(reported) === identify(request.app)) :
-    withoutReport && sameProcess;
+  const sameApp = reported
+    ? identify(reported) === expected || (sameProcess && identify(reported) === identify(request.app))
+    : withoutReport && sameProcess;
   if (!request.app || !sameApp || (!core.foreground && !sameProcess)) throw changed();
   let fresh = null;
   if (screen != null) {
-    fresh = parseTerminalOutput(screen, { agentKey: expected, status: state, statusKind: core.status?.kind, expectPicker: request.expectPicker,
-      beforeReset: request.beforeReset }).meta;
+    fresh = parseTerminalOutput(screen, {
+      agentKey: expected,
+      status: state,
+      statusKind: core.status?.kind,
+      expectPicker: request.expectPicker,
+      beforeReset: request.beforeReset,
+    }).meta;
     if (expected === "codex" && (fresh.sideChat || request.prompt?.sideChat)) throw changed();
     if (expected === "grok" && action.kind === "message" && !fresh.rawClean.trim()) throw changed();
   }
@@ -223,8 +303,12 @@ export async function sendVerifiedAction(request, action, controls) {
     if (menu.selectedIndex < 0) throw changed();
     const identity = requestMenuIdentity(fresh, menu);
     if (action.kind === "request-option") {
-      if (!Number.isInteger(action.index) || requestIdentity(shown) !== requestIdentity(fresh) ||
-          !requestControls(kind, fresh.approvalLines).some(row => row.index === action.index)) throw changed();
+      if (
+        !Number.isInteger(action.index) ||
+        requestIdentity(shown) !== requestIdentity(fresh) ||
+        !requestControls(kind, fresh.approvalLines).some((row) => row.index === action.index)
+      )
+        throw changed();
       const delta = action.index - menu.selectedIndex;
       if (delta) {
         const option = menu.options[action.index];
@@ -236,10 +320,10 @@ export async function sendVerifiedAction(request, action, controls) {
       if (action.identity !== identity) throw changed();
       if (kind === "codex-question") {
         const previous = requestMenu(kind, shown.approvalLines);
-        const labels = new Map(previous?.options.map(row => [row.ordinal, row.label]));
-        if (menu.options.some(row => labels.has(row.ordinal) && labels.get(row.ordinal) !== row.label)) throw changed();
+        const labels = new Map(previous?.options.map((row) => [row.ordinal, row.label]));
+        if (menu.options.some((row) => labels.has(row.ordinal) && labels.get(row.ordinal) !== row.label)) throw changed();
       }
-      const target = menu.options.find(option => option.ordinal === action.option.ordinal);
+      const target = menu.options.find((option) => option.ordinal === action.option.ordinal);
       if (!target || target.label !== action.option.label || target.key !== action.option.key) throw changed();
       if (target !== menu.options[menu.selectedIndex]) {
         if (!pause || !action.retries) throw changed();
@@ -252,14 +336,30 @@ export async function sendVerifiedAction(request, action, controls) {
   if (action.kind === "confirm-option") {
     const picker = fresh?.picker;
     const shown = request.prompt?.picker;
-    if (!shown || !picker || picker.kind !== shown.kind || shown.title !== picker.title ||
-        shown.total !== picker.total || shown.searchQuery !== picker.searchQuery || fresh.approvalLines.length || !selected(request) ||
-        (picker.kind !== "codex" && shown.confirmKey !== picker.confirmKey) ||
-        ((!shown.kind || ["codex-choice", "claude-choice", "claude-effort", "antigravity-effort", "opencode-variant", "grok-effort", "pi-thinking"].includes(picker.kind)) && pickerContent(shown) !== pickerContent(picker))) throw changed();
+    if (
+      !shown ||
+      !picker ||
+      picker.kind !== shown.kind ||
+      shown.title !== picker.title ||
+      shown.total !== picker.total ||
+      shown.searchQuery !== picker.searchQuery ||
+      fresh.approvalLines.length ||
+      !selected(request) ||
+      (picker.kind !== "codex" && shown.confirmKey !== picker.confirmKey) ||
+      ((!shown.kind ||
+        ["codex-choice", "claude-choice", "claude-effort", "antigravity-effort", "opencode-variant", "grok-effort", "pi-thinking"].includes(
+          picker.kind,
+        )) &&
+        pickerContent(shown) !== pickerContent(picker))
+    )
+      throw changed();
     const selectedOption = picker.options[picker.selectedOptionIdx];
-    if (!pickerRowAvailable(picker, picker.selectedOptionIdx) || !sameModelOption(action.option, selectedOption) ||
-        (action.option.description ?? "") !== (selectedOption?.description ?? "") ||
-        (!shown.kind && action.option.lineIndex !== selectedOption.lineIndex)) {
+    if (
+      !pickerRowAvailable(picker, picker.selectedOptionIdx) ||
+      !sameModelOption(action.option, selectedOption) ||
+      (action.option.description ?? "") !== (selectedOption?.description ?? "") ||
+      (!shown.kind && action.option.lineIndex !== selectedOption.lineIndex)
+    ) {
       if (!pause || !action.retries) throw changed();
       await pause(90);
       return sendVerifiedAction(request, { ...action, retries: action.retries - 1 }, controls);
@@ -284,7 +384,11 @@ export async function sendVerifiedAction(request, action, controls) {
   const result = await controls.hc(args);
   if (args[0] === "interrupt" && result.code === 0 && result.stdout) {
     let outcome;
-    try { outcome = JSON.parse(result.stdout).outcome; } catch { /* Older Herdr cores return plain text. */ }
+    try {
+      outcome = JSON.parse(result.stdout).outcome;
+    } catch {
+      /* Older Herdr cores return plain text. */
+    }
     if (outcome === "still_working") throw new Error("The agent is still working. Open Terminal to check its interrupt shortcut.");
   }
   return result;

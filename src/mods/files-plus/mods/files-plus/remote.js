@@ -20,9 +20,11 @@ export async function fetchImage(path, on) {
 
 /** bat's colored output for the first `bytes` of a file, or null without bat. */
 export async function highlightFile(path, on, bytes) {
-  const r = await (nativeWindows(on)
-    ? exec("bat", [...BAT_ARGS, "--", path], { on, timeout: 20000 })
-    : exec("sh", ["-c", BAT_SH, "bat", path, String(bytes)], { on, timeout: 20000 })).catch(() => null);
+  const r = await (
+    nativeWindows(on)
+      ? exec("bat", [...BAT_ARGS, "--", path], { on, timeout: 20000 })
+      : exec("sh", ["-c", BAT_SH, "bat", path, String(bytes)], { on, timeout: 20000 })
+  ).catch(() => null);
   return r?.code === 0 ? r.stdout : null;
 }
 
@@ -55,15 +57,19 @@ function install(on) {
     const task = (async () => {
       const part = `inspect-${KEY}-${Date.now()}-${Math.random().toString(36).slice(2)}.part`;
       for (let i = 0; i < INSPECT_PY.length; i += CHUNK) {
-        const first = i === 0, last = i + CHUNK >= INSPECT_PY.length;
-        const script = `d=${DIR}${first ? ' && mkdir -p "$d" && : > "$d/$1"' : ""} && printf '%s' "$2" >> "$d/$1"` +
+        const first = i === 0,
+          last = i + CHUNK >= INSPECT_PY.length;
+        const script =
+          `d=${DIR}${first ? ' && mkdir -p "$d" && : > "$d/$1"' : ""} && printf '%s' "$2" >> "$d/$1"` +
           (last ? ` && mv -f "$d/$1" "$d/inspect-${KEY}.py"` : "");
         const r = await exec("sh", ["-c", script, "install", part, INSPECT_PY.slice(i, i + CHUNK)], { on, timeout: 15000 });
         if (r.code !== 0) throw new Error((r.stderr || "Cannot install the preview helper").trim());
       }
     })();
     installs.set(on, task);
-    task.catch(() => { if (installs.get(on) === task) installs.delete(on); });
+    task.catch(() => {
+      if (installs.get(on) === task) installs.delete(on);
+    });
   }
   return installs.get(on);
 }
@@ -72,9 +78,16 @@ function install(on) {
 export async function inspectFile(path, hint, on) {
   let r;
   if (nativeWindows(on)) {
-    for (const [bin, args] of [["py", ["-3"]], ["python", []]]) {
-      try { r = await exec(bin, [...args, "-I", "-B", "-X", "utf8", "-c", INSPECT_PY, path, hint], { timeout: 30000 }); break; }
-      catch { r = null; }
+    for (const [bin, args] of [
+      ["py", ["-3"]],
+      ["python", []],
+    ]) {
+      try {
+        r = await exec(bin, [...args, "-I", "-B", "-X", "utf8", "-c", INSPECT_PY, path, hint], { timeout: 30000 });
+        break;
+      } catch {
+        r = null;
+      }
     }
     if (!r) throw new Error("Python 3 is needed for this preview");
   } else {

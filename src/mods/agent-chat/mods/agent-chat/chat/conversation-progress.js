@@ -1,9 +1,24 @@
 const states = {
-  working: "Running", running: "Running", active: "Active", in_progress: "Running",
-  complete: "Done", completed: "Done", done: "Done", failed: "Failed", partial: "Partial",
-  blocked: "Blocked", budget_limited: "Budget limit", paused: "Paused", stopped: "Stopped",
-  rejected: "Rejected", queued: "Queued", pending: "Pending", skipped: "Skipped",
-  idle: "Idle", closed: "Closed", open: "Open",
+  working: "Running",
+  running: "Running",
+  active: "Active",
+  in_progress: "Running",
+  complete: "Done",
+  completed: "Done",
+  done: "Done",
+  failed: "Failed",
+  partial: "Partial",
+  blocked: "Blocked",
+  budget_limited: "Budget limit",
+  paused: "Paused",
+  stopped: "Stopped",
+  rejected: "Rejected",
+  queued: "Queued",
+  pending: "Pending",
+  skipped: "Skipped",
+  idle: "Idle",
+  closed: "Closed",
+  open: "Open",
 };
 
 function stateLabel(state) {
@@ -27,24 +42,30 @@ export function conversationProgress(active, entry, terminals) {
     groups.push({ id: "goal", title: "Goal", summary: status, detail: goal.current || goal.objective, rows });
   }
 
-  const children = terminals.filter(term => term.parent === active.address && (term.program?.agent || term.report?.app));
-  const members = [...(entry?.progress?.members ?? []), ...(entry?.syncMembers ?? []),
-    ...children.map(term => ({
+  const children = terminals.filter((term) => term.parent === active.address && (term.program?.agent || term.report?.app));
+  const members = [
+    ...(entry?.progress?.members ?? []),
+    ...(entry?.syncMembers ?? []),
+    ...children.map((term) => ({
       name: term.name || term.title || term.program?.name || term.address,
-      status: term.status, detail: term.address,
-    }))];
+      status: term.status,
+      detail: term.address,
+    })),
+  ];
   if (members.length) {
     const counts = new Map();
-    const rows = members.map(m => {
+    const rows = members.map((m) => {
       const status = stateLabel(m.status);
       counts.set(status, (counts.get(status) ?? 0) + 1);
       return { name: m.name, status, detail: m.detail };
     });
     const order = ["Running", "Active", "Blocked", "Failed", "Queued", "Paused"];
-    const rank = state => order.includes(state) ? order.indexOf(state) : order.length;
+    const rank = (state) => (order.includes(state) ? order.indexOf(state) : order.length);
     rows.sort((a, b) => rank(a.status) - rank(b.status));
-    const summary = [...counts].sort(([a], [b]) => rank(a) - rank(b))
-      .map(([status, count]) => count + " " + status.toLowerCase()).join(" · ");
+    const summary = [...counts]
+      .sort(([a], [b]) => rank(a) - rank(b))
+      .map(([status, count]) => count + " " + status.toLowerCase())
+      .join(" · ");
     groups.push({ id: "subagents", title: "Subagents", summary, detail: "", rows });
   }
   return groups;

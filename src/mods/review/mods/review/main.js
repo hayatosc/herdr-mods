@@ -1,18 +1,55 @@
 import { View, div, image, svg } from "gpui-kit";
 import {
-  v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, InputState, Input, TextareaState, Textarea, TextView, Popover,
+  v_flex,
+  h_flex,
+  Scrollbar,
+  v_virtual_list,
+  VirtualListScrollHandle,
+  ScrollHandle,
+  InputState,
+  Input,
+  TextareaState,
+  Textarea,
+  TextView,
+  Popover,
 } from "gpui-base";
 import {
-  agents, checking, focused, hc, nextCommand, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder, window,
+  agents,
+  checking,
+  focused,
+  hc,
+  nextCommand,
+  panes,
+  props,
+  run,
+  setShared,
+  settings,
+  shared,
+  spaces,
+  theme,
+  watchFolder,
+  window,
 } from "herdr";
 import {
-  EMPTY_TREE, anchorFor, diffRows, displayColumns, foldStatuses, formatReview, hunkStarts, lineOf, location,
-  rowOfComment, splitRows, within, worktreeChange, wrapPoints,
+  EMPTY_TREE,
+  anchorFor,
+  diffRows,
+  displayColumns,
+  foldStatuses,
+  formatReview,
+  hunkStarts,
+  lineOf,
+  location,
+  rowOfComment,
+  splitRows,
+  within,
+  worktreeChange,
+  wrapPoints,
 } from "./diff.js";
 import { languageOf, sliceSpans, tokenize } from "./highlight.js";
 import { checksSummary, commitRange, templateArgv } from "./parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.ts";
-import {ago,contentRows} from './content.ts';
+import { ago, contentRows } from "./content.ts";
 import { Repo } from "./git.js";
 import { iconFor } from "./icons.js";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
@@ -36,39 +73,127 @@ const NAV_ROW = HEIGHT.row;
 // Keystrokes (or, without modifiers, the typed character) → command names. The same names
 // arrive as `review.<command>` from keys.json and the palette.
 const KEYS = {
-  j: "down", down: "down", k: "up", up: "up", "shift-j": "extend-down", "shift-down": "extend-down",
-  "shift-k": "extend-up", "shift-up": "extend-up", pagedown: "page-down", pageup: "page-up",
-  "ctrl-d": "half-down", "ctrl-u": "half-up", left: "left", right: "right", h: "left", l: "comments",
-  "]": "next-hunk", "[": "prev-hunk", f: "next-file", "shift-f": "prev-file", tab: "switch-pane",
-  u: "scope-uncommitted", b: "scope-branch", t: "scope-turn", g: "scope-commits",
-  "shift-b": "pick-base", "shift-g": "pick-commits", "shift-w": "pick-worktree",
-  1: "tab-changes", 2: "tab-files", 3: "tab-pr", w: "wrap", m: "rendered", "|": "split", x: "full",
-  p: "nav-position", z: "nav-hide", "<": "nav-grow", ">": "nav-shrink",
-  v: "select", c: "comment", enter: "comment", e: "edit", d: "delete", n: "next-comment", "shift-n": "prev-comment",
-  "/": "search", "ctrl-f": "find", ":": "goto", "?": "keys", ",": "settings",
-  s: "send", "shift-s": "send-to", y: "copy", "shift-y": "copy", o: "open-pr", r: "refresh", escape: "escape",
+  j: "down",
+  down: "down",
+  k: "up",
+  up: "up",
+  "shift-j": "extend-down",
+  "shift-down": "extend-down",
+  "shift-k": "extend-up",
+  "shift-up": "extend-up",
+  pagedown: "page-down",
+  pageup: "page-up",
+  "ctrl-d": "half-down",
+  "ctrl-u": "half-up",
+  left: "left",
+  right: "right",
+  h: "left",
+  l: "comments",
+  "]": "next-hunk",
+  "[": "prev-hunk",
+  f: "next-file",
+  "shift-f": "prev-file",
+  tab: "switch-pane",
+  u: "scope-uncommitted",
+  b: "scope-branch",
+  t: "scope-turn",
+  g: "scope-commits",
+  "shift-b": "pick-base",
+  "shift-g": "pick-commits",
+  "shift-w": "pick-worktree",
+  1: "tab-changes",
+  2: "tab-files",
+  3: "tab-pr",
+  w: "wrap",
+  m: "rendered",
+  "|": "split",
+  x: "full",
+  p: "nav-position",
+  z: "nav-hide",
+  "<": "nav-grow",
+  ">": "nav-shrink",
+  v: "select",
+  c: "comment",
+  enter: "comment",
+  e: "edit",
+  d: "delete",
+  n: "next-comment",
+  "shift-n": "prev-comment",
+  "/": "search",
+  "ctrl-f": "find",
+  ":": "goto",
+  "?": "keys",
+  ",": "settings",
+  s: "send",
+  "shift-s": "send-to",
+  y: "copy",
+  "shift-y": "copy",
+  o: "open-pr",
+  r: "refresh",
+  escape: "escape",
 };
 
 const HELP = [
-  ["Getting around", [
-    ["1 2 3", "Tab: Changes / All files / PR"], ["u b t g", "Scope: uncommitted / branch / last turn / commits"],
-    ["B", "Pick the base branch"], ["G", "Pick commits (shift-click for a range)"], ["W", "Switch worktree"],
-    ["j k ↑ ↓", "Move"], ["] [", "Next / previous change"], ["f F", "Next / previous file"],
-    ["PageUp PageDown", "Page"], ["Ctrl+U Ctrl+D", "Half page"], ["Tab", "Switch between files and diff"],
-    ["← →", "Collapse / expand in the file list; old / new side in split view"],
-    ["/", "Search files and code"], ["Ctrl+F", "Find in file"], [":", "Go to line (:0 first, :$ last)"],
-    ["w", "Wrap lines"], ["m", "Rendered / source markdown"], ["|", "Unified / split diff"], ["x", "Whole file / hunks"],
-    ["p", "Move the file list"], ["z", "Hide / show the file list"], ["< >", "Widen / narrow the file list"],
-    ["r", "Refresh"], [",", "Settings: review prefix, editor"], ["?", "All keys"],
-  ]],
-  ["Reviewing", [
-    ["click, drag", "Select lines (shift-click extends)"], ["v", "Select lines with j / k"], ["c Enter", "Comment"],
-    ["e", "Edit the comment, or open the file in your editor"], ["d", "Delete comment"], ["n N", "Next / previous comment"],
-    ["l", "List comments"], ["s", "Send comments to the agent"], ["S", "Pick the agent, then send"], ["y Y", "Copy comments"],
-    ["Esc", "Clear selection, close"],
-  ]],
-  ["Comment box", [["Ctrl+Enter", "Save"], ["Esc", "Cancel"]]],
-  ["PR tab", [["o", "Open in browser"], ["r", "Refresh"]]],
+  [
+    "Getting around",
+    [
+      ["1 2 3", "Tab: Changes / All files / PR"],
+      ["u b t g", "Scope: uncommitted / branch / last turn / commits"],
+      ["B", "Pick the base branch"],
+      ["G", "Pick commits (shift-click for a range)"],
+      ["W", "Switch worktree"],
+      ["j k ↑ ↓", "Move"],
+      ["] [", "Next / previous change"],
+      ["f F", "Next / previous file"],
+      ["PageUp PageDown", "Page"],
+      ["Ctrl+U Ctrl+D", "Half page"],
+      ["Tab", "Switch between files and diff"],
+      ["← →", "Collapse / expand in the file list; old / new side in split view"],
+      ["/", "Search files and code"],
+      ["Ctrl+F", "Find in file"],
+      [":", "Go to line (:0 first, :$ last)"],
+      ["w", "Wrap lines"],
+      ["m", "Rendered / source markdown"],
+      ["|", "Unified / split diff"],
+      ["x", "Whole file / hunks"],
+      ["p", "Move the file list"],
+      ["z", "Hide / show the file list"],
+      ["< >", "Widen / narrow the file list"],
+      ["r", "Refresh"],
+      [",", "Settings: review prefix, editor"],
+      ["?", "All keys"],
+    ],
+  ],
+  [
+    "Reviewing",
+    [
+      ["click, drag", "Select lines (shift-click extends)"],
+      ["v", "Select lines with j / k"],
+      ["c Enter", "Comment"],
+      ["e", "Edit the comment, or open the file in your editor"],
+      ["d", "Delete comment"],
+      ["n N", "Next / previous comment"],
+      ["l", "List comments"],
+      ["s", "Send comments to the agent"],
+      ["S", "Pick the agent, then send"],
+      ["y Y", "Copy comments"],
+      ["Esc", "Clear selection, close"],
+    ],
+  ],
+  [
+    "Comment box",
+    [
+      ["Ctrl+Enter", "Save"],
+      ["Esc", "Cancel"],
+    ],
+  ],
+  [
+    "PR tab",
+    [
+      ["o", "Open in browser"],
+      ["r", "Refresh"],
+    ],
+  ],
 ];
 
 // A mod pane has no folder of its own, so Files panels (files-plus) read the one it shows
@@ -80,7 +205,9 @@ const OPEN_KEY = "review.open";
 // Shared state, not localStorage: localStorage is per props, and a dialog's props change each time.
 const STATE = "review.state";
 const store = {
-  get(key, fallback) { return shared(STATE)?.[key] ?? fallback; },
+  get(key, fallback) {
+    return shared(STATE)?.[key] ?? fallback;
+  },
   set(key, value) {
     const next = { ...(shared(STATE) ?? {}) };
     if (value === null || value === "" || (Array.isArray(value) && !value.length)) delete next[key];
@@ -92,7 +219,7 @@ const store = {
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const agentLabel = (a) => a.pane_name || a.program?.name || a.title || a.address;
 const isMarkdown = (path) => /\.(md|markdown|mdx)$/i.test(path ?? "");
-const byPlace = (a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start;
+const byPlace = (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start);
 
 export default class Review extends View {
   init(_props, cx) {
@@ -117,7 +244,10 @@ export default class Review extends View {
     this.pickerInput = this.text(InputState.new({ placeholder: "Filter" }), "picker");
     this.pickerInput.on("change", (_e, cx) => this.filterPicker(cx));
     this.pickerInput.on("submit", (e, cx) => this.pickSelected(e.shift, cx));
-    this.prefixInput = this.text(TextareaState.new({ placeholder: "Text above every review, e.g. Fix each comment, then run the tests.", rows: 3 }), "prefix");
+    this.prefixInput = this.text(
+      TextareaState.new({ placeholder: "Text above every review, e.g. Fix each comment, then run the tests.", rows: 3 }),
+      "prefix",
+    );
     this.prefixInput.on("blur", () => store.set("review.prefix", this.prefixInput.value().trim()));
     this.editorInput = this.text(InputState.new({ placeholder: "e.g. code -g {file}:{line} (empty: $VISUAL / $EDITOR)" }), "editor");
     this.editorInput.on("blur", () => store.set("review.editor", this.editorInput.value().trim()));
@@ -127,22 +257,52 @@ export default class Review extends View {
     this.split = store.get("review.split", false);
     this.wrap = store.get("review.wrap", false);
     this.nav = { hidden: false, width: 280, position: "left", ...store.get("review.nav", {}) };
-    this.full = false; this.rendered = store.get("review.rendered", false);
-    this.override = null; this.commitPick = null;
-    this.repo = null; this.branch = ""; this.baseLabel = "";
-    this.files = []; this.all = null; this.dirs = { changes: new Map(), files: new Map() };
-    this.open = null; this.rows = []; this.pairs = []; this.pairOf = []; this.markdown = null;
-    this.cursor = -1; this.anchor = -1; this.selecting = false; this.side = "new";
-    this.area = "diff"; this.navCursor = 0;
-    this.comments = []; this.composing = null; this.showComments = false;
-    this.find = null; this.goto = false; this.picker = null; this.overlay = null; this.openMenu = null;
-    this.target = null; this.sending = false; this.pane = null;
-    this.pendingOpen = props()?.file ?? null; this.openHandled = null;
+    this.full = false;
+    this.rendered = store.get("review.rendered", false);
+    this.override = null;
+    this.commitPick = null;
+    this.repo = null;
+    this.branch = "";
+    this.baseLabel = "";
+    this.files = [];
+    this.all = null;
+    this.dirs = { changes: new Map(), files: new Map() };
+    this.open = null;
+    this.rows = [];
+    this.pairs = [];
+    this.pairOf = [];
+    this.markdown = null;
+    this.cursor = -1;
+    this.anchor = -1;
+    this.selecting = false;
+    this.side = "new";
+    this.area = "diff";
+    this.navCursor = 0;
+    this.comments = [];
+    this.composing = null;
+    this.showComments = false;
+    this.find = null;
+    this.goto = false;
+    this.picker = null;
+    this.overlay = null;
+    this.openMenu = null;
+    this.target = null;
+    this.sending = false;
+    this.pane = null;
+    this.pendingOpen = props()?.file ?? null;
+    this.openHandled = null;
     this.pr = null;
-    this.note = null; this.error = null; this.message = null; this.fileNote = null;
-    this.size = { width: 0, height: 0 }; this.diffWidth = 600;
+    this.note = null;
+    this.error = null;
+    this.message = null;
+    this.fileNote = null;
+    this.size = { width: 0, height: 0 };
+    this.diffWidth = 600;
     this.loaded = {};
-    this.dirtyAt = 0; this.pollAt = 0; this.turnState = null; this.resting = null;
+    this.dirtyAt = 0;
+    this.pollAt = 0;
+    this.turnState = null;
+    this.resting = null;
 
     if (checking()) return;
     cx.timer.every(1000, (cx) => this.tick(cx));
@@ -159,13 +319,20 @@ export default class Review extends View {
 
   // Every text field reports focus, so keys typed into one never reach the review's own keys.
   text(state, name) {
-    state.on("focus", (_e, cx) => { this.typing = name; cx.notify(); });
-    state.on("blur", (_e, cx) => { if (this.typing === name) this.typing = null; cx.notify(); });
+    state.on("focus", (_e, cx) => {
+      this.typing = name;
+      cx.notify();
+    });
+    state.on("blur", (_e, cx) => {
+      if (this.typing === name) this.typing = null;
+      cx.notify();
+    });
     return state;
   }
 
   async close() {
-    this.watch?.pending?.cancel(); this.watch = null;
+    this.watch?.pending?.cancel();
+    this.watch = null;
     if (this.pane) this.publishFolder(null);
   }
 
@@ -175,7 +342,7 @@ export default class Review extends View {
     if (props()?.overlay) return;
     const mine = panes().filter((p) => p.mod === "review");
     const f = focused();
-    const focusedMine = (this.handle.is_focused() || this.typing) ? mine.find((p) => p.pane === f?.pane) : null;
+    const focusedMine = this.handle.is_focused() || this.typing ? mine.find((p) => p.pane === f?.pane) : null;
     const pane = focusedMine?.pane ?? (!this.pane && mine.length === 1 ? mine[0].pane : null);
     if (!pane || pane === this.pane) return;
     this.pane = pane;
@@ -234,15 +401,27 @@ export default class Review extends View {
     return { tab: own?.tab ?? null, space: space?.id ?? null };
   }
 
-  storeKey(kind) { return `review.${kind}:${this.repo.on ?? ""}:${this.repo.root}`; }
+  storeKey(kind) {
+    return `review.${kind}:${this.repo.on ?? ""}:${this.repo.root}`;
+  }
 
   setRepo(repo, cx) {
-    this.watch?.pending?.cancel(); this.watch = null;
+    this.watch?.pending?.cancel();
+    this.watch = null;
     this.repo = repo;
-    this.files = []; this.all = null; this.open = null; this.setRows([]); this.markdown = null;
+    this.files = [];
+    this.all = null;
+    this.open = null;
+    this.setRows([]);
+    this.markdown = null;
     this.dirs = { changes: new Map(), files: new Map() };
-    this.loaded = {}; this.pr = null; this.commitPick = null;
-    this.composing = null; this.turnState = null; this.resting = null; this.find = null;
+    this.loaded = {};
+    this.pr = null;
+    this.commitPick = null;
+    this.composing = null;
+    this.turnState = null;
+    this.resting = null;
+    this.find = null;
     this.comments = repo ? store.get(this.storeKey("comments"), []) : [];
     this.target = repo ? store.get(this.storeKey("target"), null) : null;
     this.nextId = Math.max(0, ...this.comments.map((c) => c.id)) + 1;
@@ -260,7 +439,10 @@ export default class Review extends View {
           const paths = await watch.pending;
           if (this.watch !== watch) return;
           watch.seen = true;
-          if (paths.some((p) => worktreeChange(repo.root, p))) { this.dirtyAt = Date.now(); this.tick(cx); }
+          if (paths.some((p) => worktreeChange(repo.root, p))) {
+            this.dirtyAt = Date.now();
+            this.tick(cx);
+          }
         }
       } catch {
         if (this.watch === watch) this.watch = null;
@@ -278,8 +460,15 @@ export default class Review extends View {
   }
 
   load(cx, force = false) {
-    if (this.loading) { this.again = true; this.againForce ||= force; return; }
-    this.loading = true; this.again = false; this.againForce = false; this.dirtyAt = 0;
+    if (this.loading) {
+      this.again = true;
+      this.againForce ||= force;
+      return;
+    }
+    this.loading = true;
+    this.again = false;
+    this.againForce = false;
+    this.dirtyAt = 0;
     // A watch can start and never fire (WSL paths seen from Windows), so only one that has
     // delivered stretches the poll; while an agent works, poll fast so its edits show up.
     this.pollAt = Date.now() + (this.watch?.seen ? POLL_MS * 3 : this.turnState === "working" ? BUSY_POLL_MS : POLL_MS);
@@ -287,9 +476,17 @@ export default class Review extends View {
     this.whereKey = JSON.stringify(loc);
     cx.spawn(async (cx) => {
       try {
-        if (!loc.cwd) { if (this.repo) this.setRepo(null, cx); this.error = "No folder: open a terminal in this space"; return; }
+        if (!loc.cwd) {
+          if (this.repo) this.setRepo(null, cx);
+          this.error = "No folder: open a terminal in this space";
+          return;
+        }
         const found = await Repo.open(loc.cwd, loc.on);
-        if (!found) { if (this.repo) this.setRepo(null, cx); this.error = `Not a git repository: ${loc.cwd}`; return; }
+        if (!found) {
+          if (this.repo) this.setRepo(null, cx);
+          this.error = `Not a git repository: ${loc.cwd}`;
+          return;
+        }
         if (found.root !== this.repo?.root || found.on !== this.repo?.on) this.setRepo(found, cx);
         const repo = this.repo;
         this.error = null;
@@ -329,25 +526,31 @@ export default class Review extends View {
   // The open file stays if the tab lists it, else the first file there.
   keepOpen() {
     if (this.tab === "pr") return;
-    const list = this.tab === "files" ? this.all?.files ?? [] : this.files.map((f) => f.path);
+    const list = this.tab === "files" ? (this.all?.files ?? []) : this.files.map((f) => f.path);
     if (this.open && list.includes(this.open)) return;
     if (this.tab === "files" && this.open && this.all && !this.all.files.includes(this.open)) this.open = null;
     if (this.tab === "changes") this.open = this.navRows().find((r) => r.path)?.path ?? list[0] ?? null;
   }
 
-  wantsMarkdown() { return this.rendered && isMarkdown(this.open) && this.tab !== "pr"; }
+  wantsMarkdown() {
+    return this.rendered && isMarkdown(this.open) && this.tab !== "pr";
+  }
 
   /** What the scope compares: { base, tree } or null with a message. */
   async rangeFor(repo, worktree) {
-    this.message = null; this.baseLabel = "";
+    this.message = null;
+    this.baseLabel = "";
     if (this.scope === "uncommitted") {
       const head = await repo.head();
       this.baseLabel = head ? "HEAD" : "empty tree";
       return { base: head ?? EMPTY_TREE, tree: worktree };
     }
     if (this.scope === "branch") {
-      const ref = props()?.base ?? store.get(this.storeKey("base"), null) ?? await repo.defaultBase();
-      if (!ref) { this.message = "No base branch found. Press B to pick one."; return null; }
+      const ref = props()?.base ?? store.get(this.storeKey("base"), null) ?? (await repo.defaultBase());
+      if (!ref) {
+        this.message = "No base branch found. Press B to pick one.";
+        return null;
+      }
       this.baseLabel = ref;
       if (!(await repo.head())) return { base: EMPTY_TREE, tree: worktree };
       return { base: await repo.mergeBase(ref), tree: worktree };
@@ -355,11 +558,17 @@ export default class Review extends View {
     if (this.scope === "commits") {
       if (!this.commitPick) {
         const [last] = await repo.log(1);
-        if (!last) { this.message = "No commits yet."; return null; }
+        if (!last) {
+          this.message = "No commits yet.";
+          return null;
+        }
         this.commitPick = { log: [last], from: last.hash, to: last.hash };
       }
       const r = commitRange(this.commitPick.log, this.commitPick.from, this.commitPick.to);
-      if (!r) { this.message = "Pick commits with G."; return null; }
+      if (!r) {
+        this.message = "Pick commits with G.";
+        return null;
+      }
       this.baseLabel = r.label;
       return { base: await repo.parentOf(r.older), tree: r.tip };
     }
@@ -375,7 +584,11 @@ export default class Review extends View {
   async loadFile(repo, range) {
     this.markdown = null;
     const path = this.open;
-    if (!path || this.tab === "pr") { this.fileNote = null; this.setRows([]); return; }
+    if (!path || this.tab === "pr") {
+      this.fileNote = null;
+      this.setRows([]);
+      return;
+    }
     if (this.wantsMarkdown()) {
       const text = await repo.readFile(path);
       if (repo === this.repo && this.open === path) this.markdown = text ?? "_This file can't be read (missing, binary or over 1 MiB)._";
@@ -383,15 +596,31 @@ export default class Review extends View {
     if (this.tab === "files") {
       const text = await repo.readFile(path);
       if (repo !== this.repo || this.open !== path) return;
-      if (text === null) { this.setRows([]); this.fileNote = "Can't show this file: missing, unreadable or over 1 MiB"; return; }
-      if (text.includes("\0")) { this.setRows([]); this.fileNote = "Binary file"; return; }
+      if (text === null) {
+        this.setRows([]);
+        this.fileNote = "Can't show this file: missing, unreadable or over 1 MiB";
+        return;
+      }
+      if (text.includes("\0")) {
+        this.setRows([]);
+        this.fileNote = "Binary file";
+        return;
+      }
       this.setRows(contentRows(text), this.loaded.file?.open === path && this.loaded.file?.tab === "files");
       this.fileNote = text ? null : "Empty file";
       return;
     }
     const file = this.files.find((f) => f.path === path);
-    if (!file || !range) { this.fileNote = null; this.setRows([]); return; }
-    if (file.binary) { this.setRows([]); this.fileNote = "Binary file · no text diff"; return; }
+    if (!file || !range) {
+      this.fileNote = null;
+      this.setRows([]);
+      return;
+    }
+    if (file.binary) {
+      this.setRows([]);
+      this.fileNote = "Binary file · no text diff";
+      return;
+    }
     const text = await repo.fileDiff(range.base, range.tree, path, this.full);
     if (repo !== this.repo || this.open !== path) return;
     this.setRows(diffRows(text), this.loaded.file?.open === path && this.loaded.file?.tab === "changes");
@@ -399,17 +628,22 @@ export default class Review extends View {
   }
 
   setRows(rows, keepCursor = false) {
-    rows.forEach((r, i) => { r.index = i; });
+    rows.forEach((r, i) => {
+      r.index = i;
+    });
     this.rows = rows;
     this.pairs = splitRows(rows);
     this.pairOf = [];
-    this.pairs.forEach((p, i) => { for (const r of [p.left, p.right, p.hunk]) if (r) this.pairOf[r.index] = i; });
+    this.pairs.forEach((p, i) => {
+      for (const r of [p.left, p.right, p.hunk]) if (r) this.pairOf[r.index] = i;
+    });
     this.numberChars = Math.max(3, ...rows.map((r) => String(Math.max(r.old ?? 0, r.new ?? 0)).length));
     this.longest = Math.max(0, ...rows.map((r) => displayColumns(r.text)));
     if (!keepCursor || this.cursor >= rows.length) {
       const change = rows.findIndex((r) => r.kind === "+" || r.kind === "-");
       this.cursor = change >= 0 ? change : rows.findIndex((r) => r.kind === " ");
-      this.anchor = -1; this.selecting = false;
+      this.anchor = -1;
+      this.selecting = false;
     }
     if (this.find) this.updateFind(null);
   }
@@ -439,7 +673,10 @@ export default class Review extends View {
     // baseline is the last snapshot taken while every agent rested, when there is one.
     const base = this.resting?.root === repo.root ? this.resting.tree : null;
     this.resting = null;
-    if (base) { this.recordTurn(repo, base, cx); return; }
+    if (base) {
+      this.recordTurn(repo, base, cx);
+      return;
+    }
     cx.spawn(async (cx) => {
       try {
         const tree = await repo.snapshot();
@@ -469,10 +706,14 @@ export default class Review extends View {
 
   setTab(tab, cx) {
     if (tab === this.tab) return;
-    this.tab = tab; this.composing = null; this.showComments = false; this.find = null;
+    this.tab = tab;
+    this.composing = null;
+    this.showComments = false;
+    this.find = null;
     this.area = tab === "pr" ? "diff" : this.area;
     if (tab === "files" && this.open) this.expandTo(this.open);
-    this.setRows([]); this.fileNote = null;
+    this.setRows([]);
+    this.fileNote = null;
     this.load(cx);
     cx.notify();
   }
@@ -480,7 +721,8 @@ export default class Review extends View {
   setScope(scope, cx) {
     if (this.tab !== "changes") this.tab = "changes";
     if (scope === this.scope && scope !== "commits") return;
-    this.scope = scope; store.set("review.scope", scope);
+    this.scope = scope;
+    store.set("review.scope", scope);
     this.loaded = {};
     this.load(cx, true);
     cx.notify();
@@ -494,9 +736,12 @@ export default class Review extends View {
       cx.notify();
       return;
     }
-    this.open = path; this.composing = null; this.showComments = false;
+    this.open = path;
+    this.composing = null;
+    this.showComments = false;
     this.expandTo(path);
-    this.setRows([]); this.fileNote = null;
+    this.setRows([]);
+    this.fileNote = null;
     this.load(cx);
     cx.notify();
   }
@@ -506,7 +751,8 @@ export default class Review extends View {
     const changed = this.files.some((f) => f.path === path);
     if (this.tab === "pr" || (this.tab === "changes" && !changed)) {
       this.tab = changed ? "changes" : "files";
-      this.showComments = false; this.find = null;
+      this.showComments = false;
+      this.find = null;
     }
     this.open = null;
     this.pickFile(path, cx, line);
@@ -526,7 +772,10 @@ export default class Review extends View {
       return treeRows(entries, (d) => dirs.get(d) ?? false);
     }
     const dirs = this.dirs.changes;
-    return treeRows(this.files.map((f) => ({ path: f.path, change: f })), (d) => dirs.get(d) ?? true);
+    return treeRows(
+      this.files.map((f) => ({ path: f.path, change: f })),
+      (d) => dirs.get(d) ?? true,
+    );
   }
 
   toggleDir(path, cx, value = null) {
@@ -555,11 +804,15 @@ export default class Review extends View {
   }
 
   navSide(open, cx) {
-    const rows = this.navRows(), row = rows[this.navCursor];
+    const rows = this.navRows(),
+      row = rows[this.navCursor];
     if (!row) return;
     if (row.dir && row.open !== open) return this.toggleDir(row.dir, cx, open);
     if (!open) {
-      const parent = rows.slice(0, this.navCursor).reverse().find((r) => r.dir && r.depth < row.depth);
+      const parent = rows
+        .slice(0, this.navCursor)
+        .reverse()
+        .find((r) => r.dir && r.depth < row.depth);
       if (parent) this.navCursor = rows.indexOf(parent);
     } else if (row.path) {
       this.area = "diff";
@@ -579,7 +832,9 @@ export default class Review extends View {
   moveTo(index, extend, cx) {
     if (!this.rows.length) return;
     const i = Math.max(0, Math.min(this.rows.length - 1, index));
-    if (extend || this.selecting) { if (this.anchor < 0) this.anchor = this.cursor; } else this.anchor = -1;
+    if (extend || this.selecting) {
+      if (this.anchor < 0) this.anchor = this.cursor;
+    } else this.anchor = -1;
     this.cursor = i;
     if (this.mode() === "split") this.side = this.sideFor(this.rows[i], this.side);
     this.reveal();
@@ -597,7 +852,7 @@ export default class Review extends View {
     const p = (this.pairOf[this.cursor] ?? 0) + delta;
     const pair = this.pairs[Math.max(0, Math.min(this.pairs.length - 1, p))];
     if (!pair) return;
-    const row = pair.hunk ?? (this.side === "old" ? pair.left ?? pair.right : pair.right ?? pair.left);
+    const row = pair.hunk ?? (this.side === "old" ? (pair.left ?? pair.right) : (pair.right ?? pair.left));
     this.moveTo(row.index, extend, cx);
   }
 
@@ -621,7 +876,9 @@ export default class Review extends View {
     let i = this.rows.findIndex((r) => r.new === line);
     if (i < 0) i = this.rows.findIndex((r) => r.new !== undefined && r.new >= line);
     if (i < 0) i = this.rows.length - 1;
-    this.cursor = i; this.anchor = -1; this.selecting = false;
+    this.cursor = i;
+    this.anchor = -1;
+    this.selecting = false;
     this.reveal();
   }
 
@@ -670,13 +927,18 @@ export default class Review extends View {
     if (!this.rows.length) return cx.notify();
     if (value === "0") this.moveTo(0, false, cx);
     else if (value === "$") this.moveTo(this.rows.length - 1, false, cx);
-    else if (/^\d+$/.test(value)) { this.pendingLine = Number(value); this.applyPendingLine(); }
+    else if (/^\d+$/.test(value)) {
+      this.pendingLine = Number(value);
+      this.applyPendingLine();
+    }
     cx.notify();
   }
 
   // --- comments -------------------------------------------------------------------------
 
-  fileComments() { return this.comments.filter((c) => c.file === this.open); }
+  fileComments() {
+    return this.comments.filter((c) => c.file === this.open);
+  }
 
   // Where each comment of the open file lands, and whether its code still matches.
   placed() {
@@ -692,16 +954,22 @@ export default class Review extends View {
   commentAt() {
     const row = this.rows[this.cursor];
     if (!row) return null;
-    return this.fileComments().find((c) => {
-      const n = lineOf(row, c.side);
-      return n !== undefined && n >= c.start && n <= c.end;
-    }) ?? null;
+    return (
+      this.fileComments().find((c) => {
+        const n = lineOf(row, c.side);
+        return n !== undefined && n >= c.start && n <= c.end;
+      }) ?? null
+    );
   }
 
   startComment(cx) {
     if (this.tab === "pr") return;
     const anchor = this.selection();
-    if (!anchor) { this.note = { text: "Select a line to comment on.", error: true }; cx.notify(); return; }
+    if (!anchor) {
+      this.note = { text: "Select a line to comment on.", error: true };
+      cx.notify();
+      return;
+    }
     this.composing = { anchor, id: null };
     this.composer.set_value("");
     this.composer.focus();
@@ -719,15 +987,20 @@ export default class Review extends View {
     const draft = this.composing;
     if (!draft) return;
     const text = this.composer.value().trim();
-    if (!text) { this.cancelComment(cx); return; }
+    if (!text) {
+      this.cancelComment(cx);
+      return;
+    }
     if (draft.id !== null) {
-      this.comments = this.comments.map((c) => c.id === draft.id ? { ...c, text } : c);
+      this.comments = this.comments.map((c) => (c.id === draft.id ? { ...c, text } : c));
     } else {
       const { file, side, start, end, lines } = draft.anchor;
       this.comments = [...this.comments, { id: this.nextId++, file, side, start, end, lines, text }];
     }
     this.persist();
-    this.composing = null; this.anchor = -1; this.selecting = false;
+    this.composing = null;
+    this.anchor = -1;
+    this.selecting = false;
     this.composer.set_value("");
     this.handle.focus();
     cx.notify();
@@ -747,20 +1020,26 @@ export default class Review extends View {
     cx.notify();
   }
 
-  persist() { if (this.repo) store.set(this.storeKey("comments"), this.comments); }
+  persist() {
+    if (this.repo) store.set(this.storeKey("comments"), this.comments);
+  }
 
   jumpComment(delta, cx) {
     const list = [...this.comments].sort(byPlace);
     if (!list.length) return;
     const here = this.commentAt();
-    let i = here ? list.findIndex((c) => c.id === here.id) + delta : (delta > 0 ? 0 : list.length - 1);
+    let i = here ? list.findIndex((c) => c.id === here.id) + delta : delta > 0 ? 0 : list.length - 1;
     i = (i + list.length) % list.length;
     this.goToComment(list[i], cx);
   }
 
   goToComment(c, cx) {
     this.showComments = false;
-    if (this.open !== c.file) { this.pendingJump = c; this.openPath(c.file, null, cx); return; }
+    if (this.open !== c.file) {
+      this.pendingJump = c;
+      this.openPath(c.file, null, cx);
+      return;
+    }
     const row = rowOfComment(this.rows, c);
     if (row >= 0) this.moveTo(row, false, cx);
     cx.notify();
@@ -779,10 +1058,16 @@ export default class Review extends View {
     return list.filter((a) => a.space === home.space);
   }
 
-  reviewText() { return formatReview(this.repo?.root ?? "", this.comments, store.get("review.prefix", "")); }
+  reviewText() {
+    return formatReview(this.repo?.root ?? "", this.comments, store.get("review.prefix", ""));
+  }
 
   copy(cx) {
-    if (!this.comments.length) { this.note = { text: "No comments to copy." }; cx.notify(); return; }
+    if (!this.comments.length) {
+      this.note = { text: "No comments to copy." };
+      cx.notify();
+      return;
+    }
     cx.write_to_clipboard(this.reviewText());
     this.note = { text: `Copied ${plural(this.comments.length, "comment")}` };
     cx.notify();
@@ -790,12 +1075,19 @@ export default class Review extends View {
 
   send(cx, address = null) {
     if (this.sending) return;
-    if (!this.comments.length) { this.note = { text: "No comments to send yet: select lines and press c." }; cx.notify(); return; }
+    if (!this.comments.length) {
+      this.note = { text: "No comments to send yet: select lines and press c." };
+      cx.notify();
+      return;
+    }
     const list = this.candidates();
     const agent = list.find((a) => a.address === (address ?? this.target)) ?? (list.length === 1 ? list[0] : null);
     if (!agent) {
       if (list.length) this.pickAgent(cx);
-      else { this.note = { text: "No agent in this space to send to. Press y to copy the review instead.", error: true }; cx.notify(); }
+      else {
+        this.note = { text: "No agent in this space to send to. Press y to copy the review instead.", error: true };
+        cx.notify();
+      }
       return;
     }
     if (agent.status === "blocked") {
@@ -803,9 +1095,12 @@ export default class Review extends View {
       cx.notify();
       return;
     }
-    this.target = agent.address; this.sending = true; this.note = null;
+    this.target = agent.address;
+    this.sending = true;
+    this.note = null;
     if (this.repo) store.set(this.storeKey("target"), agent.address);
-    const sent = this.comments.map((c) => c.id), text = this.reviewText();
+    const sent = this.comments.map((c) => c.id),
+      text = this.reviewText();
     const repo = this.repo;
     cx.spawn(async (cx) => {
       try {
@@ -834,7 +1129,8 @@ export default class Review extends View {
     const line = row?.new ?? row?.old ?? 1;
     const file = `${this.repo.root}/${this.open}`;
     const template = store.get("review.editor", "");
-    const argv = template ? templateArgv(template, { file, line })
+    const argv = template
+      ? templateArgv(template, { file, line })
       : ["sh", "-c", 'exec ${VISUAL:-${EDITOR:-vi}} "+$1" "$2"', "sh", String(line), file];
     run("terminal.open", { argv, folder: this.repo.root, place: "right" });
     this.note = { text: `Opened ${this.open}:${line} in the editor` };
@@ -852,10 +1148,14 @@ export default class Review extends View {
       try {
         const items = await spec.load(repo);
         if (this.picker?.kind !== spec.kind) return;
-        this.picker.items = items; this.picker.loading = false;
+        this.picker.items = items;
+        this.picker.loading = false;
         this.filterPicker(cx);
       } catch (e) {
-        if (this.picker?.kind === spec.kind) { this.picker.loading = false; this.picker.error = String(e?.message ?? e); }
+        if (this.picker?.kind === spec.kind) {
+          this.picker.loading = false;
+          this.picker.error = String(e?.message ?? e);
+        }
         cx.notify();
       }
     });
@@ -870,7 +1170,10 @@ export default class Review extends View {
     const scored = p.items.map((it) => [fuzzyScore(q, `${it.label} ${it.detail ?? ""}`), it]).filter(([s]) => s >= 0);
     if (q) scored.sort((a, b) => a[0] - b[0]);
     p.shown = scored.map(([, it]) => it).slice(0, 300);
-    p.selected = Math.max(0, p.shown.findIndex((it) => it.current));
+    p.selected = Math.max(
+      0,
+      p.shown.findIndex((it) => it.current),
+    );
     cx.notify();
   }
 
@@ -892,90 +1195,158 @@ export default class Review extends View {
   pickBase(cx) {
     if (!this.repo) return;
     const current = store.get(this.storeKey("base"), null);
-    this.openPicker({
-      kind: "base", title: "Base branch", hint: "Type to filter, or any commit ref (HEAD~2) and Enter", free: true,
-      load: async (repo) => [
-        { key: "auto", label: "Default", detail: "origin/HEAD, main or master", current: !current },
-        ...(await repo.branches()).map((b) => ({ key: b, label: b, current: b === current })),
-      ],
-      pick: async (item, { query }, cx) => {
-        const ref = item ? (item.key === "auto" ? null : item.key) : query;
-        if (ref && !(await this.repo.resolve(ref))) { this.picker.error = `Unknown ref: ${ref}`; cx.notify(); return; }
-        store.set(this.storeKey("base"), ref);
-        this.closePicker(cx);
-        this.scope = "branch"; store.set("review.scope", "branch"); this.tab = "changes";
-        this.loaded = {}; this.load(cx, true);
+    this.openPicker(
+      {
+        kind: "base",
+        title: "Base branch",
+        hint: "Type to filter, or any commit ref (HEAD~2) and Enter",
+        free: true,
+        load: async (repo) => [
+          { key: "auto", label: "Default", detail: "origin/HEAD, main or master", current: !current },
+          ...(await repo.branches()).map((b) => ({ key: b, label: b, current: b === current })),
+        ],
+        pick: async (item, { query }, cx) => {
+          const ref = item ? (item.key === "auto" ? null : item.key) : query;
+          if (ref && !(await this.repo.resolve(ref))) {
+            this.picker.error = `Unknown ref: ${ref}`;
+            cx.notify();
+            return;
+          }
+          store.set(this.storeKey("base"), ref);
+          this.closePicker(cx);
+          this.scope = "branch";
+          store.set("review.scope", "branch");
+          this.tab = "changes";
+          this.loaded = {};
+          this.load(cx, true);
+        },
       },
-    }, cx);
+      cx,
+    );
   }
 
   pickCommits(cx) {
     if (!this.repo) return;
-    this.openPicker({
-      kind: "commits", title: "Commits", hint: "Click a commit, or shift-click a second one for a range",
-      load: async (repo) => {
-        const log = await repo.log(300);
-        this.pickerLog = log;
-        const r = this.commitPick && commitRange(this.commitPick.log, this.commitPick.from, this.commitPick.to);
-        const inRange = new Set();
-        if (r) {
-          const a = log.findIndex((c) => c.hash === r.tip), b = log.findIndex((c) => c.hash === r.older);
-          if (a >= 0 && b >= 0) for (let i = a; i <= b; i++) inRange.add(log[i].hash);
-        }
-        return log.map((c) => ({ key: c.hash, label: `${c.short}  ${c.subject}`, detail: `${c.author} · ${c.when}`, mark: inRange.has(c.hash), current: c.hash === r?.tip }));
+    this.openPicker(
+      {
+        kind: "commits",
+        title: "Commits",
+        hint: "Click a commit, or shift-click a second one for a range",
+        load: async (repo) => {
+          const log = await repo.log(300);
+          this.pickerLog = log;
+          const r = this.commitPick && commitRange(this.commitPick.log, this.commitPick.from, this.commitPick.to);
+          const inRange = new Set();
+          if (r) {
+            const a = log.findIndex((c) => c.hash === r.tip),
+              b = log.findIndex((c) => c.hash === r.older);
+            if (a >= 0 && b >= 0) for (let i = a; i <= b; i++) inRange.add(log[i].hash);
+          }
+          return log.map((c) => ({
+            key: c.hash,
+            label: `${c.short}  ${c.subject}`,
+            detail: `${c.author} · ${c.when}`,
+            mark: inRange.has(c.hash),
+            current: c.hash === r?.tip,
+          }));
+        },
+        pick: (item, { shift }, cx) => {
+          const from = shift && this.commitPick ? this.commitPick.to : item.key;
+          this.commitPick = { log: this.pickerLog, from, to: item.key };
+          this.closePicker(cx);
+          this.scope = "commits";
+          store.set("review.scope", "commits");
+          this.tab = "changes";
+          this.loaded = {};
+          this.load(cx, true);
+        },
       },
-      pick: (item, { shift }, cx) => {
-        const from = shift && this.commitPick ? this.commitPick.to : item.key;
-        this.commitPick = { log: this.pickerLog, from, to: item.key };
-        this.closePicker(cx);
-        this.scope = "commits"; store.set("review.scope", "commits"); this.tab = "changes";
-        this.loaded = {}; this.load(cx, true);
-      },
-    }, cx);
+      cx,
+    );
   }
 
   pickWorktree(cx) {
     if (!this.repo) return;
-    const on = this.repo.on, root = this.repo.root;
-    this.openPicker({
-      kind: "worktree", title: "Worktree",
-      load: async (repo) => [
-        ...(this.override ? [{ key: "follow", label: "Follow the agent", detail: "the folder of the terminal beside this pane" }] : []),
-        ...(await repo.worktrees()).map((w) => ({ key: w.path, label: w.branch ?? (w.detached ? `detached ${w.head?.slice(0, 7)}` : "?"), detail: w.path, current: w.path === root })),
-      ],
-      pick: (item, _o, cx) => {
-        this.override = item.key === "follow" ? null : { cwd: item.key, on };
-        this.closePicker(cx);
-        this.load(cx, true);
+    const on = this.repo.on,
+      root = this.repo.root;
+    this.openPicker(
+      {
+        kind: "worktree",
+        title: "Worktree",
+        load: async (repo) => [
+          ...(this.override ? [{ key: "follow", label: "Follow the agent", detail: "the folder of the terminal beside this pane" }] : []),
+          ...(await repo.worktrees()).map((w) => ({
+            key: w.path,
+            label: w.branch ?? (w.detached ? `detached ${w.head?.slice(0, 7)}` : "?"),
+            detail: w.path,
+            current: w.path === root,
+          })),
+        ],
+        pick: (item, _o, cx) => {
+          this.override = item.key === "follow" ? null : { cwd: item.key, on };
+          this.closePicker(cx);
+          this.load(cx, true);
+        },
       },
-    }, cx);
+      cx,
+    );
   }
 
   pickAgent(cx) {
     const mine = new Set(this.candidates().map((a) => a.address));
     const list = [...agents()].sort((a, b) => Number(mine.has(b.address)) - Number(mine.has(a.address)));
-    this.openPicker({
-      kind: "agent", title: "Send the review to",
-      load: async () => list.map((a) => ({ key: a.address, label: agentLabel(a), detail: `${a.space_name} · tab ${a.tab_name} · ${a.status}`, current: a.address === this.target, status: a.status })),
-      pick: (item, _o, cx) => { this.closePicker(cx); this.send(cx, item.key); },
-    }, cx);
+    this.openPicker(
+      {
+        kind: "agent",
+        title: "Send the review to",
+        load: async () =>
+          list.map((a) => ({
+            key: a.address,
+            label: agentLabel(a),
+            detail: `${a.space_name} · tab ${a.tab_name} · ${a.status}`,
+            current: a.address === this.target,
+            status: a.status,
+          })),
+        pick: (item, _o, cx) => {
+          this.closePicker(cx);
+          this.send(cx, item.key);
+        },
+      },
+      cx,
+    );
   }
 
   openSearch(cx) {
     if (!this.repo) return;
-    this.openPicker({
-      kind: "search", title: "Search", hint: "File names and code; Enter opens",
-      load: async (repo) => { if (!this.all) this.all = await repo.listFiles(); return []; },
-      pick: (item, _o, cx) => { this.closePicker(cx); this.openPath(item.path, item.line ?? null, cx); },
-    }, cx);
+    this.openPicker(
+      {
+        kind: "search",
+        title: "Search",
+        hint: "File names and code; Enter opens",
+        load: async (repo) => {
+          if (!this.all) this.all = await repo.listFiles();
+          return [];
+        },
+        pick: (item, _o, cx) => {
+          this.closePicker(cx);
+          this.openPath(item.path, item.line ?? null, cx);
+        },
+      },
+      cx,
+    );
   }
 
   // File names filter at once; code search waits for a pause in typing.
   searchNow(q, cx) {
     const p = this.picker;
-    const files = (this.all?.files ?? []).map((path) => [fuzzyScore(q, path), path]).filter(([s]) => q && s >= 0)
-      .sort((a, b) => a[0] - b[0]).slice(0, q.length >= 2 ? 12 : 40).map(([, path]) => ({ key: `f:${path}`, label: path.split("/").pop(), detail: path, path }));
-    p.files = files; p.query = q;
+    const files = (this.all?.files ?? [])
+      .map((path) => [fuzzyScore(q, path), path])
+      .filter(([s]) => q && s >= 0)
+      .sort((a, b) => a[0] - b[0])
+      .slice(0, q.length >= 2 ? 12 : 40)
+      .map(([, path]) => ({ key: `f:${path}`, label: path.split("/").pop(), detail: path, path }));
+    p.files = files;
+    p.query = q;
     p.shown = [...files, ...(p.hits?.query === q ? p.hits.items : [])];
     p.selected = 0;
     const serial = (this.searchSerial = (this.searchSerial ?? 0) + 1);
@@ -985,7 +1356,17 @@ export default class Review extends View {
         cx.spawn(async (cx) => {
           const hits = await this.repo.grep(q);
           if (serial !== this.searchSerial || this.picker !== p) return;
-          p.hits = { query: q, items: hits.map((h) => ({ key: `g:${h.path}:${h.line}`, label: h.text.slice(0, 200), detail: `${h.path}:${h.line}`, path: h.path, line: h.line, code: true })) };
+          p.hits = {
+            query: q,
+            items: hits.map((h) => ({
+              key: `g:${h.path}:${h.line}`,
+              label: h.text.slice(0, 200),
+              detail: `${h.path}:${h.line}`,
+              path: h.path,
+              line: h.line,
+              code: true,
+            })),
+          };
           p.shown = [...p.files, ...p.hits.items];
           cx.notify();
         });
@@ -1000,25 +1381,36 @@ export default class Review extends View {
     const k = e.keystroke;
     if (this.picker) {
       if (k === "escape") this.closePicker(cx);
-      else if (k === "down" || k === "ctrl-n") { this.picker.selected = Math.min(this.picker.shown.length - 1, this.picker.selected + 1); cx.notify(); }
-      else if (k === "up" || k === "ctrl-p") { this.picker.selected = Math.max(0, this.picker.selected - 1); cx.notify(); }
-      else return;
+      else if (k === "down" || k === "ctrl-n") {
+        this.picker.selected = Math.min(this.picker.shown.length - 1, this.picker.selected + 1);
+        cx.notify();
+      } else if (k === "up" || k === "ctrl-p") {
+        this.picker.selected = Math.max(0, this.picker.selected - 1);
+        cx.notify();
+      } else return;
       cx.stop_propagation();
       return;
     }
     if (this.overlay && (k === "escape" || (!this.typing && k === "?" && this.overlay === "help"))) {
-      this.closeOverlay(cx); cx.stop_propagation(); return;
+      this.closeOverlay(cx);
+      cx.stop_propagation();
+      return;
     }
     if (this.typing) {
       if (k === "escape") {
         if (this.typing === "composer") this.cancelComment(cx);
-        else if (this.typing === "find") { this.find = null; this.handle.focus(); }
-        else if (this.typing === "goto") { this.goto = false; this.handle.focus(); }
-        else this.handle.focus();
+        else if (this.typing === "find") {
+          this.find = null;
+          this.handle.focus();
+        } else if (this.typing === "goto") {
+          this.goto = false;
+          this.handle.focus();
+        } else this.handle.focus();
         cx.stop_propagation();
         cx.notify();
       } else if (this.typing === "composer" && (k === "ctrl-enter" || k === "cmd-enter")) {
-        this.saveComment(cx); cx.stop_propagation();
+        this.saveComment(cx);
+        cx.stop_propagation();
       }
       return;
     }
@@ -1032,41 +1424,120 @@ export default class Review extends View {
   command(name, cx) {
     const files = this.area === "files" && !this.nav.hidden && this.tab !== "pr";
     switch (name) {
-      case "down": files ? this.navStep(1, cx) : this.step(1, false, cx); break;
-      case "up": files ? this.navStep(-1, cx) : this.step(-1, false, cx); break;
-      case "extend-down": this.step(1, true, cx); break;
-      case "extend-up": this.step(-1, true, cx); break;
-      case "page-down": this.step(this.page(1), false, cx); break;
-      case "page-up": this.step(-this.page(1), false, cx); break;
-      case "half-down": this.step(this.page(0.5), false, cx); break;
-      case "half-up": this.step(-this.page(0.5), false, cx); break;
-      case "left": if (files) this.navSide(false, cx); else if (this.mode() === "split") { this.side = "old"; this.step(0, false, cx); } break;
-      case "right": if (files) this.navSide(true, cx); else if (this.mode() === "split") { this.side = "new"; this.step(0, false, cx); } break;
+      case "down":
+        files ? this.navStep(1, cx) : this.step(1, false, cx);
+        break;
+      case "up":
+        files ? this.navStep(-1, cx) : this.step(-1, false, cx);
+        break;
+      case "extend-down":
+        this.step(1, true, cx);
+        break;
+      case "extend-up":
+        this.step(-1, true, cx);
+        break;
+      case "page-down":
+        this.step(this.page(1), false, cx);
+        break;
+      case "page-up":
+        this.step(-this.page(1), false, cx);
+        break;
+      case "half-down":
+        this.step(this.page(0.5), false, cx);
+        break;
+      case "half-up":
+        this.step(-this.page(0.5), false, cx);
+        break;
+      case "left":
+        if (files) this.navSide(false, cx);
+        else if (this.mode() === "split") {
+          this.side = "old";
+          this.step(0, false, cx);
+        }
+        break;
+      case "right":
+        if (files) this.navSide(true, cx);
+        else if (this.mode() === "split") {
+          this.side = "new";
+          this.step(0, false, cx);
+        }
+        break;
       case "switch-pane":
         this.area = this.area === "files" || this.nav.hidden || this.tab === "pr" ? "diff" : "files";
-        if (this.area === "files") this.navCursor = Math.max(0, this.navRows().findIndex((r) => r.path === this.open));
+        if (this.area === "files")
+          this.navCursor = Math.max(
+            0,
+            this.navRows().findIndex((r) => r.path === this.open),
+          );
         break;
-      case "next-hunk": this.jumpHunk(1, cx); break;
-      case "prev-hunk": this.jumpHunk(-1, cx); break;
-      case "next-file": this.stepFile(1, cx); break;
-      case "prev-file": this.stepFile(-1, cx); break;
-      case "tab-changes": this.setTab("changes", cx); break;
-      case "tab-files": this.setTab("files", cx); break;
-      case "tab-pr": this.setTab("pr", cx); break;
-      case "scope-uncommitted": this.setScope("uncommitted", cx); break;
-      case "scope-branch": this.setScope("branch", cx); break;
-      case "scope-turn": this.setScope("turn", cx); break;
-      case "scope-commits": this.setScope("commits", cx); break;
-      case "pick-base": this.pickBase(cx); break;
-      case "pick-commits": this.pickCommits(cx); break;
-      case "pick-worktree": this.pickWorktree(cx); break;
-      case "wrap": this.wrap = !this.wrap; store.set("review.wrap", this.wrap); break;
-      case "rendered": this.rendered = !this.rendered; store.set("review.rendered", this.rendered); this.load(cx); break;
-      case "split": this.toggleSplit(cx); break;
-      case "full": this.full = !this.full; this.load(cx); break;
-      case "nav-hide": this.setNav({ hidden: !this.nav.hidden }); if (this.nav.hidden) this.area = "diff"; break;
-      case "nav-grow": this.setNav({ width: Math.min(640, this.nav.width + 40) }); break;
-      case "nav-shrink": this.setNav({ width: Math.max(160, this.nav.width - 40) }); break;
+      case "next-hunk":
+        this.jumpHunk(1, cx);
+        break;
+      case "prev-hunk":
+        this.jumpHunk(-1, cx);
+        break;
+      case "next-file":
+        this.stepFile(1, cx);
+        break;
+      case "prev-file":
+        this.stepFile(-1, cx);
+        break;
+      case "tab-changes":
+        this.setTab("changes", cx);
+        break;
+      case "tab-files":
+        this.setTab("files", cx);
+        break;
+      case "tab-pr":
+        this.setTab("pr", cx);
+        break;
+      case "scope-uncommitted":
+        this.setScope("uncommitted", cx);
+        break;
+      case "scope-branch":
+        this.setScope("branch", cx);
+        break;
+      case "scope-turn":
+        this.setScope("turn", cx);
+        break;
+      case "scope-commits":
+        this.setScope("commits", cx);
+        break;
+      case "pick-base":
+        this.pickBase(cx);
+        break;
+      case "pick-commits":
+        this.pickCommits(cx);
+        break;
+      case "pick-worktree":
+        this.pickWorktree(cx);
+        break;
+      case "wrap":
+        this.wrap = !this.wrap;
+        store.set("review.wrap", this.wrap);
+        break;
+      case "rendered":
+        this.rendered = !this.rendered;
+        store.set("review.rendered", this.rendered);
+        this.load(cx);
+        break;
+      case "split":
+        this.toggleSplit(cx);
+        break;
+      case "full":
+        this.full = !this.full;
+        this.load(cx);
+        break;
+      case "nav-hide":
+        this.setNav({ hidden: !this.nav.hidden });
+        if (this.nav.hidden) this.area = "diff";
+        break;
+      case "nav-grow":
+        this.setNav({ width: Math.min(640, this.nav.width + 40) });
+        break;
+      case "nav-shrink":
+        this.setNav({ width: Math.max(160, this.nav.width - 40) });
+        break;
       case "nav-position": {
         const order = ["left", "bottom", "right", "top"];
         this.setNav({ position: order[(order.indexOf(this.nav.position) + 1) % order.length] });
@@ -1076,37 +1547,84 @@ export default class Review extends View {
         this.selecting = !this.selecting;
         this.anchor = this.selecting ? this.cursor : -1;
         break;
-      case "comment": if (this.area === "files") this.navSide(true, cx); else this.startComment(cx); break;
-      case "edit": { const c = this.commentAt(); if (c) this.editComment(c, cx); else this.openEditor(cx); break; }
-      case "delete": { const c = this.commentAt(); if (c) this.deleteComment(c.id, cx); break; }
-      case "next-comment": this.jumpComment(1, cx); break;
-      case "prev-comment": this.jumpComment(-1, cx); break;
-      case "comments": this.showComments = !this.showComments; break;
-      case "search": this.openSearch(cx); break;
-      case "find": this.openFind(cx); break;
-      case "goto": if (this.rows.length) { this.goto = true; this.find = null; this.gotoInput.set_value(""); this.gotoInput.focus(); } break;
-      case "keys": this.overlay = "help"; break;
-      case "settings": this.openSettings(); break;
-      case "send": this.send(cx); break;
-      case "send-to": this.pickAgent(cx); break;
-      case "copy": this.copy(cx); break;
-      case "open-pr": if (this.pr?.pr?.url) cx.open_url(this.pr.pr.url); break;
-      case "refresh": this.load(cx, true); break;
+      case "comment":
+        if (this.area === "files") this.navSide(true, cx);
+        else this.startComment(cx);
+        break;
+      case "edit": {
+        const c = this.commentAt();
+        if (c) this.editComment(c, cx);
+        else this.openEditor(cx);
+        break;
+      }
+      case "delete": {
+        const c = this.commentAt();
+        if (c) this.deleteComment(c.id, cx);
+        break;
+      }
+      case "next-comment":
+        this.jumpComment(1, cx);
+        break;
+      case "prev-comment":
+        this.jumpComment(-1, cx);
+        break;
+      case "comments":
+        this.showComments = !this.showComments;
+        break;
+      case "search":
+        this.openSearch(cx);
+        break;
+      case "find":
+        this.openFind(cx);
+        break;
+      case "goto":
+        if (this.rows.length) {
+          this.goto = true;
+          this.find = null;
+          this.gotoInput.set_value("");
+          this.gotoInput.focus();
+        }
+        break;
+      case "keys":
+        this.overlay = "help";
+        break;
+      case "settings":
+        this.openSettings();
+        break;
+      case "send":
+        this.send(cx);
+        break;
+      case "send-to":
+        this.pickAgent(cx);
+        break;
+      case "copy":
+        this.copy(cx);
+        break;
+      case "open-pr":
+        if (this.pr?.pr?.url) cx.open_url(this.pr.pr.url);
+        break;
+      case "refresh":
+        this.load(cx, true);
+        break;
       case "escape":
         if (this.picker) this.closePicker(cx);
         else if (this.overlay) this.closeOverlay(cx);
-        else if (this.selecting || this.anchor >= 0) { this.selecting = false; this.anchor = -1; }
-        else if (this.showComments) this.showComments = false;
+        else if (this.selecting || this.anchor >= 0) {
+          this.selecting = false;
+          this.anchor = -1;
+        } else if (this.showComments) this.showComments = false;
         else if (this.find) this.find = null;
         break;
-      default: return false;
+      default:
+        return false;
     }
     cx.notify();
     return true;
   }
 
   toggleSplit(cx) {
-    this.split = !this.split; store.set("review.split", this.split);
+    this.split = !this.split;
+    store.set("review.split", this.split);
     if (this.split) this.side = this.sideFor(this.rows[this.cursor], "new");
     cx.notify();
   }
@@ -1136,7 +1654,8 @@ export default class Review extends View {
 
   metrics() {
     const size = Math.max(10, Math.min(18, (settings().font_size ?? 14) - 1));
-    const row = Math.ceil(size * 1.65), char = size * 0.6;
+    const row = Math.ceil(size * 1.65),
+      char = size * 0.6;
     return { size, row, char, gutter: Math.ceil((this.numberChars ?? 3) * char) + 10 };
   }
 
@@ -1151,8 +1670,10 @@ export default class Review extends View {
 
   // The virtual list's items: diff rows (or split pairs) with their comment cards after them.
   items(m) {
-    const mode = this.mode(), cols = this.columns(m, mode);
-    const items = [], heights = [];
+    const mode = this.mode(),
+      cols = this.columns(m, mode);
+    const items = [],
+      heights = [];
     const after = new Map();
     for (const p of this.placed()) {
       if (p.i < 0) continue;
@@ -1160,7 +1681,7 @@ export default class Review extends View {
       if (!after.has(at)) after.set(at, []);
       after.get(at).push(p);
     }
-    const lines = (row) => row && row.kind !== "@" && cols !== Infinity ? wrapPoints(row.text, cols).length : 1;
+    const lines = (row) => (row && row.kind !== "@" && cols !== Infinity ? wrapPoints(row.text, cols).length : 1);
     const count = mode === "split" ? this.pairs.length : this.rows.length;
     for (let i = 0; i < count; i++) {
       if (mode === "split") {
@@ -1179,7 +1700,9 @@ export default class Review extends View {
     return { items, heights, mode, cols };
   }
 
-  commentWidth() { return Math.max(240, Math.min(760, this.diffWidth - 40)); }
+  commentWidth() {
+    return Math.max(240, Math.min(760, this.diffWidth - 40));
+  }
 
   commentHeight(c) {
     const perLine = Math.max(10, Math.floor((this.commentWidth() - 28) / 7));
@@ -1197,13 +1720,15 @@ export default class Review extends View {
   }
 
   reveal() {
-    const m = this.metrics(), built = this.items(m);
+    const m = this.metrics(),
+      built = this.items(m);
     const key = built.mode === "split" ? `p:${this.pairOf[this.cursor]}` : `r:${this.cursor}`;
     const index = built.items.findIndex((it) => it.key === key);
     if (index < 0) return;
     let top = 0;
     for (let i = 0; i < index; i++) top += built.heights[i];
-    const y = this.list.offset().y, h = this.list.viewport_size().height;
+    const y = this.list.offset().y,
+      h = this.list.viewport_size().height;
     if (!h || top < y || top + built.heights[index] > y + h) this.list.scroll_to_item(index, "center");
   }
 
@@ -1217,14 +1742,17 @@ export default class Review extends View {
     const zoom = settings().zoom ?? 1;
     const width = Math.max(this.diffWidth, this.scrollWidth || 0);
     const left = x + this.listX.offset().x / zoom < width / 2;
-    const row = left ? pair.left ?? pair.right : pair.right ?? pair.left;
+    const row = left ? (pair.left ?? pair.right) : (pair.right ?? pair.left);
     return { index: row.index, side: this.sideFor(row, left ? "old" : "new") };
   }
 
   onItemClick(key, cx) {
     this.handle.focus();
     this.area = "diff";
-    if (this.dragMoved) { this.dragMoved = false; return; }
+    if (this.dragMoved) {
+      this.dragMoved = false;
+      return;
+    }
     if (key.startsWith("c:")) {
       const c = this.comments.find((x) => `c:${x.id}` === key);
       if (c) this.editComment(c, cx);
@@ -1236,7 +1764,12 @@ export default class Review extends View {
     if (!hit) return;
     if (hit.side) this.side = hit.side;
     const extend = this.press?.shift ?? false;
-    if (extend) { if (this.anchor < 0) this.anchor = this.cursor; } else { this.anchor = -1; this.selecting = false; }
+    if (extend) {
+      if (this.anchor < 0) this.anchor = this.cursor;
+    } else {
+      this.anchor = -1;
+      this.selecting = false;
+    }
     this.cursor = hit.index;
     cx.notify();
   }
@@ -1265,22 +1798,43 @@ export default class Review extends View {
   // --- rendering ------------------------------------------------------------------------
 
   render(cx) {
-    if (!checking()) { this.claimPane(cx); this.takeOpen(cx); }
+    if (!checking()) {
+      this.claimPane(cx);
+      this.takeOpen(cx);
+    }
     if (!checking() && !this.loading && JSON.stringify(this.where()) !== this.whereKey) this.load(cx);
     if (this.rows.length && this.pendingJump && this.pendingJump.file === this.open) {
       const row = rowOfComment(this.rows, this.pendingJump);
       this.pendingJump = null;
-      if (row >= 0) { this.cursor = row; this.anchor = -1; this.reveal(); }
+      if (row >= 0) {
+        this.cursor = row;
+        this.anchor = -1;
+        this.reveal();
+      }
     }
     if (this.rows.length && this.pendingLine !== null && this.pendingLine !== undefined) this.applyPendingLine();
     const t = theme();
-    const pos = this.nav.position, narrow = this.size.width > 0 && this.size.width < 640;
+    const pos = this.nav.position,
+      narrow = this.size.width > 0 && this.size.width < 640;
     const vertical = pos === "top" || pos === "bottom" || narrow;
     const nav = this.tab === "pr" || this.nav.hidden ? null : this.renderNav(t, vertical);
-    const content = v_flex().flex_1().min_w(0).min_h(0).when(!vertical, (el) => el.h_full())
+    const content = v_flex()
+      .flex_1()
+      .min_w(0)
+      .min_h(0)
+      .when(!vertical, (el) => el.h_full())
       .child(this.tab === "pr" ? this.renderPr(t) : this.renderContent(t));
-    const first = pos === "right" || pos === "bottom" ? content : nav, second = first === nav ? content : nav;
-    return v_flex().id("review").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(TEXT.body)
+    const first = pos === "right" || pos === "bottom" ? content : nav,
+      second = first === nav ? content : nav;
+    return v_flex()
+      .id("review")
+      .relative()
+      .size_full()
+      .min_h(0)
+      .overflow_hidden()
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(TEXT.body)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .on_size_change((size, cx) => {
@@ -1289,8 +1843,14 @@ export default class Review extends View {
         cx.notify();
       })
       .child(this.renderHeader(t))
-      .child((vertical ? v_flex() : h_flex()).flex_1().min_h(0).w_full()
-        .when(Boolean(first), (el) => el.child(first)).when(Boolean(second), (el) => el.child(second)))
+      .child(
+        (vertical ? v_flex() : h_flex())
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .when(Boolean(first), (el) => el.child(first))
+          .when(Boolean(second), (el) => el.child(second)),
+      )
       .child(this.renderFooter(t))
       .when(Boolean(this.picker), (el) => el.child(this.renderPicker(t)))
       .when(this.overlay === "help", (el) => el.child(this.renderHelp(t)))
@@ -1298,82 +1858,255 @@ export default class Review extends View {
   }
 
   segment(t, id, label, active, onClick, tip = null) {
-    const el = div().id(id).px(10).h(26).flex().flex_none().items_center().rounded(RADIUS.control).cursor_pointer()
+    const el = div()
+      .id(id)
+      .px(10)
+      .h(26)
+      .flex()
+      .flex_none()
+      .items_center()
+      .rounded(RADIUS.control)
+      .cursor_pointer()
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground))
       .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .on_click((_e, cx) => { this.handle.focus(); onClick(cx); }).child(label);
+      .on_click((_e, cx) => {
+        this.handle.focus();
+        onClick(cx);
+      })
+      .child(label);
     return tip ? el.tooltip(tip) : el;
   }
 
   // Segments sit in a recessed track; only the chosen one is lit.
   group(t, children) {
-    return h_flex().flex_none().gap(2).p(2).rounded(RADIUS.control + 2).bg(t.background).children(children);
+    return h_flex()
+      .flex_none()
+      .gap(2)
+      .p(2)
+      .rounded(RADIUS.control + 2)
+      .bg(t.background)
+      .children(children);
   }
 
   /** A trigger for a menu: its current value and a chevron. */
   dropdown(t, id, label, tip, open) {
-    return h_flex().id(id).h(26).px(8).gap(5).flex_none().items_center().rounded(RADIUS.control).cursor_pointer()
-      .text_color(t.foreground).when(open, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).tooltip(tip)
-      .child(label).child(svg(`${ASSET}/chevron-down.svg`).size(11).text_color(t.dim));
+    return h_flex()
+      .id(id)
+      .h(26)
+      .px(8)
+      .gap(5)
+      .flex_none()
+      .items_center()
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .text_color(t.foreground)
+      .when(open, (e) => e.bg(t.selected))
+      .hover((s) => s.bg(t.hover))
+      .tooltip(tip)
+      .child(label)
+      .child(svg(`${ASSET}/chevron-down.svg`).size(11).text_color(t.dim));
   }
 
   /** A menu under its trigger; `this.openMenu` names the one that is open. */
   menu(t, id, trigger, items) {
-    return Popover.new(id).open(this.openMenu === id).anchor("top_left")
-      .on_open_change((open, cx) => { this.openMenu = open ? id : null; if (!open) this.handle.focus(); cx.notify(); })
+    return Popover.new(id)
+      .open(this.openMenu === id)
+      .anchor("top_left")
+      .on_open_change((open, cx) => {
+        this.openMenu = open ? id : null;
+        if (!open) this.handle.focus();
+        cx.notify();
+      })
       .trigger(trigger)
-      .content(v_flex().w(232).p(4).gap(1).mt(4).rounded(RADIUS.card).border_1().border_color(t.border).bg(t.popover).shadow_lg()
-        .text_size(TEXT.ui).text_color(t.foreground).children(items));
+      .content(
+        v_flex()
+          .w(232)
+          .p(4)
+          .gap(1)
+          .mt(4)
+          .rounded(RADIUS.card)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.popover)
+          .shadow_lg()
+          .text_size(TEXT.ui)
+          .text_color(t.foreground)
+          .children(items),
+      );
   }
 
   menuItem(t, id, label, checked, key, onClick) {
-    return h_flex().id(id).h(HEIGHT.row).px(8).gap(8).items_center().rounded(RADIUS.control).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { this.openMenu = null; this.handle.focus(); onClick(cx); cx.notify(); })
-      .child(div().w(12).flex_none().when(checked, (e) => e.child(svg(`${ASSET}/check.svg`).size(12).text_color(t.foreground))))
+    return h_flex()
+      .id(id)
+      .h(HEIGHT.row)
+      .px(8)
+      .gap(8)
+      .items_center()
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        this.openMenu = null;
+        this.handle.focus();
+        onClick(cx);
+        cx.notify();
+      })
+      .child(
+        div()
+          .w(12)
+          .flex_none()
+          .when(checked, (e) => e.child(svg(`${ASSET}/check.svg`).size(12).text_color(t.foreground))),
+      )
       .child(div().flex_1().min_w(0).truncate().child(label))
       .child(div().flex_none().text_size(TEXT.meta).text_color(t.dim).child(key));
   }
 
   renderHeader(t) {
     const name = this.repo?.root.split("/").filter(Boolean).pop() ?? "";
-    const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
-    const diffTab = this.tab !== "pr", changes = this.tab === "changes";
+    const add = this.files.reduce((n, f) => n + f.add, 0),
+      del = this.files.reduce((n, f) => n + f.del, 0);
+    const diffTab = this.tab !== "pr",
+      changes = this.tab === "changes";
     const scope = SCOPES.find((s) => s.id === this.scope) ?? SCOPES[0];
     const pickable = this.scope === "branch" || this.scope === "commits";
     const views = [
       this.menuItem(t, "view-wrap", "Wrap long lines", this.wrap, "w", (cx) => this.command("wrap", cx)),
-      ...(isMarkdown(this.open) ? [this.menuItem(t, "view-rendered", "Rendered Markdown", this.rendered, "m", (cx) => this.command("rendered", cx))] : []),
+      ...(isMarkdown(this.open)
+        ? [this.menuItem(t, "view-rendered", "Rendered Markdown", this.rendered, "m", (cx) => this.command("rendered", cx))]
+        : []),
       ...(changes ? [this.menuItem(t, "view-full", "Whole file", this.full, "x", (cx) => this.command("full", cx))] : []),
       this.menuItem(t, "view-nav", "File list", !this.nav.hidden, "z", (cx) => this.command("nav-hide", cx)),
     ];
-    return h_flex().flex_none().h(HEIGHT.toolbar).px(10).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome).text_size(TEXT.ui)
-      .child(this.group(t, TABS.map((x) => this.segment(t, `tab-${x.id}`, x.label, this.tab === x.id, (cx) => this.setTab(x.id, cx), `${x.label} (${x.key})`))))
-      .when(Boolean(name), (el) => el.child(h_flex().id("worktree").min_w(0).flex_shrink(1).gap(6).px(6).h(26).items_center().rounded(RADIUS.control).cursor_pointer()
-        .hover((s) => s.bg(t.hover)).tooltip("Switch worktree (W)")
-        .on_click((_e, cx) => this.pickWorktree(cx))
-        .child(div().flex_shrink_0().text_color(t.foreground).child(name))
-        .child(div().min_w(0).text_color(t.dim).truncate().child(this.branch))
-        .when(Boolean(this.override), (e) => e.child(div().flex_none().text_size(TEXT.meta).px(4).rounded(RADIUS.badge).border_1().border_color(t.border).text_color(t.muted).child("pinned")))))
-      .when(changes, (el) => el
-        .child(this.menu(t, "scope-menu", this.dropdown(t, "scope-trigger", scope.label, "What to compare (u b t g)", this.openMenu === "scope-menu"),
-          SCOPES.map((s) => this.menuItem(t, `scope-${s.id}`, s.label, this.scope === s.id, s.key, (cx) => this.setScope(s.id, cx)))))
-        .when(Boolean(this.baseLabel), (e) => e.child(h_flex().id("base").flex_none().h(26).px(6).gap(4).items_center().rounded(RADIUS.control)
-          .text_color(t.muted).when(pickable, (b) => b.cursor_pointer().hover((s) => s.bg(t.hover)))
-          .on_click((_e, cx) => this.scope === "branch" ? this.pickBase(cx) : this.scope === "commits" ? this.pickCommits(cx) : null)
-          .tooltip(this.scope === "branch" ? "Pick the base (B)" : this.scope === "commits" ? "Pick commits (G)" : this.baseLabel)
-          .child(`vs ${this.baseLabel}`)
-          .when(pickable, (b) => b.child(svg(`${ASSET}/chevron-down.svg`).size(11).text_color(t.dim))))))
-      .child(div().flex_1().min_w(0).when(changes && Boolean(this.message), (e) => e.truncate().text_size(TEXT.meta).text_color(t.dim).child(this.message)))
-      .when(diffTab, (el) => el
-        .when(add > 0 || del > 0, (e) => e.child(h_flex().flex_none().gap(6).text_size(TEXT.meta)
-          .child(div().text_color(t.ansi2).child(`+${add}`)).child(div().text_color(t.ansi1).child(`−${del}`))))
-        .when(changes, (e) => e.child(this.group(t, [
-          this.segment(t, "view-unified", "Unified", !this.split, (cx) => this.split && this.toggleSplit(cx), "Unified (|)"),
-          this.segment(t, "view-split", "Split", this.split, (cx) => !this.split && this.toggleSplit(cx), "Split (|)"),
-        ])))
-        .child(this.menu(t, "view-menu", this.dropdown(t, "view-trigger", "View", "Wrapping, whole file, file list", this.openMenu === "view-menu"), views)))
+    return h_flex()
+      .flex_none()
+      .h(HEIGHT.toolbar)
+      .px(10)
+      .gap(8)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .bg(t.chrome)
+      .text_size(TEXT.ui)
+      .child(
+        this.group(
+          t,
+          TABS.map((x) =>
+            this.segment(t, `tab-${x.id}`, x.label, this.tab === x.id, (cx) => this.setTab(x.id, cx), `${x.label} (${x.key})`),
+          ),
+        ),
+      )
+      .when(Boolean(name), (el) =>
+        el.child(
+          h_flex()
+            .id("worktree")
+            .min_w(0)
+            .flex_shrink(1)
+            .gap(6)
+            .px(6)
+            .h(26)
+            .items_center()
+            .rounded(RADIUS.control)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip("Switch worktree (W)")
+            .on_click((_e, cx) => this.pickWorktree(cx))
+            .child(div().flex_shrink_0().text_color(t.foreground).child(name))
+            .child(div().min_w(0).text_color(t.dim).truncate().child(this.branch))
+            .when(Boolean(this.override), (e) =>
+              e.child(
+                div()
+                  .flex_none()
+                  .text_size(TEXT.meta)
+                  .px(4)
+                  .rounded(RADIUS.badge)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_color(t.muted)
+                  .child("pinned"),
+              ),
+            ),
+        ),
+      )
+      .when(changes, (el) =>
+        el
+          .child(
+            this.menu(
+              t,
+              "scope-menu",
+              this.dropdown(t, "scope-trigger", scope.label, "What to compare (u b t g)", this.openMenu === "scope-menu"),
+              SCOPES.map((s) => this.menuItem(t, `scope-${s.id}`, s.label, this.scope === s.id, s.key, (cx) => this.setScope(s.id, cx))),
+            ),
+          )
+          .when(Boolean(this.baseLabel), (e) =>
+            e.child(
+              h_flex()
+                .id("base")
+                .flex_none()
+                .h(26)
+                .px(6)
+                .gap(4)
+                .items_center()
+                .rounded(RADIUS.control)
+                .text_color(t.muted)
+                .when(pickable, (b) => b.cursor_pointer().hover((s) => s.bg(t.hover)))
+                .on_click((_e, cx) =>
+                  this.scope === "branch" ? this.pickBase(cx) : this.scope === "commits" ? this.pickCommits(cx) : null,
+                )
+                .tooltip(this.scope === "branch" ? "Pick the base (B)" : this.scope === "commits" ? "Pick commits (G)" : this.baseLabel)
+                .child(`vs ${this.baseLabel}`)
+                .when(pickable, (b) => b.child(svg(`${ASSET}/chevron-down.svg`).size(11).text_color(t.dim))),
+            ),
+          ),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .when(changes && Boolean(this.message), (e) => e.truncate().text_size(TEXT.meta).text_color(t.dim).child(this.message)),
+      )
+      .when(diffTab, (el) =>
+        el
+          .when(add > 0 || del > 0, (e) =>
+            e.child(
+              h_flex()
+                .flex_none()
+                .gap(6)
+                .text_size(TEXT.meta)
+                .child(div().text_color(t.ansi2).child(`+${add}`))
+                .child(div().text_color(t.ansi1).child(`−${del}`)),
+            ),
+          )
+          .when(changes, (e) =>
+            e.child(
+              this.group(t, [
+                this.segment(t, "view-unified", "Unified", !this.split, (cx) => this.split && this.toggleSplit(cx), "Unified (|)"),
+                this.segment(t, "view-split", "Split", this.split, (cx) => !this.split && this.toggleSplit(cx), "Split (|)"),
+              ]),
+            ),
+          )
+          .child(
+            this.menu(
+              t,
+              "view-menu",
+              this.dropdown(t, "view-trigger", "View", "Wrapping, whole file, file list", this.openMenu === "view-menu"),
+              views,
+            ),
+          ),
+      )
       .child(this.segment(t, "refresh", this.loading ? "Loading…" : "Refresh", false, (cx) => this.load(cx, true), "Refresh (r)"))
-      .child(this.segment(t, "help", "?", this.overlay === "help", (cx) => { this.overlay = this.overlay === "help" ? null : "help"; cx.notify(); }, "All keys (?)"));
+      .child(
+        this.segment(
+          t,
+          "help",
+          "?",
+          this.overlay === "help",
+          (cx) => {
+            this.overlay = this.overlay === "help" ? null : "help";
+            cx.notify();
+          },
+          "All keys (?)",
+        ),
+      );
   }
 
   renderNav(t, vertical) {
@@ -1383,74 +2116,241 @@ export default class Review extends View {
     const focused = this.area === "files";
     const empty = this.error || this.message || (this.loading ? "Loading…" : this.tab === "files" ? "No files" : "No changes");
     const box = vertical
-      ? div().w_full().flex_none().h(Math.min(220, Math.max(80, rows.length * NAV_ROW + 34)))
+      ? div()
+          .w_full()
+          .flex_none()
+          .h(Math.min(220, Math.max(80, rows.length * NAV_ROW + 34)))
       : div().w(this.nav.width).flex_none().h_full();
-    const edge = { left: "border_r", right: "border_l", top: "border_b", bottom: "border_t" }[vertical && this.nav.position !== "top" && this.nav.position !== "bottom" ? "top" : this.nav.position];
-    const title = this.tab === "files"
-      ? `${plural(this.all?.files.length ?? 0, "file")}${this.all?.truncated ? " (first 50,000)" : ""}`
-      : plural(this.files.length, "changed file");
+    const edge = { left: "border_r", right: "border_l", top: "border_b", bottom: "border_t" }[
+      vertical && this.nav.position !== "top" && this.nav.position !== "bottom" ? "top" : this.nav.position
+    ];
+    const title =
+      this.tab === "files"
+        ? `${plural(this.all?.files.length ?? 0, "file")}${this.all?.truncated ? " (first 50,000)" : ""}`
+        : plural(this.files.length, "changed file");
     const dark = settings()?.dark !== false;
-    const list = v_virtual_list("review-nav", rows.length, NAV_ROW, (i) => rows[i].key, (range) => rows.slice(range.start, range.end).map((r, k) => {
-      const i = range.start + k, n = r.path ? counts.get(r.path) ?? 0 : 0;
-      const selected = r.path && r.path === this.open, cursor = focused && i === this.navCursor;
-      return h_flex().w_full().h(NAV_ROW).flex_none().pl(8 + r.depth * 12).pr(8).gap(6).items_center().text_size(TEXT.body)
-        .when(Boolean(selected), (e) => e.bg(t.selected)).when(cursor, (e) => e.border_1().border_color(t.accent))
-        .child(r.dir ? svg(`${ASSET}/chevron-${r.open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
-        .child(image(iconFor(r.name.split("/").pop(), { dir: Boolean(r.dir), open: r.open, dark })).size(15).flex_none())
-        .child(div().flex_1().min_w(0).truncate()
-          .text_color(r.dir ? t.muted : this.tab === "files" && !r.changed ? t.muted : t.foreground).child(r.name))
-        .when(n > 0, (e) => e.child(div().px(5).rounded(RADIUS.card).bg(t.accent).text_color(t.accent_foreground).text_size(TEXT.meta).child(String(n))))
-        .when(Boolean(r.change), (e) => e.child(div().flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, r.change.status)).child(r.change.status)))
-        .when(r.add > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${r.add}`)))
-        .when(r.del > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${r.del}`)));
-    })).track_scroll(this.navList).on_item_click((key, cx) => {
-      this.handle.focus();
-      this.navCursor = rows.findIndex((r) => r.key === key);
-      if (key.startsWith("d:")) { this.area = "files"; this.toggleDir(key.slice(2), cx); }
-      else this.pickFile(key.slice(2), cx);
-    }).size_full();
-    return box[edge](1).border_color(focused ? t.accent : t.border).bg(t.chrome).flex().flex_col()
+    const list = v_virtual_list(
+      "review-nav",
+      rows.length,
+      NAV_ROW,
+      (i) => rows[i].key,
+      (range) =>
+        rows.slice(range.start, range.end).map((r, k) => {
+          const i = range.start + k,
+            n = r.path ? (counts.get(r.path) ?? 0) : 0;
+          const selected = r.path && r.path === this.open,
+            cursor = focused && i === this.navCursor;
+          return h_flex()
+            .w_full()
+            .h(NAV_ROW)
+            .flex_none()
+            .pl(8 + r.depth * 12)
+            .pr(8)
+            .gap(6)
+            .items_center()
+            .text_size(TEXT.body)
+            .when(Boolean(selected), (e) => e.bg(t.selected))
+            .when(cursor, (e) => e.border_1().border_color(t.accent))
+            .child(
+              r.dir
+                ? svg(`${ASSET}/chevron-${r.open ? "down" : "right"}.svg`)
+                    .size(11)
+                    .flex_none()
+                    .text_color(t.dim)
+                : div().w(11).flex_none(),
+            )
+            .child(
+              image(iconFor(r.name.split("/").pop(), { dir: Boolean(r.dir), open: r.open, dark }))
+                .size(15)
+                .flex_none(),
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_color(r.dir ? t.muted : this.tab === "files" && !r.changed ? t.muted : t.foreground)
+                .child(r.name),
+            )
+            .when(n > 0, (e) =>
+              e.child(div().px(5).rounded(RADIUS.card).bg(t.accent).text_color(t.accent_foreground).text_size(TEXT.meta).child(String(n))),
+            )
+            .when(Boolean(r.change), (e) =>
+              e.child(
+                div().flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, r.change.status)).child(r.change.status),
+              ),
+            )
+            .when(r.add > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${r.add}`)))
+            .when(r.del > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${r.del}`)));
+        }),
+    )
+      .track_scroll(this.navList)
+      .on_item_click((key, cx) => {
+        this.handle.focus();
+        this.navCursor = rows.findIndex((r) => r.key === key);
+        if (key.startsWith("d:")) {
+          this.area = "files";
+          this.toggleDir(key.slice(2), cx);
+        } else this.pickFile(key.slice(2), cx);
+      })
+      .size_full();
+    return box[edge](1)
+      .border_color(focused ? t.accent : t.border)
+      .bg(t.chrome)
+      .flex()
+      .flex_col()
       .child(h_flex().h(HEIGHT.row).flex_none().px(10).items_center().text_size(TEXT.meta).text_color(t.dim).child(title))
-      .child(div().flex_1().min_h(0).relative()
-        .child(rows.length ? list : div().p(10).text_size(TEXT.ui).text_color(this.error ? t.ansi1 : t.dim).child(empty))
-        .child(Scrollbar.vertical("review-nav").viewport_from_layout().absolute().inset_0()));
+      .child(
+        div()
+          .flex_1()
+          .min_h(0)
+          .relative()
+          .child(
+            rows.length
+              ? list
+              : div()
+                  .p(10)
+                  .text_size(TEXT.ui)
+                  .text_color(this.error ? t.ansi1 : t.dim)
+                  .child(empty),
+          )
+          .child(Scrollbar.vertical("review-nav").viewport_from_layout().absolute().inset_0()),
+      );
   }
 
   renderContent(t) {
     const stale = this.placed().filter((p) => p.i < 0).length;
     const markdown = this.markdown !== null && this.wantsMarkdown();
-    return v_flex().size_full().min_h(0)
-      .when(Boolean(this.open) && !this.showComments, (el) => el.child(h_flex().h(HEIGHT.row).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
-        .text_size(TEXT.meta).text_color(t.muted)
-        .child(image(iconFor(this.open.split("/").pop(), { dark: settings()?.dark !== false })).size(14).flex_none())
-        .child(div().min_w(0).truncate().child(this.open))
-        .when(stale > 0, (e) => e.child(div().id("stale").px(6).rounded(RADIUS.badge).border_1().border_color(t.border).text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
-          .on_click((_e, cx) => { this.showComments = true; cx.notify(); })
-          .child(`${plural(stale, "comment")} not in this view`)))
-        .child(div().flex_1())
-        .child(div().id("open-editor").px(6).rounded(RADIUS.badge).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Open in your editor (e)")
-          .on_click((_e, cx) => this.openEditor(cx)).child("Edit"))))
-      .when(Boolean(this.find), (el) => el.child(this.renderBar(t, "find", this.findInput,
-        this.find.matches.length ? `${this.find.at + 1}/${this.find.matches.length}` : this.findInput.value() ? "no matches" : "Enter next · Shift+Enter previous")))
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .when(Boolean(this.open) && !this.showComments, (el) =>
+        el.child(
+          h_flex()
+            .h(HEIGHT.row)
+            .flex_none()
+            .px(12)
+            .gap(8)
+            .items_center()
+            .border_b(1)
+            .border_color(t.border)
+            .text_size(TEXT.meta)
+            .text_color(t.muted)
+            .child(
+              image(iconFor(this.open.split("/").pop(), { dark: settings()?.dark !== false }))
+                .size(14)
+                .flex_none(),
+            )
+            .child(div().min_w(0).truncate().child(this.open))
+            .when(stale > 0, (e) =>
+              e.child(
+                div()
+                  .id("stale")
+                  .px(6)
+                  .rounded(RADIUS.badge)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    this.showComments = true;
+                    cx.notify();
+                  })
+                  .child(`${plural(stale, "comment")} not in this view`),
+              ),
+            )
+            .child(div().flex_1())
+            .child(
+              div()
+                .id("open-editor")
+                .px(6)
+                .rounded(RADIUS.badge)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .tooltip("Open in your editor (e)")
+                .on_click((_e, cx) => this.openEditor(cx))
+                .child("Edit"),
+            ),
+        ),
+      )
+      .when(Boolean(this.find), (el) =>
+        el.child(
+          this.renderBar(
+            t,
+            "find",
+            this.findInput,
+            this.find.matches.length
+              ? `${this.find.at + 1}/${this.find.matches.length}`
+              : this.findInput.value()
+                ? "no matches"
+                : "Enter next · Shift+Enter previous",
+          ),
+        ),
+      )
       .when(this.goto, (el) => el.child(this.renderBar(t, "goto", this.gotoInput, "Enter to jump")))
       .child(this.showComments ? this.renderCommentList(t) : markdown ? this.renderMarkdown(t) : this.renderDiff(t))
       .when(Boolean(this.composing), (el) => el.child(this.renderComposer(t)));
   }
 
   renderBar(t, id, input, hint) {
-    return h_flex().flex_none().h(HEIGHT.toolbar).px(10).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
-      .child(div().text_size(TEXT.meta).text_color(t.muted).child(id === "find" ? "Find" : "Go to line"))
-      .child(div().id(`${id}-box`).flex_1().h(26).px(8).flex().items_center().rounded(RADIUS.control).border_1()
-        .border_color(this.typing === id ? t.accent : t.border).bg(t.background)
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Input.new(input).w_full().text_size(TEXT.ui)))
+    return h_flex()
+      .flex_none()
+      .h(HEIGHT.toolbar)
+      .px(10)
+      .gap(8)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .bg(t.chrome)
+      .child(
+        div()
+          .text_size(TEXT.meta)
+          .text_color(t.muted)
+          .child(id === "find" ? "Find" : "Go to line"),
+      )
+      .child(
+        div()
+          .id(`${id}-box`)
+          .flex_1()
+          .h(26)
+          .px(8)
+          .flex()
+          .items_center()
+          .rounded(RADIUS.control)
+          .border_1()
+          .border_color(this.typing === id ? t.accent : t.border)
+          .bg(t.background)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(input).w_full().text_size(TEXT.ui)),
+      )
       .child(div().text_size(TEXT.meta).text_color(t.dim).child(hint))
-      .child(div().id(`${id}-close`).px(6).rounded(RADIUS.badge).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { if (id === "find") this.find = null; else this.goto = false; this.handle.focus(); cx.notify(); }).child("Close"));
+      .child(
+        div()
+          .id(`${id}-close`)
+          .px(6)
+          .rounded(RADIUS.badge)
+          .cursor_pointer()
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            if (id === "find") this.find = null;
+            else this.goto = false;
+            this.handle.focus();
+            cx.notify();
+          })
+          .child("Close"),
+      );
   }
 
   renderMarkdown(t) {
-    return v_flex().id("review-md").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14)
+    return v_flex()
+      .id("review-md")
+      .flex_1()
+      .min_h(0)
+      .overflow_y_scrollbar()
+      .px(18)
+      .py(14)
       .child(TextView.markdown(`review-md-${this.open}`, this.markdown).raw_html(false).selectable(true).text_size(TEXT.body));
   }
 
@@ -1465,34 +2365,90 @@ export default class Review extends View {
     const font = settings().font_family ?? "JetBrains Mono";
     const scrollX = !this.wrap;
     const text = this.longest * m.char;
-    const minWidth = !scrollX ? 0 : built.mode === "split" ? 2 * (text + m.gutter + 3 + 24)
-      : Math.max(300, text + (built.mode === "content" ? m.gutter + 8 : m.gutter * 2 + 16) + 3 + 40);
+    const minWidth = !scrollX
+      ? 0
+      : built.mode === "split"
+        ? 2 * (text + m.gutter + 3 + 24)
+        : Math.max(300, text + (built.mode === "content" ? m.gutter + 8 : m.gutter * 2 + 16) + 3 + 40);
     // A virtual list fills its parent's width whatever its rows hold, so long lines need the
     // list itself made wide, inside a scroller with a bar that always shows. The scroller
     // owns both axes: one that owns only x turns the vertical wheel into sideways scrolling.
     const width = scrollX && minWidth > this.diffWidth ? minWidth : 0;
     this.scrollWidth = width;
-    const list = v_virtual_list("review-diff", built.items.length, built.heights, (i) => built.items[i].key,
-      (range) => built.items.slice(range.start, range.end).map((it) => width ? div().w(width).flex_none().child(this.renderItem(it, ctx)) : this.renderItem(it, ctx)))
-      .track_scroll(this.list).on_item_click((key, cx) => this.onItemClick(key, cx)).h_full().when(Boolean(width), (e) => e.w(width).flex_none()).when(!width, (e) => e.w_full());
-    const placeholder = this.error && this.tab !== "pr" && (this.files.length || this.all) ? this.error
-      : !this.open ? (this.tab === "files" ? "Pick a file, or press / to search" : this.files.length ? "Select a file" : null) : this.fileNote;
-    return div().id("review-diff-area").flex_1().min_h(0).relative().font_family(font).text_size(m.size)
-      .on_size_change((size, cx) => { this.diffWidth = size.width / (settings().zoom ?? 1); cx.notify(); })
+    const list = v_virtual_list(
+      "review-diff",
+      built.items.length,
+      built.heights,
+      (i) => built.items[i].key,
+      (range) =>
+        built.items
+          .slice(range.start, range.end)
+          .map((it) => (width ? div().w(width).flex_none().child(this.renderItem(it, ctx)) : this.renderItem(it, ctx))),
+    )
+      .track_scroll(this.list)
+      .on_item_click((key, cx) => this.onItemClick(key, cx))
+      .h_full()
+      .when(Boolean(width), (e) => e.w(width).flex_none())
+      .when(!width, (e) => e.w_full());
+    const placeholder =
+      this.error && this.tab !== "pr" && (this.files.length || this.all)
+        ? this.error
+        : !this.open
+          ? this.tab === "files"
+            ? "Pick a file, or press / to search"
+            : this.files.length
+              ? "Select a file"
+              : null
+          : this.fileNote;
+    return div()
+      .id("review-diff-area")
+      .flex_1()
+      .min_h(0)
+      .relative()
+      .font_family(font)
+      .text_size(m.size)
+      .on_size_change((size, cx) => {
+        this.diffWidth = size.width / (settings().zoom ?? 1);
+        cx.notify();
+      })
       .on_mouse_down("left", (e, _cx) => {
         const zoom = settings().zoom ?? 1;
-        this.press = { x: (e.local_position?.x ?? 0) / zoom, y: (e.local_position?.y ?? 0) / zoom, offset: this.list.offset().y, shift: e.modifiers.shift };
+        this.press = {
+          x: (e.local_position?.x ?? 0) / zoom,
+          y: (e.local_position?.y ?? 0) / zoom,
+          offset: this.list.offset().y,
+          shift: e.modifiers.shift,
+        };
         this.dragMoved = false;
       })
       .on_mouse_move((e, cx) => this.onDrag(e, cx))
-      .child(width
-        ? div().id("review-diff-x").absolute().inset_0().overflow_scroll().track_scroll(this.listX).child(list)
-        : div().absolute().inset_0().child(list))
+      .child(
+        width
+          ? div().id("review-diff-x").absolute().inset_0().overflow_scroll().track_scroll(this.listX).child(list)
+          : div().absolute().inset_0().child(list),
+      )
       .child(Scrollbar.vertical("review-diff").viewport_from_layout().absolute().inset_0())
-      .when(Boolean(width), (e) => e.child(Scrollbar.horizontal("review-diff-x").mode("always")
-        .scroll_size(width, this.list.viewport_size().height || 0).absolute().inset_0()))
-      .when(Boolean(placeholder), (e) => e.child(div().absolute().top(10).left(14).text_size(TEXT.ui).text_color(this.error ? t.ansi1 : t.dim)
-        .font_family(settings().ui_font_family ?? "Geist").child(placeholder)));
+      .when(Boolean(width), (e) =>
+        e.child(
+          Scrollbar.horizontal("review-diff-x")
+            .mode("always")
+            .scroll_size(width, this.list.viewport_size().height || 0)
+            .absolute()
+            .inset_0(),
+        ),
+      )
+      .when(Boolean(placeholder), (e) =>
+        e.child(
+          div()
+            .absolute()
+            .top(10)
+            .left(14)
+            .text_size(TEXT.ui)
+            .text_color(this.error ? t.ansi1 : t.dim)
+            .font_family(settings().ui_font_family ?? "Geist")
+            .child(placeholder),
+        ),
+      );
   }
 
   renderItem(item, ctx) {
@@ -1501,18 +2457,34 @@ export default class Review extends View {
     if (item.row !== undefined) return this.renderRow(item.row, ctx);
     const pair = this.pairs[item.pair];
     if (pair.hunk) return this.hunkRow(pair.hunk, t, m);
-    const li = pair.left?.index ?? -1, ri = pair.right?.index ?? -1;
-    return h_flex().w_full().flex_none().items_start()
+    const li = pair.left?.index ?? -1,
+      ri = pair.right?.index ?? -1;
+    return h_flex()
+      .w_full()
+      .flex_none()
+      .items_start()
       .child(this.half(pair.left, li, "old", ctx).border_r(1).border_color(t.border))
       .child(this.half(pair.right, ri, "new", ctx));
   }
 
   hunkRow(row, t, m) {
-    return div().w_full().h(m.row).flex_none().px(12).flex().items_center().truncate().bg(t.raised).text_color(t.dim)
-      .when(row.index === this.cursor, (e) => e.text_color(t.foreground)).child(row.text);
+    return div()
+      .w_full()
+      .h(m.row)
+      .flex_none()
+      .px(12)
+      .flex()
+      .items_center()
+      .truncate()
+      .bg(t.raised)
+      .text_color(t.dim)
+      .when(row.index === this.cursor, (e) => e.text_color(t.foreground))
+      .child(row.text);
   }
 
-  tint(kind, t) { return kind === "+" ? t.ansi2 + "1f" : kind === "-" ? t.ansi1 + "1f" : null; }
+  tint(kind, t) {
+    return kind === "+" ? t.ansi2 + "1f" : kind === "-" ? t.ansi1 + "1f" : null;
+  }
 
   // The text of a row as highlighted spans, cut into wrapped lines.
   textLines(row, { t, m, lang, cols }) {
@@ -1522,8 +2494,11 @@ export default class Review extends View {
     return points.map((start, i) => {
       const end = points[i + 1] ?? row.text.length;
       const parts = points.length === 1 ? spans : sliceSpans(spans, start, end);
-      return h_flex().h(m.row).flex_none().whitespace_nowrap()
-        .children(parts.map((s) => s.kind ? div().text_color(colors[s.kind]).child(s.text) : div().child(s.text)));
+      return h_flex()
+        .h(m.row)
+        .flex_none()
+        .whitespace_nowrap()
+        .children(parts.map((s) => (s.kind ? div().text_color(colors[s.kind]).child(s.text) : div().child(s.text))));
     });
   }
 
@@ -1535,13 +2510,44 @@ export default class Review extends View {
     const selected = i >= lo && i <= hi && (this.anchor >= 0 || i === this.cursor);
     const commented = (marked.has(`new:${row.new}`) && row.kind !== "-") || (marked.has(`old:${row.old}`) && row.kind !== "+");
     const bg = selected ? t.selection : found.has(i) ? t.ansi3 + "38" : this.tint(row.kind, t);
-    const num = (n) => div().w(m.gutter).h(m.row).flex_none().pr(6).flex().items_center().justify_end().text_color(t.dim).child(n === undefined ? "" : String(n));
-    return h_flex().w_full().flex_none().items_start().when(Boolean(bg), (e) => e.bg(bg))
-      .child(div().w(3).self_stretch().flex_none().when(commented, (e) => e.bg(t.accent)).when(i === this.cursor && !commented, (e) => e.bg(t.foreground)))
+    const num = (n) =>
+      div()
+        .w(m.gutter)
+        .h(m.row)
+        .flex_none()
+        .pr(6)
+        .flex()
+        .items_center()
+        .justify_end()
+        .text_color(t.dim)
+        .child(n === undefined ? "" : String(n));
+    return h_flex()
+      .w_full()
+      .flex_none()
+      .items_start()
+      .when(Boolean(bg), (e) => e.bg(bg))
+      .child(
+        div()
+          .w(3)
+          .self_stretch()
+          .flex_none()
+          .when(commented, (e) => e.bg(t.accent))
+          .when(i === this.cursor && !commented, (e) => e.bg(t.foreground)),
+      )
       .when(mode !== "content", (e) => e.child(num(row.old)))
       .child(num(row.new))
-      .when(mode !== "content", (e) => e.child(div().w(16).h(m.row).flex_none().flex().items_center()
-        .text_color(row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim).child(row.kind.trim())))
+      .when(mode !== "content", (e) =>
+        e.child(
+          div()
+            .w(16)
+            .h(m.row)
+            .flex_none()
+            .flex()
+            .items_center()
+            .text_color(row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim)
+            .child(row.kind.trim()),
+        ),
+      )
       .when(mode === "content", (e) => e.child(div().w(8).flex_none()))
       .child(v_flex().flex_1().min_w(0).children(this.textLines(row, ctx)));
   }
@@ -1554,56 +2560,197 @@ export default class Review extends View {
     const n = side === "old" ? row.old : row.new;
     const commented = marked.has(`${side}:${n}`);
     const bg = selected ? t.selection : found.has(i) ? t.ansi3 + "38" : this.tint(row.kind, t);
-    return el.when(Boolean(bg), (e) => e.bg(bg))
-      .child(div().w(3).self_stretch().flex_none().when(commented, (e) => e.bg(t.accent)).when(i === this.cursor && this.side === side && !commented, (e) => e.bg(t.foreground)))
-      .child(div().w(m.gutter).h(m.row).flex_none().pr(6).flex().items_center().justify_end().text_color(t.dim).child(String(n ?? "")))
+    return el
+      .when(Boolean(bg), (e) => e.bg(bg))
+      .child(
+        div()
+          .w(3)
+          .self_stretch()
+          .flex_none()
+          .when(commented, (e) => e.bg(t.accent))
+          .when(i === this.cursor && this.side === side && !commented, (e) => e.bg(t.foreground)),
+      )
+      .child(
+        div()
+          .w(m.gutter)
+          .h(m.row)
+          .flex_none()
+          .pr(6)
+          .flex()
+          .items_center()
+          .justify_end()
+          .text_color(t.dim)
+          .child(String(n ?? "")),
+      )
       .child(v_flex().flex_1().min_w(0).overflow_hidden().children(this.textLines(row, ctx)));
   }
 
   renderComment(c, stale, t) {
-    return div().w_full().h(this.commentHeight(c)).flex_none().py(4).pl(24)
-      .child(v_flex().w(this.commentWidth()).h_full().overflow_hidden().px(12).py(6).gap(2).rounded(RADIUS.card).border_1()
-        .border_color(stale ? t.border : t.accent).bg(t.surface)
-        .font_family(settings().ui_font_family ?? "Geist").text_size(TEXT.body).cursor_pointer()
-        .child(div().text_size(TEXT.meta).text_color(t.dim).child(`${location(c)}${stale ? " · code changed since" : ""} · click or e to edit, d to delete`))
-        .child(div().whitespace_normal().text_color(t.foreground).child(c.text)));
+    return div()
+      .w_full()
+      .h(this.commentHeight(c))
+      .flex_none()
+      .py(4)
+      .pl(24)
+      .child(
+        v_flex()
+          .w(this.commentWidth())
+          .h_full()
+          .overflow_hidden()
+          .px(12)
+          .py(6)
+          .gap(2)
+          .rounded(RADIUS.card)
+          .border_1()
+          .border_color(stale ? t.border : t.accent)
+          .bg(t.surface)
+          .font_family(settings().ui_font_family ?? "Geist")
+          .text_size(TEXT.body)
+          .cursor_pointer()
+          .child(
+            div()
+              .text_size(TEXT.meta)
+              .text_color(t.dim)
+              .child(`${location(c)}${stale ? " · code changed since" : ""} · click or e to edit, d to delete`),
+          )
+          .child(div().whitespace_normal().text_color(t.foreground).child(c.text)),
+      );
   }
 
   renderComposer(t) {
     const draft = this.composing;
-    return v_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border).bg(t.chrome)
-      .child(h_flex().gap(8).items_center().text_size(TEXT.ui)
-        .child(div().text_color(t.muted).child(draft.id !== null ? "Edit comment" : "New comment"))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(location(draft.anchor))))
-      .child(div().id("review-composer").w_full().px(10).py(6).rounded(RADIUS.control).border_1().border_color(this.typing === "composer" ? t.accent : t.border).bg(t.background)
-        .cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Textarea.new(this.composer).w_full().text_size(TEXT.body).text_color(t.foreground)))
-      .child(h_flex().gap(8).justify_end()
-        .when(draft.id !== null, (el) => el.child(this.button(t, "composer-delete", "Delete", false, (cx) => this.deleteComment(draft.id, cx))))
-        .child(this.button(t, "composer-cancel", "Cancel", false, (cx) => this.cancelComment(cx)))
-        .child(this.button(t, "composer-save", "Save", true, (cx) => this.saveComment(cx))));
+    return v_flex()
+      .flex_none()
+      .p(10)
+      .gap(8)
+      .border_t(1)
+      .border_color(t.border)
+      .bg(t.chrome)
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .text_size(TEXT.ui)
+          .child(
+            div()
+              .text_color(t.muted)
+              .child(draft.id !== null ? "Edit comment" : "New comment"),
+          )
+          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(location(draft.anchor))),
+      )
+      .child(
+        div()
+          .id("review-composer")
+          .w_full()
+          .px(10)
+          .py(6)
+          .rounded(RADIUS.control)
+          .border_1()
+          .border_color(this.typing === "composer" ? t.accent : t.border)
+          .bg(t.background)
+          .cursor_text()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Textarea.new(this.composer).w_full().text_size(TEXT.body).text_color(t.foreground)),
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .justify_end()
+          .when(draft.id !== null, (el) =>
+            el.child(this.button(t, "composer-delete", "Delete", false, (cx) => this.deleteComment(draft.id, cx))),
+          )
+          .child(this.button(t, "composer-cancel", "Cancel", false, (cx) => this.cancelComment(cx)))
+          .child(this.button(t, "composer-save", "Save", true, (cx) => this.saveComment(cx))),
+      );
   }
 
   renderCommentList(t) {
     const sorted = [...this.comments].sort(byPlace);
-    const staleIds = new Set(this.placed().filter((p) => p.stale).map((p) => p.c.id));
-    return div().flex_1().min_h(0).relative()
-      .child(v_flex().id("review-comments").absolute().inset_0().overflow_y_scroll().p(12).gap(8)
-        .child(h_flex().gap(8).items_center().text_size(TEXT.ui).text_color(t.muted)
-          .child(div().flex_1().child(`${plural(sorted.length, "comment")} · they go in one message, by file and line`))
-          .child(this.button(t, "list-settings", "Review prefix…", false, () => this.openSettings())))
-        .when(!sorted.length, (el) => el.child(div().text_color(t.dim).text_size(TEXT.ui).child("No comments yet. Select lines in the diff and press c.")))
-        .children(sorted.map((c) => v_flex().id(`comment-${c.id}`).flex_none().p(10).gap(4).rounded(RADIUS.card).border_1()
-          .border_color(t.border).bg(t.surface)
-          .cursor_pointer().hover((s) => s.border_color(t.accent))
-          .on_click((_e, cx) => this.goToComment(c, cx))
-          .child(h_flex().gap(8).text_size(TEXT.meta)
-            .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(location(c) + (staleIds.has(c.id) ? " · code changed since" : "")))
-            .child(div().id(`comment-del-${c.id}`).px(6).rounded(RADIUS.badge).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.ansi1))
-              .on_click((_e, cx) => { cx.stop_propagation(); this.deleteComment(c.id, cx); }).child("Delete")))
-          .child(div().font_family(settings().font_family ?? "JetBrains Mono").text_size(TEXT.meta).text_color(t.dim).whitespace_normal()
-            .child(c.lines.split("\n").slice(0, 4).join("\n") + (c.lines.split("\n").length > 4 ? "\n…" : "")))
-          .child(div().text_size(TEXT.body).whitespace_normal().child(c.text)))))
+    const staleIds = new Set(
+      this.placed()
+        .filter((p) => p.stale)
+        .map((p) => p.c.id),
+    );
+    return div()
+      .flex_1()
+      .min_h(0)
+      .relative()
+      .child(
+        v_flex()
+          .id("review-comments")
+          .absolute()
+          .inset_0()
+          .overflow_y_scroll()
+          .p(12)
+          .gap(8)
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .text_size(TEXT.ui)
+              .text_color(t.muted)
+              .child(
+                div()
+                  .flex_1()
+                  .child(`${plural(sorted.length, "comment")} · they go in one message, by file and line`),
+              )
+              .child(this.button(t, "list-settings", "Review prefix…", false, () => this.openSettings())),
+          )
+          .when(!sorted.length, (el) =>
+            el.child(div().text_color(t.dim).text_size(TEXT.ui).child("No comments yet. Select lines in the diff and press c.")),
+          )
+          .children(
+            sorted.map((c) =>
+              v_flex()
+                .id(`comment-${c.id}`)
+                .flex_none()
+                .p(10)
+                .gap(4)
+                .rounded(RADIUS.card)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface)
+                .cursor_pointer()
+                .hover((s) => s.border_color(t.accent))
+                .on_click((_e, cx) => this.goToComment(c, cx))
+                .child(
+                  h_flex()
+                    .gap(8)
+                    .text_size(TEXT.meta)
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .text_color(t.muted)
+                        .child(location(c) + (staleIds.has(c.id) ? " · code changed since" : "")),
+                    )
+                    .child(
+                      div()
+                        .id(`comment-del-${c.id}`)
+                        .px(6)
+                        .rounded(RADIUS.badge)
+                        .text_color(t.dim)
+                        .hover((s) => s.bg(t.hover).text_color(t.ansi1))
+                        .on_click((_e, cx) => {
+                          cx.stop_propagation();
+                          this.deleteComment(c.id, cx);
+                        })
+                        .child("Delete"),
+                    ),
+                )
+                .child(
+                  div()
+                    .font_family(settings().font_family ?? "JetBrains Mono")
+                    .text_size(TEXT.meta)
+                    .text_color(t.dim)
+                    .whitespace_normal()
+                    .child(c.lines.split("\n").slice(0, 4).join("\n") + (c.lines.split("\n").length > 4 ? "\n…" : "")),
+                )
+                .child(div().text_size(TEXT.body).whitespace_normal().child(c.text)),
+            ),
+          ),
+      )
       .child(Scrollbar.vertical("review-comments").absolute().inset_0());
   }
 
@@ -1617,130 +2764,462 @@ export default class Review extends View {
     if (state.error) return message(state.error, t.ansi1);
     if (state.none) return message(state.reason ?? `No pull request for ${this.branch}.`);
     const pr = state.pr;
-    const pill = (text, color) => div().px(8).py(1).rounded(RADIUS.card).text_size(TEXT.meta).bg(color + "30").text_color(color).child(text);
+    const pill = (text, color) =>
+      div()
+        .px(8)
+        .py(1)
+        .rounded(RADIUS.card)
+        .text_size(TEXT.meta)
+        .bg(color + "30")
+        .text_color(color)
+        .child(text);
     const stateColor = { open: t.ansi2, merged: t.ansi5, closed: t.ansi1 }[pr.state];
-    const sync = pr.sync ? (pr.sync.ahead && pr.sync.behind ? `${pr.sync.ahead} unpushed, ${pr.sync.behind} behind`
-      : pr.sync.ahead ? `${pr.sync.ahead} unpushed` : pr.sync.behind ? `${pr.sync.behind} behind the PR` : "in sync") : "PR head not fetched";
+    const sync = pr.sync
+      ? pr.sync.ahead && pr.sync.behind
+        ? `${pr.sync.ahead} unpushed, ${pr.sync.behind} behind`
+        : pr.sync.ahead
+          ? `${pr.sync.ahead} unpushed`
+          : pr.sync.behind
+            ? `${pr.sync.behind} behind the PR`
+            : "in sync"
+      : "PR head not fetched";
     const dot = { success: t.ansi2, failure: t.ansi1, running: t.muted, pending: t.dim, skipped: t.dim };
-    const checks = [...pr.checks].sort((a, b) => ["failure", "running", "pending", "success", "skipped"].indexOf(a.status) - ["failure", "running", "pending", "success", "skipped"].indexOf(b.status));
-    return div().flex_1().min_h(0).relative()
-      .child(v_flex().id("review-pr").absolute().inset_0().overflow_y_scroll().p(16).gap(14)
-        .child(v_flex().gap(8)
-          .child(h_flex().gap(8).items_center()
-            .child(div().text_size(TEXT.title).font_semibold().min_w(0).child(`#${pr.number} ${pr.title}`))
-            .child(div().flex_1())
-            .child(this.button(t, "pr-open", "Open in browser", false, (cx) => cx.open_url(pr.url)))
-            .child(this.button(t, "pr-refresh", "Refresh", false, (cx) => this.load(cx, true))))
-          .child(h_flex().gap(8).items_center().flex_wrap().text_size(TEXT.ui).text_color(t.muted)
-            .child(pill(pr.draft ? "draft" : pr.state, pr.draft ? t.dim : stateColor))
-            .child(div().child(`${pr.author} · ${pr.head}${pr.fork ? " (fork)" : ""} → ${pr.base}`))
-            .when(pr.merge !== "clean", (e) => e.child(pill(pr.merge, t.ansi1)))
-            .when(Boolean(pr.decision), (e) => e.child(pill(pr.decision.toLowerCase().replace(/_/g, " "), t.muted)))
-            .child(div().text_color(t.dim).child(sync))))
-        .when(checks.length > 0, (el) => el.child(v_flex().gap(4)
-          .child(div().text_size(TEXT.ui).font_semibold().child(`Checks · ${checksSummary(checks)}`))
-          .child(h_flex().flex_wrap().gap(6).children(checks.map((c, i) => h_flex().id(`check-${i}`).gap(5).px(8).py(2).rounded(RADIUS.control)
-            .border_1().border_color(t.border).text_size(TEXT.meta)
-            .child(div().w(7).h(7).rounded(RADIUS.badge).bg(dot[c.status])).child(c.name))))))
-        .child(v_flex().gap(6).p(12).rounded(RADIUS.card).border_1().border_color(t.border).bg(t.surface)
-          .child(div().text_size(TEXT.meta).text_color(t.dim).child("Description"))
-          .child(pr.body.trim() ? TextView.markdown(`pr-body-${pr.number}`, pr.body).raw_html(false).selectable(true).text_size(TEXT.body)
-            : div().text_size(TEXT.body).text_color(t.dim).child("No description.")))
-        .child(div().text_size(TEXT.ui).font_semibold().child(plural(pr.cards.length, "comment")))
-        .children(pr.cards.map((c, i) => this.renderPrCard(c, i, t))))
+    const checks = [...pr.checks].sort(
+      (a, b) =>
+        ["failure", "running", "pending", "success", "skipped"].indexOf(a.status) -
+        ["failure", "running", "pending", "success", "skipped"].indexOf(b.status),
+    );
+    return div()
+      .flex_1()
+      .min_h(0)
+      .relative()
+      .child(
+        v_flex()
+          .id("review-pr")
+          .absolute()
+          .inset_0()
+          .overflow_y_scroll()
+          .p(16)
+          .gap(14)
+          .child(
+            v_flex()
+              .gap(8)
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(div().text_size(TEXT.title).font_semibold().min_w(0).child(`#${pr.number} ${pr.title}`))
+                  .child(div().flex_1())
+                  .child(this.button(t, "pr-open", "Open in browser", false, (cx) => cx.open_url(pr.url)))
+                  .child(this.button(t, "pr-refresh", "Refresh", false, (cx) => this.load(cx, true))),
+              )
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .flex_wrap()
+                  .text_size(TEXT.ui)
+                  .text_color(t.muted)
+                  .child(pill(pr.draft ? "draft" : pr.state, pr.draft ? t.dim : stateColor))
+                  .child(div().child(`${pr.author} · ${pr.head}${pr.fork ? " (fork)" : ""} → ${pr.base}`))
+                  .when(pr.merge !== "clean", (e) => e.child(pill(pr.merge, t.ansi1)))
+                  .when(Boolean(pr.decision), (e) => e.child(pill(pr.decision.toLowerCase().replace(/_/g, " "), t.muted)))
+                  .child(div().text_color(t.dim).child(sync)),
+              ),
+          )
+          .when(checks.length > 0, (el) =>
+            el.child(
+              v_flex()
+                .gap(4)
+                .child(
+                  div()
+                    .text_size(TEXT.ui)
+                    .font_semibold()
+                    .child(`Checks · ${checksSummary(checks)}`),
+                )
+                .child(
+                  h_flex()
+                    .flex_wrap()
+                    .gap(6)
+                    .children(
+                      checks.map((c, i) =>
+                        h_flex()
+                          .id(`check-${i}`)
+                          .gap(5)
+                          .px(8)
+                          .py(2)
+                          .rounded(RADIUS.control)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(TEXT.meta)
+                          .child(div().w(7).h(7).rounded(RADIUS.badge).bg(dot[c.status]))
+                          .child(c.name),
+                      ),
+                    ),
+                ),
+            ),
+          )
+          .child(
+            v_flex()
+              .gap(6)
+              .p(12)
+              .rounded(RADIUS.card)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.surface)
+              .child(div().text_size(TEXT.meta).text_color(t.dim).child("Description"))
+              .child(
+                pr.body.trim()
+                  ? TextView.markdown(`pr-body-${pr.number}`, pr.body).raw_html(false).selectable(true).text_size(TEXT.body)
+                  : div().text_size(TEXT.body).text_color(t.dim).child("No description."),
+              ),
+          )
+          .child(div().text_size(TEXT.ui).font_semibold().child(plural(pr.cards.length, "comment")))
+          .children(pr.cards.map((c, i) => this.renderPrCard(c, i, t))),
+      )
       .child(Scrollbar.vertical("review-pr").absolute().inset_0());
   }
 
   renderPrCard(c, i, t) {
-    const tag = (text, color) => div().px(6).rounded(RADIUS.badge).text_size(TEXT.meta).bg(color + "30").text_color(color).child(text);
-    return v_flex().id(`pr-card-${i}`).flex_none().gap(6).p(12).rounded(RADIUS.card).border_1().border_color(t.border).bg(t.surface)
+    const tag = (text, color) =>
+      div()
+        .px(6)
+        .rounded(RADIUS.badge)
+        .text_size(TEXT.meta)
+        .bg(color + "30")
+        .text_color(color)
+        .child(text);
+    return v_flex()
+      .id(`pr-card-${i}`)
+      .flex_none()
+      .gap(6)
+      .p(12)
+      .rounded(RADIUS.card)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.surface)
       .when(c.resolved || c.outdated, (e) => e.opacity(0.7))
-      .child(h_flex().gap(8).items_center().text_size(TEXT.meta)
-        .child(div().font_semibold().child(c.author))
-        .child(div().id(`pr-anchor-${i}`).min_w(0).truncate().text_color(c.path ? t.accent : t.muted)
-          .when(Boolean(c.path), (e) => e.cursor_pointer().hover((s) => s.underline()).tooltip("Open this file")
-            .on_click((_e, cx) => this.openPath(c.path, c.line, cx)))
-          .child(c.anchor))
-        .when(c.resolved, (e) => e.child(tag("resolved", t.ansi2)))
-        .when(c.outdated, (e) => e.child(tag("outdated", t.muted)))
-        .child(div().flex_1())
-        .child(div().text_color(t.dim).child(ago(c.at))))
-      .when(Boolean(c.snippet), (e) => e.child(div().px(8).py(4).rounded(RADIUS.control).bg(t.background).font_family(settings().font_family ?? "JetBrains Mono")
-        .text_size(TEXT.meta).text_color(t.dim).whitespace_normal().child(c.snippet.split("\n").slice(-4).join("\n"))))
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .text_size(TEXT.meta)
+          .child(div().font_semibold().child(c.author))
+          .child(
+            div()
+              .id(`pr-anchor-${i}`)
+              .min_w(0)
+              .truncate()
+              .text_color(c.path ? t.accent : t.muted)
+              .when(Boolean(c.path), (e) =>
+                e
+                  .cursor_pointer()
+                  .hover((s) => s.underline())
+                  .tooltip("Open this file")
+                  .on_click((_e, cx) => this.openPath(c.path, c.line, cx)),
+              )
+              .child(c.anchor),
+          )
+          .when(c.resolved, (e) => e.child(tag("resolved", t.ansi2)))
+          .when(c.outdated, (e) => e.child(tag("outdated", t.muted)))
+          .child(div().flex_1())
+          .child(div().text_color(t.dim).child(ago(c.at))),
+      )
+      .when(Boolean(c.snippet), (e) =>
+        e.child(
+          div()
+            .px(8)
+            .py(4)
+            .rounded(RADIUS.control)
+            .bg(t.background)
+            .font_family(settings().font_family ?? "JetBrains Mono")
+            .text_size(TEXT.meta)
+            .text_color(t.dim)
+            .whitespace_normal()
+            .child(c.snippet.split("\n").slice(-4).join("\n")),
+        ),
+      )
       .child(c.body.trim() ? TextView.markdown(`pr-card-body-${i}`, c.body).raw_html(false).selectable(true).text_size(TEXT.body) : div())
-      .children(c.replies.map((r, j) => v_flex().gap(2).pl(12).border_l(2).border_color(t.border)
-        .child(h_flex().gap(8).text_size(TEXT.meta).child(div().font_semibold().child(r.author)).child(div().text_color(t.dim).child(ago(r.at))))
-        .child(TextView.markdown(`pr-reply-${i}-${j}`, r.body).raw_html(false).selectable(true).text_size(TEXT.body))));
+      .children(
+        c.replies.map((r, j) =>
+          v_flex()
+            .gap(2)
+            .pl(12)
+            .border_l(2)
+            .border_color(t.border)
+            .child(
+              h_flex()
+                .gap(8)
+                .text_size(TEXT.meta)
+                .child(div().font_semibold().child(r.author))
+                .child(div().text_color(t.dim).child(ago(r.at))),
+            )
+            .child(TextView.markdown(`pr-reply-${i}-${j}`, r.body).raw_html(false).selectable(true).text_size(TEXT.body)),
+        ),
+      );
   }
 
   // --- overlays ---------------------------------------------------------------------------
 
   dialog(t, id, width, body, onClose) {
-    return div().id(`${id}-backdrop`).absolute().inset_0().bg(t.canvas + "99").flex().flex_col().items_center().pt(56)
+    return div()
+      .id(`${id}-backdrop`)
+      .absolute()
+      .inset_0()
+      .bg(t.canvas + "99")
+      .flex()
+      .flex_col()
+      .items_center()
+      .pt(56)
       .on_mouse_down("left", (_e, cx) => onClose(cx))
-      .child(v_flex().id(id).w(Math.min(width, Math.max(280, this.size.width - 40))).max_h(Math.max(240, this.size.height - 80))
-        .rounded(RADIUS.card).border_1().border_color(t.border).bg(t.popover).shadow_lg().overflow_hidden()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(body));
+      .child(
+        v_flex()
+          .id(id)
+          .w(Math.min(width, Math.max(280, this.size.width - 40)))
+          .max_h(Math.max(240, this.size.height - 80))
+          .rounded(RADIUS.card)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.popover)
+          .shadow_lg()
+          .overflow_hidden()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(body),
+      );
   }
 
   renderPicker(t) {
     const p = this.picker;
-    const rows = p.shown.map((it, i) => h_flex().id(`pick-${p.kind}-${i}`).flex_none().min_h(30).px(10).py(4).gap(8).items_center().rounded(RADIUS.control).cursor_pointer()
-      .when(i === p.selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-      .on_click((e, cx) => { p.selected = i; p.pick(it, { shift: e.modifiers.shift, query: this.pickerInput.value().trim() }, cx); })
-      .when(Boolean(it.status), (e) => e.child(div().w(8).h(8).rounded(RADIUS.badge).bg(t[it.status] ?? t.unknown)))
-      .when(it.mark || it.current, (e) => e.child(div().w(6).h(6).rounded(RADIUS.badge).bg(t.accent)))
-      .when(Boolean(it.path), (e) => e.child(image(iconFor(it.path.split("/").pop(), { dark: settings()?.dark !== false })).size(15).flex_none()))
-      .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(TEXT.body).when(Boolean(it.code), (e) => e.font_family(settings().font_family ?? "JetBrains Mono").text_size(TEXT.ui)).child(it.label))
-        .when(Boolean(it.detail), (e) => e.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(it.detail)))));
-    const status = p.error ? p.error : p.loading ? "Loading…" : !p.shown.length ? (p.kind === "search" ? (this.pickerInput.value() ? "No matches" : "Type a file name or some code") : "Nothing here") : null;
-    return this.dialog(t, "review-picker", 620, v_flex().min_h(0)
-      .child(h_flex().h(44).flex_none().px(12).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(div().text_size(TEXT.ui).font_semibold().flex_none().child(p.title))
-        .child(div().flex_1().h(HEIGHT.row).px(8).flex().items_center().rounded(RADIUS.control).border_1().border_color(t.accent).bg(t.background)
-          .child(Input.new(this.pickerInput).w_full().text_size(TEXT.body))))
-      .when(Boolean(p.hint), (e) => e.child(div().px(14).pt(6).text_size(TEXT.meta).text_color(t.dim).child(p.hint)))
-      .child(v_flex().id("review-picker-list").flex_1().min_h(0).max_h(420).overflow_y_scroll().p(6).gap(1)
-        .when(Boolean(status), (e) => e.child(div().p(8).text_size(TEXT.ui).text_color(p.error ? t.ansi1 : t.dim).child(status)))
-        .children(rows)), (cx) => this.closePicker(cx));
+    const rows = p.shown.map((it, i) =>
+      h_flex()
+        .id(`pick-${p.kind}-${i}`)
+        .flex_none()
+        .min_h(30)
+        .px(10)
+        .py(4)
+        .gap(8)
+        .items_center()
+        .rounded(RADIUS.control)
+        .cursor_pointer()
+        .when(i === p.selected, (e) => e.bg(t.selected))
+        .hover((s) => s.bg(t.hover))
+        .on_click((e, cx) => {
+          p.selected = i;
+          p.pick(it, { shift: e.modifiers.shift, query: this.pickerInput.value().trim() }, cx);
+        })
+        .when(Boolean(it.status), (e) =>
+          e.child(
+            div()
+              .w(8)
+              .h(8)
+              .rounded(RADIUS.badge)
+              .bg(t[it.status] ?? t.unknown),
+          ),
+        )
+        .when(it.mark || it.current, (e) => e.child(div().w(6).h(6).rounded(RADIUS.badge).bg(t.accent)))
+        .when(Boolean(it.path), (e) =>
+          e.child(
+            image(iconFor(it.path.split("/").pop(), { dark: settings()?.dark !== false }))
+              .size(15)
+              .flex_none(),
+          ),
+        )
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .child(
+              div()
+                .truncate()
+                .text_size(TEXT.body)
+                .when(Boolean(it.code), (e) => e.font_family(settings().font_family ?? "JetBrains Mono").text_size(TEXT.ui))
+                .child(it.label),
+            )
+            .when(Boolean(it.detail), (e) => e.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(it.detail))),
+        ),
+    );
+    const status = p.error
+      ? p.error
+      : p.loading
+        ? "Loading…"
+        : !p.shown.length
+          ? p.kind === "search"
+            ? this.pickerInput.value()
+              ? "No matches"
+              : "Type a file name or some code"
+            : "Nothing here"
+          : null;
+    return this.dialog(
+      t,
+      "review-picker",
+      620,
+      v_flex()
+        .min_h(0)
+        .child(
+          h_flex()
+            .h(44)
+            .flex_none()
+            .px(12)
+            .gap(10)
+            .items_center()
+            .border_b(1)
+            .border_color(t.border)
+            .child(div().text_size(TEXT.ui).font_semibold().flex_none().child(p.title))
+            .child(
+              div()
+                .flex_1()
+                .h(HEIGHT.row)
+                .px(8)
+                .flex()
+                .items_center()
+                .rounded(RADIUS.control)
+                .border_1()
+                .border_color(t.accent)
+                .bg(t.background)
+                .child(Input.new(this.pickerInput).w_full().text_size(TEXT.body)),
+            ),
+        )
+        .when(Boolean(p.hint), (e) => e.child(div().px(14).pt(6).text_size(TEXT.meta).text_color(t.dim).child(p.hint)))
+        .child(
+          v_flex()
+            .id("review-picker-list")
+            .flex_1()
+            .min_h(0)
+            .max_h(420)
+            .overflow_y_scroll()
+            .p(6)
+            .gap(1)
+            .when(Boolean(status), (e) =>
+              e.child(
+                div()
+                  .p(8)
+                  .text_size(TEXT.ui)
+                  .text_color(p.error ? t.ansi1 : t.dim)
+                  .child(status),
+              ),
+            )
+            .children(rows),
+        ),
+      (cx) => this.closePicker(cx),
+    );
   }
 
   renderHelp(t) {
     const mono = settings().font_family ?? "JetBrains Mono";
-    const section = ([name, keys]) => v_flex().gap(3)
-      .child(div().text_size(TEXT.meta).text_color(t.muted).font_semibold().child(name))
-      .children(keys.map(([k, what]) => h_flex().gap(10).items_start().text_size(TEXT.ui)
-        .child(div().w(110).flex_none().font_family(mono).text_size(TEXT.meta).text_color(t.accent).child(k))
-        .child(div().flex_1().min_w(0).text_color(t.foreground).child(what))));
+    const section = ([name, keys]) =>
+      v_flex()
+        .gap(3)
+        .child(div().text_size(TEXT.meta).text_color(t.muted).font_semibold().child(name))
+        .children(
+          keys.map(([k, what]) =>
+            h_flex()
+              .gap(10)
+              .items_start()
+              .text_size(TEXT.ui)
+              .child(div().w(110).flex_none().font_family(mono).text_size(TEXT.meta).text_color(t.accent).child(k))
+              .child(div().flex_1().min_w(0).text_color(t.foreground).child(what)),
+          ),
+        );
     const [first, ...rest] = HELP;
-    return this.dialog(t, "review-help", 900, v_flex().id("review-help-list").max_h(Math.max(200, this.size.height - 82)).overflow_y_scroll().p(16).gap(12)
-      .child(h_flex().items_center().child(div().flex_1().text_size(TEXT.title).font_semibold().child("Keys"))
-        .child(div().text_size(TEXT.meta).text_color(t.dim).child("Esc closes · bind any as review.<command> in keys.json")))
-      .child(h_flex().items_start().gap(24)
-        .child(v_flex().flex_1().min_w(0).child(section(first)))
-        .child(v_flex().flex_1().min_w(0).gap(12).children(rest.map(section)))), (cx) => this.closeOverlay(cx));
+    return this.dialog(
+      t,
+      "review-help",
+      900,
+      v_flex()
+        .id("review-help-list")
+        .max_h(Math.max(200, this.size.height - 82))
+        .overflow_y_scroll()
+        .p(16)
+        .gap(12)
+        .child(
+          h_flex()
+            .items_center()
+            .child(div().flex_1().text_size(TEXT.title).font_semibold().child("Keys"))
+            .child(div().text_size(TEXT.meta).text_color(t.dim).child("Esc closes · bind any as review.<command> in keys.json")),
+        )
+        .child(
+          h_flex()
+            .items_start()
+            .gap(24)
+            .child(v_flex().flex_1().min_w(0).child(section(first)))
+            .child(v_flex().flex_1().min_w(0).gap(12).children(rest.map(section))),
+        ),
+      (cx) => this.closeOverlay(cx),
+    );
   }
 
   renderSettings(t) {
-    const field = (label, hint, input) => v_flex().gap(4)
-      .child(div().text_size(TEXT.ui).font_semibold().child(label))
-      .child(div().text_size(TEXT.meta).text_color(t.dim).child(hint))
-      .child(div().w_full().px(8).py(5).rounded(RADIUS.control).border_1().border_color(t.border).bg(t.background)
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(input));
-    return this.dialog(t, "review-settings", 560, v_flex().p(16).gap(14)
-      .child(div().text_size(TEXT.title).font_semibold().child("Review settings"))
-      .child(field("Review prefix", "Goes above your comments on every send and copy.", Textarea.new(this.prefixInput).w_full().text_size(TEXT.ui)))
-      .child(field("Editor", "e opens the file at your line. {file} and {line} are filled in; no shell.", Input.new(this.editorInput).w_full().text_size(TEXT.ui)))
-      .child(h_flex().justify_end().child(this.button(t, "settings-done", "Done", true, (cx) => this.closeOverlay(cx)))), (cx) => this.closeOverlay(cx));
+    const field = (label, hint, input) =>
+      v_flex()
+        .gap(4)
+        .child(div().text_size(TEXT.ui).font_semibold().child(label))
+        .child(div().text_size(TEXT.meta).text_color(t.dim).child(hint))
+        .child(
+          div()
+            .w_full()
+            .px(8)
+            .py(5)
+            .rounded(RADIUS.control)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .child(input),
+        );
+    return this.dialog(
+      t,
+      "review-settings",
+      560,
+      v_flex()
+        .p(16)
+        .gap(14)
+        .child(div().text_size(TEXT.title).font_semibold().child("Review settings"))
+        .child(
+          field(
+            "Review prefix",
+            "Goes above your comments on every send and copy.",
+            Textarea.new(this.prefixInput).w_full().text_size(TEXT.ui),
+          ),
+        )
+        .child(
+          field(
+            "Editor",
+            "e opens the file at your line. {file} and {line} are filled in; no shell.",
+            Input.new(this.editorInput).w_full().text_size(TEXT.ui),
+          ),
+        )
+        .child(
+          h_flex()
+            .justify_end()
+            .child(this.button(t, "settings-done", "Done", true, (cx) => this.closeOverlay(cx))),
+        ),
+      (cx) => this.closeOverlay(cx),
+    );
   }
 
   button(t, id, label, primary, onClick, enabled = true) {
-    return div().id(id).h(HEIGHT.row).px(12).flex().flex_none().items_center().rounded(RADIUS.control).text_size(TEXT.ui)
+    return div()
+      .id(id)
+      .h(HEIGHT.row)
+      .px(12)
+      .flex()
+      .flex_none()
+      .items_center()
+      .rounded(RADIUS.control)
+      .text_size(TEXT.ui)
       .when(primary && enabled, (e) => e.bg(t.solid).text_color(t.solid_foreground))
-      .when(!primary || !enabled, (e) => e.border_1().border_color(t.border).text_color(enabled ? t.foreground : t.dim))
-      .when(enabled, (e) => e.cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => onClick(cx)))
+      .when(!primary || !enabled, (e) =>
+        e
+          .border_1()
+          .border_color(t.border)
+          .text_color(enabled ? t.foreground : t.dim),
+      )
+      .when(enabled, (e) =>
+        e
+          .cursor_pointer()
+          .hover((s) => s.opacity(0.85))
+          .on_click((_e, cx) => onClick(cx)),
+      )
       .child(label);
   }
 
@@ -1754,20 +3233,54 @@ export default class Review extends View {
   }
 
   renderFooter(t) {
-    const count = this.comments.length, list = this.candidates();
+    const count = this.comments.length,
+      list = this.candidates();
     const target = list.find((a) => a.address === this.target) ?? (list.length === 1 ? list[0] : null);
     const sendLabel = this.sending ? "Sending…" : target ? `Send to ${agentLabel(target)}` : "Send…";
-    return h_flex().flex_none().h(44).px(12).gap(8).items_center().border_t(1).border_color(t.border).bg(t.chrome)
-      .child(div().id("toggle-comments").h(HEIGHT.row).px(10).flex().flex_none().items_center().rounded(RADIUS.control).text_size(TEXT.ui).cursor_pointer()
-        .when(this.showComments, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.showComments = !this.showComments; if (this.tab === "pr") this.tab = "changes"; this.load(cx); cx.notify(); })
-        .tooltip("List comments (l)")
-        .child(plural(count, "comment")))
-      .child(div().flex_1().min_w(0).truncate().text_size(TEXT.meta)
-        .text_color(this.note?.error ? t.ansi1 : this.note ? t.muted : t.dim)
-        .child(this.note?.text ?? this.hint()))
+    return h_flex()
+      .flex_none()
+      .h(44)
+      .px(12)
+      .gap(8)
+      .items_center()
+      .border_t(1)
+      .border_color(t.border)
+      .bg(t.chrome)
+      .child(
+        div()
+          .id("toggle-comments")
+          .h(HEIGHT.row)
+          .px(10)
+          .flex()
+          .flex_none()
+          .items_center()
+          .rounded(RADIUS.control)
+          .text_size(TEXT.ui)
+          .cursor_pointer()
+          .when(this.showComments, (e) => e.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.showComments = !this.showComments;
+            if (this.tab === "pr") this.tab = "changes";
+            this.load(cx);
+            cx.notify();
+          })
+          .tooltip("List comments (l)")
+          .child(plural(count, "comment")),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(TEXT.meta)
+          .text_color(this.note?.error ? t.ansi1 : this.note ? t.muted : t.dim)
+          .child(this.note?.text ?? this.hint()),
+      )
       .child(this.button(t, "copy", "Copy", false, (cx) => this.copy(cx), count > 0))
-      .when(list.length > 1 || agents().length > 1, (el) => el.child(this.button(t, "pick-target", "Choose agent", false, (cx) => this.pickAgent(cx))))
+      .when(list.length > 1 || agents().length > 1, (el) =>
+        el.child(this.button(t, "pick-target", "Choose agent", false, (cx) => this.pickAgent(cx))),
+      )
       .child(this.button(t, "send", sendLabel, true, (cx) => this.send(cx), count > 0 && !this.sending));
   }
 }

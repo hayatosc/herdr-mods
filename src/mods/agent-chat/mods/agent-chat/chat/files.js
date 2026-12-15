@@ -33,15 +33,18 @@ export async function projectFiles(exec, cwd, on) {
     }
     let files;
     try {
-      files = await exec("rg", ["--files", "--null", "--no-require-git", "--path-separator", "/",
-        "--glob", "!**/node_modules/**", "--"], options);
+      files = await exec(
+        "rg",
+        ["--files", "--null", "--no-require-git", "--path-separator", "/", "--glob", "!**/node_modules/**", "--"],
+        options,
+      );
     } catch {
       throw new Error("File search outside a Git repository requires ripgrep.");
     }
     if (files.code !== 0 && files.code !== 1) throw new Error(files.stderr.trim() || "Cannot list project files");
     output = files.stdout || "";
   }
-  return [...new Set(output.split("\0").filter(path => path && !/[\x00-\x1f]/u.test(path)))];
+  return [...new Set(output.split("\0").filter((path) => path && !/[\x00-\x1f]/u.test(path)))];
 }
 
 // Keep mention offsets in the UTF-16 coordinates used by TextareaState.
@@ -51,11 +54,12 @@ export function parseFileMention(text, selection) {
   const before = text.slice(0, cursor);
   const quoted = before.match(/(?:^|\s)@"((?:[^"\\\r\n]|\\.)*)$/u);
   if (quoted) {
-    const tail = text.slice(cursor).match(/^(?:[^"\\\r\n]|\\.)*"/u)?.[0] ??
-      text.slice(cursor).match(/^[^\s"]*/u)[0];
+    const tail = text.slice(cursor).match(/^(?:[^"\\\r\n]|\\.)*"/u)?.[0] ?? text.slice(cursor).match(/^[^\s"]*/u)[0];
     return {
-      prefix: "@", query: quoted[1].replace(/\\(["\\])/gu, "$1"),
-      start: cursor - quoted[1].length - 2, end: cursor + tail.length,
+      prefix: "@",
+      query: quoted[1].replace(/\\(["\\])/gu, "$1"),
+      start: cursor - quoted[1].length - 2,
+      end: cursor + tail.length,
     };
   }
   const match = before.match(/(?:^|\s)@([^\s"]*)$/u);
@@ -68,7 +72,7 @@ export function parseFileMention(text, selection) {
 export function matchingFiles(paths, query) {
   const needle = query.normalize("NFC").toLowerCase().replace(/^\.\//u, "");
   const fuzzy = needle.replace(/\s/gu, "");
-  const follows = value => {
+  const follows = (value) => {
     let offset = 0;
     for (const character of fuzzy) {
       const found = value.indexOf(character, offset);
@@ -82,8 +86,22 @@ export function matchingFiles(paths, query) {
   for (const path of paths) {
     const full = path.normalize("NFC").toLowerCase();
     const name = full.slice(full.lastIndexOf("/") + 1);
-    const rank = name === needle ? 0 : name.startsWith(needle) ? 1 : full.startsWith(needle) ? 2 :
-      name.includes(needle) ? 3 : full.includes(needle) ? 4 : follows(name) ? 5 : follows(full) ? 6 : -1;
+    const rank =
+      name === needle
+        ? 0
+        : name.startsWith(needle)
+          ? 1
+          : full.startsWith(needle)
+            ? 2
+            : name.includes(needle)
+              ? 3
+              : full.includes(needle)
+                ? 4
+                : follows(name)
+                  ? 5
+                  : follows(full)
+                    ? 6
+                    : -1;
     if (rank < 0) continue;
     const entry = { path, rank };
     if (matches.length === 24 && compare(entry, matches[23]) >= 0) continue;
@@ -93,7 +111,9 @@ export function matchingFiles(paths, query) {
     if (matches.length > 24) matches.pop();
   }
   return matches.map(({ path }) => ({
-    id: `file:${path}`, name: path, category: "file",
+    id: `file:${path}`,
+    name: path,
+    category: "file",
     dispatch: mentionText(path),
   }));
 }
@@ -114,7 +134,6 @@ export function panelMention(request, target, now) {
   if (typeof request?.path !== "string" || !target?.address || request.address !== target.address) return null;
   if (!(Math.abs(now - request.at) < MENTION_FRESH_MS) || (request.on ?? null) !== target.machine) return null;
   const base = target.cwd ? target.cwd.replace(/\/+$/u, "") + "/" : null;
-  const path = request.path + "/" === base ? "." :
-    base && request.path.startsWith(base) ? request.path.slice(base.length) : request.path;
+  const path = request.path + "/" === base ? "." : base && request.path.startsWith(base) ? request.path.slice(base.length) : request.path;
   return !path || /[\x00-\x1f\x7f-\x9f]/u.test(path) ? null : mentionText(path);
 }

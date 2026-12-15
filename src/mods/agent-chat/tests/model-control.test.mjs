@@ -37,45 +37,68 @@ const host = `
 `;
 const Chat = await loadNativeView(ui + host);
 
-test("saved output paging keeps its focused controls and copies only the verified page", async t => {
+test("saved output paging keeps its focused controls and copies only the verified page", async (t) => {
   const source = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
   globalThis.drawn = new Map();
   globalThis.testNativeButtons = new Set();
-  t.after(() => { delete globalThis.outputTestExec; delete globalThis.drawn; delete globalThis.testNativeButtons; });
+  t.after(() => {
+    delete globalThis.outputTestExec;
+    delete globalThis.drawn;
+    delete globalThis.testNativeButtons;
+  });
   let resolveRun, requested, signal;
   globalThis.outputTestExec = async (_bin, args, options) => {
     assert.equal(options.on, "output-test");
-    if (args.some(arg => arg.includes("sys.version_info"))) return { code: 0, stdout: "3.15" };
+    if (args.some((arg) => arg.includes("sys.version_info"))) return { code: 0, stdout: "3.15" };
     if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ source, digest: "test-digest" }) };
     assert.ok(args.includes("run"));
     requested = JSON.parse(args.at(-1)).outputPage;
     signal();
-    return new Promise(done => { resolveRun = outputPage => done({ code: 0, stdout: JSON.stringify({ ok: true, sessionId: "s", outputPage }) }); });
+    return new Promise((done) => {
+      resolveRun = (outputPage) => done({ code: 0, stdout: JSON.stringify({ ok: true, sessionId: "s", outputPage }) });
+    });
   };
   const view = new Chat();
   const rows = [];
   const active = { address: "output-test/t1", processId: 7 };
   const result = { text: "first…last", ref: "sample", length: 5000 };
-  const entry = { sessionId: "s", processId: 7, sessionLookup: { agent: "pi" },
-    messages: [{ id: "m", blocks: [{ kind: "activities", items: [{ result }] }] }] };
+  const entry = {
+    sessionId: "s",
+    processId: 7,
+    sessionLookup: { agent: "pi" },
+    messages: [{ id: "m", blocks: [{ kind: "activities", items: [{ result }] }] }],
+  };
   setEntry(view, active.address, entry);
   view.currentAddress = active.address;
   view.resolveActiveTarget = () => ({ active });
   let copied;
-  const cx = { notify() {}, write_to_clipboard: text => { copied = text; }, spawn: fn => rows.push(fn(cx)) };
+  const cx = {
+    notify() {},
+    write_to_clipboard: (text) => {
+      copied = text;
+    },
+    spawn: (fn) => rows.push(fn(cx)),
+  };
   const draw = () => view.renderSavedOutput({}, active.address, "m", 0, 0, result, "detail");
-  const click = name => {
+  const click = (name) => {
     const id = "detail-output-" + name;
     assert.ok(testNativeButtons.has(id) && drawn.get(id).tabStop);
     drawn.get(id).click({}, cx);
   };
-  const start = async name => {
-    const started = new Promise(done => { signal = done; });
+  const start = async (name) => {
+    const started = new Promise((done) => {
+      signal = done;
+    });
     click(name);
-    await Promise.race([started, rows.at(-1).then(() => { throw new Error("Output read did not reach the helper"); })]);
+    await Promise.race([
+      started,
+      rows.at(-1).then(() => {
+        throw new Error("Output read did not reach the helper");
+      }),
+    ]);
     return requested.offset;
   };
-  const finish = async text => {
+  const finish = async (text) => {
     resolveRun({ ref: "sample", size: 4096, offset: requested.offset, length: 5000, text });
     await rows.pop();
     draw();
@@ -102,11 +125,17 @@ test("Copilot help offers a verified Close and the underlying terminal", () => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "local/t2", app: "copilot", status: "idle" };
-  const picker = parseTerminalOutput(" GLOBAL   ┃\n /help   show full help   ┃\n ?    show quick help  ┃\n↑/↓ scroll · esc close",
-    { agentKey: "copilot", status: "idle" }).meta.picker;
+  const picker = parseTerminalOutput(" GLOBAL   ┃\n /help   show full help   ┃\n ?    show quick help  ┃\n↑/↓ scroll · esc close", {
+    agentKey: "copilot",
+    status: "idle",
+  }).meta.picker;
   let action;
-  view.sendQuickApproval = (_cx, request, key) => { action = [request.prompt.picker.kind, key]; };
-  view.openUnderlyingTerminal = target => { action = target.address; };
+  view.sendQuickApproval = (_cx, request, key) => {
+    action = [request.prompt.picker.kind, key];
+  };
+  view.openUnderlyingTerminal = (target) => {
+    action = target.address;
+  };
   globalThis.drawn = new Map();
   view.renderPickerCard({}, active, picker);
   drawn.get("pk-esc").click({}, {});
@@ -119,7 +148,11 @@ test("a Node-hosted Grok tab snapshots both its native executable identity and i
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "host/t1", app: "node", processId: 42, status: "idle", program: { key: "node", agent: true } };
-  const terminal = { address: active.address, pid: 7, foreground: { pid: 42, name: "MainThread", argv: ["node", "/node_modules/@xai-official/grok/bin/grok"] } };
+  const terminal = {
+    address: active.address,
+    pid: 7,
+    foreground: { pid: 42, name: "MainThread", argv: ["node", "/node_modules/@xai-official/grok/bin/grok"] },
+  };
   view.frameSnapshot = { terminals: [terminal], agents: [], panes: [], spaces: [], focused: null };
   const request = view.actionSnapshot(active);
   assert.equal(request.app, "node");
@@ -136,11 +169,18 @@ test("interaction cards expose named choices and open the terminal for an unread
   const active = { address: "t4", app: "pi", status: "working" };
   view.actionSnapshot = (_target, prompt) => ({ prompt, address: active.address });
   let selected;
-  view.runUserAction = (_cx, _request, action) => { selected = action; };
+  view.runUserAction = (_cx, _request, action) => {
+    selected = action;
+  };
   globalThis.drawn = new Map();
   const options = ["Keep the current branch", "Start a new branch"].map((text, lineIndex) => ({ text, lineIndex, selected: !lineIndex }));
-  view.renderPickerCard({}, active, { kind: "pi-choice", title: "Which branch?", options,
-    selectedOptionIdx: 0, lines: options.map(item => item.text) });
+  view.renderPickerCard({}, active, {
+    kind: "pi-choice",
+    title: "Which branch?",
+    options,
+    selectedOptionIdx: 0,
+    lines: options.map((item) => item.text),
+  });
   const button = drawn.get("pk-opt-1");
   assert.equal(button.label, "Start a new branch");
   button.click({}, {});
@@ -148,21 +188,28 @@ test("interaction cards expose named choices and open the terminal for an unread
   for (const id of ["pk-up", "pk-down", "pk-enter"]) assert.equal(drawn.has(id), false);
 
   drawn.clear();
-  view.openUnderlyingTerminal = target => { selected = target.address; };
+  view.openUnderlyingTerminal = (target) => {
+    selected = target.address;
+  };
   view.renderPickerCard({}, active, { kind: "terminal-only", title: "Choose a branch", options: [], selectedOptionIdx: -1 });
-  const native = [...drawn.values()].filter(el => el.click);
+  const native = [...drawn.values()].filter((el) => el.click);
   assert.equal(native.length, 1);
   native[0].click();
   assert.equal(selected, "t4");
-  for (const [footer, label] of [["Enter to select · Esc to close", "Cancel"], ["Enter to select", null]]) {
+  for (const [footer, label] of [
+    ["Enter to select · Esc to close", "Cancel"],
+    ["Enter to select", null],
+  ]) {
     drawn.clear();
-    const parsed = parseTerminalOutput(["Select an option", "❯ First", "  Second", footer].join("\n"),
-      { expectPicker: true, status: "idle" }).meta;
+    const parsed = parseTerminalOutput(["Select an option", "❯ First", "  Second", footer].join("\n"), {
+      expectPicker: true,
+      status: "idle",
+    }).meta;
     view.renderPickerCard({}, active, parsed.picker);
     assert.equal(drawn.get("pk-esc")?.label ?? null, label);
     if (label) {
       drawn.get("pk-esc").click({}, {});
-      assert.deepEqual(selected, { kind:"key", key:"escape" });
+      assert.deepEqual(selected, { kind: "key", key: "escape" });
     }
   }
   delete globalThis.drawn;
@@ -173,29 +220,50 @@ test("a saved slash draft cannot consume keys used to select an answer", () => {
   const target = { address: "t4" };
   view.composerFocused = true;
   view.waitingForChoice = () => true;
-  view.slashTrigger = () => { throw new Error("Hidden draft was consulted"); };
+  view.slashTrigger = () => {
+    throw new Error("Hidden draft was consulted");
+  };
   assert.equal(view.handleMenuAction("complete", target, {}), false);
   view.waitingForChoice = () => false;
   view.composerFocused = false;
   assert.equal(view.handleMenuAction("complete", target, {}), false);
 });
 
-test("Escape dispatches the visible safe cancellation before closing an overlay and does not reject a request in a stack", t => {
+test("Escape dispatches the visible safe cancellation before closing an overlay and does not reject a request in a stack", (t) => {
   const active = { address: "work/t1", app: "codex", status: "working" };
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const sent = [];
   globalThis.drawn = new Map();
   globalThis.closedChat = [];
-  t.after(() => { delete globalThis.drawn; delete globalThis.closedChat; delete globalThis.testPlacement; });
+  t.after(() => {
+    delete globalThis.drawn;
+    delete globalThis.closedChat;
+    delete globalThis.testPlacement;
+  });
   Object.assign(view, {
-    currentAddress: active.address, resolveActiveTarget: () => ({ active }), syncHarness: () => false,
-    isConversationTarget: () => true, isChatShown: () => false,
-    maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, handleMenuAction: () => false,
-    renderHeader() {}, renderMessages() {}, renderComposer() {}, renderTurnIndex() {}, syncLiveParts() {},
+    currentAddress: active.address,
+    resolveActiveTarget: () => ({ active }),
+    syncHarness: () => false,
+    isConversationTarget: () => true,
+    isChatShown: () => false,
+    maybeMarkSeen() {},
+    syncAnswer() {},
+    reviewFolder() {},
+    handleMenuAction: () => false,
+    renderHeader() {},
+    renderMessages() {},
+    renderComposer() {},
+    renderTurnIndex() {},
+    syncLiveParts() {},
     sendQuickApproval: (_cx, request, key) => sent.push([request.address, key]),
   });
-  const cx = { notify() {}, stop_propagation() { this.handled = true; } };
+  const cx = {
+    notify() {},
+    stop_propagation() {
+      this.handled = true;
+    },
+  };
   const key = (prompt, placement, held = false) => {
     globalThis.testPlacement = placement;
     setEntry(view, active.address, { termParsed: { meta: prompt } });
@@ -204,13 +272,21 @@ test("Escape dispatches the visible safe cancellation before closing an overlay 
     drawn.get("agent-chat-root").keyDown({ key: "escape", keystroke: "escape", is_held: held }, cx);
     return cx.handled;
   };
-  const picker = parseTerminalOutput("Select Model and Effort\n› 1. First\n  2. Second\nenter select · esc back", { agentKey: "codex" }).meta;
+  const picker = parseTerminalOutput("Select Model and Effort\n› 1. First\n  2. Second\nenter select · esc back", {
+    agentKey: "codex",
+  }).meta;
   const reject = { approvalKind: "opencode-permission", approvalLines: ["ctrl+f fullscreen  ⇆ select  enter confirm"] };
-  const interrupt = { approvalKind: "codex-question", approvalLines: ["Question 1/1", "Where?", "", "enter to submit answer | esc to interrupt"] };
+  const interrupt = {
+    approvalKind: "codex-question",
+    approvalLines: ["Question 1/1", "Where?", "", "enter to submit answer | esc to interrupt"],
+  };
   assert.equal(key(picker, { stack: "main" }), true);
   assert.equal(key(picker, { overlay: "chat" }), true);
   assert.equal(key(picker, { overlay: "chat" }, true), true);
-  assert.deepEqual(sent, [[active.address, "escape"], [active.address, "escape"]]);
+  assert.deepEqual(sent, [
+    [active.address, "escape"],
+    [active.address, "escape"],
+  ]);
   assert.deepEqual(closedChat, []);
   assert.equal(key(reject, { stack: "main" }), false);
   assert.equal(key(interrupt, { stack: "main" }), false);
@@ -219,19 +295,32 @@ test("Escape dispatches the visible safe cancellation before closing an overlay 
   assert.equal(sent.length, 2);
 });
 
-test("a new control surface transfers a visible editor or its original stack terminal exactly once", t => {
+test("a new control surface transfers a visible editor or its original stack terminal exactly once", (t) => {
   const active = { address: "t1", app: "pi" };
   const view = new Chat();
-  const calls = [], tasks = [];
-  const cx = { timer: { after(_ms, task) { tasks.push(task); } } };
-  let choices = true, shown = true;
+  const calls = [],
+    tasks = [];
+  const cx = {
+    timer: {
+      after(_ms, task) {
+        tasks.push(task);
+      },
+    },
+  };
+  let choices = true,
+    shown = true;
   Object.assign(view, {
     handle: { focus: () => calls.push("root"), is_focused: () => false },
-    composer: { focus: () => calls.push("editor") }, resolveActiveTarget: () => ({ active }),
-    waitingForChoice: () => choices, isConversationTarget: () => true, isChatShown: () => shown,
+    composer: { focus: () => calls.push("editor") },
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => choices,
+    isConversationTarget: () => true,
+    isChatShown: () => shown,
   });
-  globalThis.testPlacement = { stack:"chat", terminal:"t1", active:true };
-  t.after(() => { delete globalThis.testPlacement; });
+  globalThis.testPlacement = { stack: "chat", terminal: "t1", active: true };
+  t.after(() => {
+    delete globalThis.testPlacement;
+  });
   view.syncControlFocus(active, true, cx);
   tasks.shift()();
   view.syncControlFocus(active, true, cx);
@@ -269,11 +358,11 @@ test("a new control surface transfers a visible editor or its original stack ter
   choices = true;
   view.syncControlFocus(active, true, cx);
   assert.equal(tasks.length, 2);
-  tasks.splice(0).forEach(task => task());
+  tasks.splice(0).forEach((task) => task());
   assert.deepEqual(calls, ["root", "root", "root"]);
 });
 
-test("the composer exposes keyboard actions and the platform send shortcut", t => {
+test("the composer exposes keyboard actions and the platform send shortcut", (t) => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "t7", app: "pi", status: "idle", program: { key: "pi", agent: true } };
@@ -282,15 +371,30 @@ test("the composer exposes keyboard actions and the platform send shortcut", t =
   view.composerControls = () => ({ hasText });
   let sent = 0;
   let focused = 0;
-  view.sendMessage = () => { sent++; };
-  view.focusEditor = () => { focused++; };
+  view.sendMessage = () => {
+    sent++;
+  };
+  view.focusEditor = () => {
+    focused++;
+  };
   globalThis.drawn = new Map();
-  t.after(() => { delete globalThis.drawn; delete globalThis.testWindow; delete globalThis.fileDrop; });
-  for (const [platform, shortcut] of [["macos", "⌘ Enter"], ["windows", "Ctrl+Enter"]]) {
+  t.after(() => {
+    delete globalThis.drawn;
+    delete globalThis.testWindow;
+    delete globalThis.fileDrop;
+  });
+  for (const [platform, shortcut] of [
+    ["macos", "⌘ Enter"],
+    ["windows", "Ctrl+Enter"],
+  ]) {
     globalThis.testWindow = { platform };
     view.renderComposer({}, active, null, {});
     assert.equal(drawn.get("chat-send-btn").hint, `Send message (${shortcut})`);
-    for (const [id, label] of [["attach-files", "Add file references"], ["chat-slash-btn", "Agent commands"], ["chat-send-btn", "Send message"]]) {
+    for (const [id, label] of [
+      ["attach-files", "Add file references"],
+      ["chat-slash-btn", "Agent commands"],
+      ["chat-send-btn", "Send message"],
+    ]) {
       assert.equal(drawn.get(id).label, label);
       assert.equal(drawn.get(id).tabStop, true);
     }
@@ -299,7 +403,10 @@ test("the composer exposes keyboard actions and the platform send shortcut", t =
   view.attachFiles = (target, _cx, paths) => stages.push([target.address, paths]);
   drawn.get("attach-files").click({}, {});
   fileDrop({ paths: ["/tmp/mock.png"] }, {});
-  assert.deepEqual(stages, [[active.address, undefined], [active.address, ["/tmp/mock.png"]]]);
+  assert.deepEqual(stages, [
+    [active.address, undefined],
+    [active.address, ["/tmp/mock.png"]],
+  ]);
   drawn.get("chat-send-btn").click({}, {});
   assert.deepEqual([sent, focused], [1, 1]);
   hasText = false;
@@ -322,7 +429,7 @@ test("a pending write cannot follow a different session resumed in the same CLI 
   setEntry(view, target.address, { sessionId: "first" });
   const snapshot = view.actionSnapshot(target);
   setEntry(view, target.address, { sessionId: "second" });
-  await assert.rejects(view.verifiedAction(snapshot, {kind: "message", text:"draft for first session"}, null), /changed/);
+  await assert.rejects(view.verifiedAction(snapshot, { kind: "message", text: "draft for first session" }, null), /changed/);
 });
 
 test("every picker harness hands its menu to the composer", () => {
@@ -331,10 +438,21 @@ test("every picker harness hands its menu to the composer", () => {
   const active = { address: "test/t1", status: "idle", app: "pi" };
   let shown;
   Object.assign(view, {
-    currentAddress: active.address, stickToBottom: false, resolveActiveTarget: () => ({ active }),
-    syncHarness: () => false, isConversationTarget: () => true, isChatShown: () => false,
-    maybeMarkSeen() {}, syncAnswer() {}, reviewFolder() {}, renderHeader() {}, renderMessages() {}, syncLiveParts() {},
-    renderComposer(_t, _active, entry) { shown = entry?.termParsed?.meta?.picker ?? null; },
+    currentAddress: active.address,
+    stickToBottom: false,
+    resolveActiveTarget: () => ({ active }),
+    syncHarness: () => false,
+    isConversationTarget: () => true,
+    isChatShown: () => false,
+    maybeMarkSeen() {},
+    syncAnswer() {},
+    reviewFolder() {},
+    renderHeader() {},
+    renderMessages() {},
+    syncLiveParts() {},
+    renderComposer(_t, _active, entry) {
+      shown = entry?.termParsed?.meta?.picker ?? null;
+    },
   });
   for (const kind of ["pi", "claude", "codex", "antigravity", "opencode", "copilot-model", "grok-model", "pi-choice", "terminal-only"]) {
     const picker = { kind, options: [], selectedOptionIdx: -1 };
@@ -345,7 +463,7 @@ test("every picker harness hands its menu to the composer", () => {
   }
 });
 
-test("the composer stays visible while a native picker is open", t => {
+test("the composer stays visible while a native picker is open", (t) => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", app: "pi", processId: 31, status: "idle" };
@@ -355,12 +473,16 @@ test("the composer stays visible while a native picker is open", t => {
   view.isChatShown = () => true;
   view.composer = { value: () => "/model", selected_range: () => ({ start: 6, end: 6 }) };
   globalThis.drawn = new Map();
-  t.after(() => { delete globalThis.drawn; });
+  t.after(() => {
+    delete globalThis.drawn;
+  });
   const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "" };
   const pickerEntry = { termParsed: { meta: { picker, approvalLines: [] } } };
   setEntry(view, active.address, pickerEntry);
   let card = null;
-  view.renderPickerCard = (_t, _active, shownPicker) => { card = shownPicker; };
+  view.renderPickerCard = (_t, _active, shownPicker) => {
+    card = shownPicker;
+  };
   view.renderComposer({}, active, pickerEntry, cx);
   assert.ok(drawn.has("attach-files"));
   assert.equal(card, picker);
@@ -382,7 +504,15 @@ test("dismissing the picker sends escape only when the card offers a cancel", ()
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });
   const active = { address: "test/t1", app: "pi", processId: 41, status: "blocked" };
-  const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "", cancelLabel: "Cancel" };
+  const picker = {
+    kind: "pi",
+    title: "Select model",
+    options: [],
+    lines: [],
+    selectedOptionIdx: 0,
+    searchQuery: "",
+    cancelLabel: "Cancel",
+  };
   setEntry(view, active.address, { termParsed: { meta: { picker, approvalLines: [] } } });
   const sent = [];
   view.sendQuickApproval = (_cx, request, key) => sent.push([request.address, key]);

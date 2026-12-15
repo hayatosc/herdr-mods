@@ -15,9 +15,15 @@ const user = { id: "request", role: "user", text: "Question" };
 const noSession = { ok: false, noSession: true };
 
 test("a running turn without a matching log waits for history instead of publishing a partial reply", () => {
-  for (const [status, turn] of [["working", 0], ["blocked", 0], ["done", 0], ["idle", 2]]) {
+  for (const [status, turn] of [
+    ["working", 0],
+    ["blocked", 0],
+    ["done", 0],
+    ["idle", 2],
+  ]) {
     assert.deepEqual(terminalView(tail, status, noSession, [], turn), {
-      messages: [], pendingHistory: true,
+      messages: [],
+      pendingHistory: true,
     });
   }
   assert.deepEqual(terminalView([], "working", noSession, [], 1), { messages: [], pendingHistory: true });
@@ -27,10 +33,12 @@ test("a running turn without a matching log waits for history instead of publish
 test("a paired request or local send receipt lets a terminal response appear while waiting for a log", () => {
   const paired = [user, ...tail];
   assert.deepEqual(terminalView(paired, "working", noSession, [], 1), {
-    messages: paired, pendingHistory: false,
+    messages: paired,
+    pendingHistory: false,
   });
   assert.deepEqual(terminalView(tail, "working", noSession, [{ text: "Question" }], 1), {
-    messages: tail, pendingHistory: false,
+    messages: tail,
+    pendingHistory: false,
   });
   for (const lookup of [null, { ok: false, error: "remote unavailable" }]) {
     assert.deepEqual(terminalView(tail, "working", lookup, [], 1), { messages: tail, pendingHistory: false });
@@ -38,8 +46,13 @@ test("a paired request or local send receipt lets a terminal response appear whi
 });
 
 test("a zoomed viewport anchors the visible message across a history prepend", () => {
-  const rows = ["a", "b", "c"].map(id => ({ id }));
-  const heights = new Map([["a", 80], ["b", 180], ["c", 200], ["older", 340]]);
+  const rows = ["a", "b", "c"].map((id) => ({ id }));
+  const heights = new Map([
+    ["a", 80],
+    ["b", 180],
+    ["c", 200],
+    ["older", 340],
+  ]);
   // 12 inset + 80/2 logical units + 18 spacing = the start of b.
   assert.equal(visibleMessageAt(rows, heights, 69, 2, 12), "a");
   assert.equal(visibleMessageAt(rows, heights, 70, 2, 12), "b");
@@ -49,8 +62,18 @@ test("a zoomed viewport anchors the visible message across a history prepend", (
 });
 
 test("a missing height uses the first unmeasured row as the viewport anchor", () => {
-  const rows = ["a", "b", "c"].map(id => ({ id }));
-  assert.equal(visibleMessageAt(rows, new Map([["a", 60], ["c", 300]]), 500), "b");
+  const rows = ["a", "b", "c"].map((id) => ({ id }));
+  assert.equal(
+    visibleMessageAt(
+      rows,
+      new Map([
+        ["a", 60],
+        ["c", 300],
+      ]),
+      500,
+    ),
+    "b",
+  );
   assert.equal(visibleMessageAt([], new Map(), 0), null);
 });
 

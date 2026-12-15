@@ -1,22 +1,110 @@
 // CMD, node and native launchers pass the executable or script before the
 // harness options. A prompt following -- is literal, even when it names a flag.
 const CODEX_VALUE_OPTIONS = new Set([
-  "-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
-  "-i", "--image", "-m", "--model", "--local-provider", "-p", "--profile", "-s",
-  "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval",
+  "-c",
+  "--config",
+  "--enable",
+  "--disable",
+  "--remote",
+  "--remote-auth-token-env",
+  "-i",
+  "--image",
+  "-m",
+  "--model",
+  "--local-provider",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-C",
+  "--cd",
+  "--add-dir",
+  "-a",
+  "--ask-for-approval",
 ]);
 
 const VALUE_OPTIONS = {
   claude: new Set(["--model", "--permission-mode", "--system-prompt", "--append-system-prompt", "--session-id", "--settings"]),
-  copilot: new Set(["-p", "--prompt", "-i", "--interactive", "-n", "--name", "-C", "--model", "--agent", "--add-dir",
-    "--attachment", "--context", "--reasoning-effort", "--mode", "--log-dir", "--log-level", "--additional-mcp-config"]),
-  grok: new Set(["-m", "--model", "--cwd", "--agent", "--agents", "--add-dir", "--allow", "--deny", "--disallowed-tools",
-    "--tools", "--debug-file", "--leader-socket", "--json-schema", "--max-turns", "--output-format", "--prompt-file",
-    "--prompt-json", "--permission-mode", "--reasoning-effort", "--effort", "--rules", "--sandbox", "--system-prompt-file",
-    "--system-prompt-override", "--system-prompt", "--worktree-ref", "--ref"]),
-  antigravity: new Set(["--model", "--agent", "--effort", "--settings", "--add-dir", "--project", "--mode", "--prompt", "--prompt-interactive", "-i"]),
+  copilot: new Set([
+    "-p",
+    "--prompt",
+    "-i",
+    "--interactive",
+    "-n",
+    "--name",
+    "-C",
+    "--model",
+    "--agent",
+    "--add-dir",
+    "--attachment",
+    "--context",
+    "--reasoning-effort",
+    "--mode",
+    "--log-dir",
+    "--log-level",
+    "--additional-mcp-config",
+  ]),
+  grok: new Set([
+    "-m",
+    "--model",
+    "--cwd",
+    "--agent",
+    "--agents",
+    "--add-dir",
+    "--allow",
+    "--deny",
+    "--disallowed-tools",
+    "--tools",
+    "--debug-file",
+    "--leader-socket",
+    "--json-schema",
+    "--max-turns",
+    "--output-format",
+    "--prompt-file",
+    "--prompt-json",
+    "--permission-mode",
+    "--reasoning-effort",
+    "--effort",
+    "--rules",
+    "--sandbox",
+    "--system-prompt-file",
+    "--system-prompt-override",
+    "--system-prompt",
+    "--worktree-ref",
+    "--ref",
+  ]),
+  antigravity: new Set([
+    "--model",
+    "--agent",
+    "--effort",
+    "--settings",
+    "--add-dir",
+    "--project",
+    "--mode",
+    "--prompt",
+    "--prompt-interactive",
+    "-i",
+  ]),
   opencode: new Set(["--model", "-m", "--agent", "--prompt", "--port", "--hostname", "--variant"]),
-  pi: new Set(["--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--mode", "--tools", "-t", "--name", "-n", "--models", "--thinking", "--extension", "-e", "--skill", "--theme", "--prompt-template"]),
+  pi: new Set([
+    "--provider",
+    "--model",
+    "--api-key",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--mode",
+    "--tools",
+    "-t",
+    "--name",
+    "-n",
+    "--models",
+    "--thinking",
+    "--extension",
+    "-e",
+    "--skill",
+    "--theme",
+    "--prompt-template",
+  ]),
 };
 
 const SESSION_UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -35,7 +123,7 @@ export function launchSessionOptions(agent, argv) {
     if (typeof arg !== "string") continue;
     const equals = arg.indexOf("=");
     const key = equals < 0 ? arg : arg.slice(0, equals);
-    const value = () => equals < 0 ? (i + 1 < end ? argv[++i] : null) : arg.slice(equals + 1);
+    const value = () => (equals < 0 ? (i + 1 < end ? argv[++i] : null) : arg.slice(equals + 1));
     if (agent === "codex") {
       if (CODEX_VALUE_OPTIONS.has(key)) {
         value();
@@ -86,7 +174,7 @@ export function launchSessionOptions(agent, argv) {
     } else if (arg === "--continue" || arg === "-c") {
       options.isResumed = true;
     } else if (agent === "claude" && (key === "--resume" || key === "-r")) {
-      options.isResumed = true;  // Claude accepts a bare flag to open its picker.
+      options.isResumed = true; // Claude accepts a bare flag to open its picker.
       const id = equals < 0 ? (i + 1 < end ? argv[i + 1] : null) : arg.slice(equals + 1);
       if (SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
     } else if (agent === "antigravity" && ["--conversation", "--resume", "-r"].includes(key)) {

@@ -17,7 +17,8 @@ const Chat = await loadNativeView(`
   export const ScrollHandle = { new: () => ({ offset: () => ({ y: 0 }), viewport_size: () => ({ height: 400 }), content_size: () => ({ height: 400 }), scroll_to_item() {} }) };
 `);
 const { ConversationSync } = await import("../mods/agent-chat/core/sync.js");
-const { Conversation, liveLineChanged, mergeSessionMessages, visibleControlsChanged } = await import("../mods/agent-chat/core/conversation.js");
+const { Conversation, liveLineChanged, mergeSessionMessages, visibleControlsChanged } =
+  await import("../mods/agent-chat/core/conversation.js");
 
 // Speaks the helper's upload protocol and answers each `run` with `respond(payload)`.
 function python(respond) {
@@ -28,13 +29,15 @@ function python(respond) {
     const action = args[at + 2];
     if (action === "inspect" || action === "begin") {
       staged = args[at + 5] ? JSON.parse(args[at + 5]) : "";
-      return args[at + 4] === "complete" ? { code: 0, stdout: JSON.stringify({ source: staged, digest: "d", token: "t" }), stderr: "" } :
-        { code: 0, stdout: JSON.stringify("t"), stderr: "" };
+      return args[at + 4] === "complete"
+        ? { code: 0, stdout: JSON.stringify({ source: staged, digest: "d", token: "t" }), stderr: "" }
+        : { code: 0, stdout: JSON.stringify("t"), stderr: "" };
     }
     if (action === "append" || action === "inspect-upload") {
       if (args[at + 5]) staged += JSON.parse(args[at + 5]);
-      return action === "inspect-upload" ? { code: 0, stdout: JSON.stringify({ source: staged, digest: "d" }), stderr: "" } :
-        { code: 0, stdout: "", stderr: "" };
+      return action === "inspect-upload"
+        ? { code: 0, stdout: JSON.stringify({ source: staged, digest: "d" }), stderr: "" }
+        : { code: 0, stdout: "", stderr: "" };
     }
     if (action === "publish" || action === "discard") return { code: 0, stdout: "", stderr: "" };
     if (action === "run") return { code: 0, stdout: JSON.stringify(await respond(JSON.parse(args[at + 5]))), stderr: "" };
@@ -45,13 +48,20 @@ function python(respond) {
 function harness(target, { visible = () => true, readTextFile } = {}) {
   const conv = new Conversation(target);
   const changes = [];
-  const sync = new ConversationSync({ terminalRows: (...args) => globalThis.fixture.terminalRows?.(...args) ?? null,
-    hc: args => globalThis.fixture.hc(args), readTextFile }, {
-    target: c => (c.alive ? target : null), visible,
-    changed: (_c, _cx, kind) => changes.push(kind),
-  });
+  const sync = new ConversationSync(
+    {
+      terminalRows: (...args) => globalThis.fixture.terminalRows?.(...args) ?? null,
+      hc: (args) => globalThis.fixture.hc(args),
+      readTextFile,
+    },
+    {
+      target: (c) => (c.alive ? target : null),
+      visible,
+      changed: (_c, _cx, kind) => changes.push(kind),
+    },
+  );
   const tasks = [];
-  const cx = { spawn: fn => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
+  const cx = { spawn: (fn) => tasks.push(fn(cx)), notify() {}, sleep: async () => {} };
   return { conv, sync, changes, tasks, cx };
 }
 
@@ -62,13 +72,17 @@ test("the transcript lane long-polls with the signature of its last read and kee
   let visible = true;
   const { conv, sync, changes, tasks, cx } = harness(target, { visible: () => visible });
   const payloads = [];
-  globalThis.fixture = { exec: python(payload => {
-    payloads.push(payload);
-    if (payloads.length === 1) return { ok: true, sessionId: "s", sessionPath: "/s.jsonl", sessionDir: "/", rev: "r1", messages: [reply("a", "Hi")] };
-    if (payloads.length === 2) return { ok: true, unchanged: true, sessionId: "s", rev: "r1", watchSig: "sig-1", watchPaths: ["/s.jsonl", "/"] };
-    visible = false;
-    return { ok: true, idle: true, watchSig: "sig-1", watchPaths: ["/s.jsonl", "/"] };
-  }) };
+  globalThis.fixture = {
+    exec: python((payload) => {
+      payloads.push(payload);
+      if (payloads.length === 1)
+        return { ok: true, sessionId: "s", sessionPath: "/s.jsonl", sessionDir: "/", rev: "r1", messages: [reply("a", "Hi")] };
+      if (payloads.length === 2)
+        return { ok: true, unchanged: true, sessionId: "s", rev: "r1", watchSig: "sig-1", watchPaths: ["/s.jsonl", "/"] };
+      visible = false;
+      return { ok: true, idle: true, watchSig: "sig-1", watchPaths: ["/s.jsonl", "/"] };
+    }),
+  };
   sync.requestRead(conv, cx);
   await tasks[0];
   assert.equal(payloads[0].watch, undefined);
@@ -77,7 +91,10 @@ test("the transcript lane long-polls with the signature of its last read and kee
   assert.equal(payloads[2].prevRev, "r1");
   assert.equal(payloads[2].allowDelta, true);
   assert.deepEqual(changes, ["session"]);
-  assert.deepEqual(conv.entry.messages.map(m => m.id), ["a"]);
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["a"],
+  );
   assert.equal(conv.lane.running, false);
 });
 
@@ -87,8 +104,13 @@ test("a watch that returns after a newer immediate read cannot replace it", asyn
   conv.session = { id: "s", path: "/s.jsonl", dir: "/", rev: "r1", messages: [reply("a", "old")], raw: {}, processId: 42 };
   conv.watch = { paths: ["/s.jsonl", "/"], sig: "sig-1" };
   const watch = Promise.withResolvers();
-  globalThis.fixture = { exec: python(payload => payload.watch?.timeoutMs ? watch.promise :
-    { ok: true, sessionId: "s", sessionPath: "/s.jsonl", rev: "r2", messages: [reply("a", "new")] }) };
+  globalThis.fixture = {
+    exec: python((payload) =>
+      payload.watch?.timeoutMs
+        ? watch.promise
+        : { ok: true, sessionId: "s", sessionPath: "/s.jsonl", rev: "r2", messages: [reply("a", "new")] },
+    ),
+  };
   conv.lane.started = true;
   conv.lane.running = true;
   conv.lane.watching = true;
@@ -105,12 +127,22 @@ test("a transcript without a watchable file is re-read on a period instead of co
   let visible = true;
   const target = { address: "t1", app: "opencode", status: "idle", processId: 42 };
   const { conv, sync, tasks } = harness(target, { visible: () => visible });
-  const sleeps = [], payloads = [];
-  const cx = { spawn: fn => tasks.push(fn(cx)), notify() {}, sleep: async ms => { sleeps.push(ms); if (sleeps.length === 2) visible = false; } };
-  globalThis.fixture = { exec: python(payload => {
-    payloads.push(payload);
-    return { ok: true, sessionId: "s", rev: "r" + payloads.length, messages: [] };
-  }) };
+  const sleeps = [],
+    payloads = [];
+  const cx = {
+    spawn: (fn) => tasks.push(fn(cx)),
+    notify() {},
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      if (sleeps.length === 2) visible = false;
+    },
+  };
+  globalThis.fixture = {
+    exec: python((payload) => {
+      payloads.push(payload);
+      return { ok: true, sessionId: "s", rev: "r" + payloads.length, messages: [] };
+    }),
+  };
   sync.requestRead(conv, cx);
   await tasks[0];
   assert.deepEqual(sleeps, [1500, 1500]);
@@ -118,32 +150,67 @@ test("a transcript without a watchable file is re-read on a period instead of co
 });
 
 test("a delta read keeps the identity of unchanged rows", () => {
-  const m0 = { id: "u-0", role: "user", text: "First" }, m1 = reply("a-1", "Reply"), m2 = reply("a-2", "Partial");
+  const m0 = { id: "u-0", role: "user", text: "First" },
+    m1 = reply("a-1", "Reply"),
+    m2 = reply("a-2", "Partial");
   const updated = reply("a-2", "Partial and more");
-  const merged = mergeSessionMessages({ id: "s", rev: "r1", messages: [m0, m1, m2] },
-    { sessionId: "s", delta: true, dropHead: 0, keepCount: 2, messages: [updated] }, "r1");
+  const merged = mergeSessionMessages(
+    { id: "s", rev: "r1", messages: [m0, m1, m2] },
+    { sessionId: "s", delta: true, dropHead: 0, keepCount: 2, messages: [updated] },
+    "r1",
+  );
   assert.strictEqual(merged[0], m0);
   assert.strictEqual(merged[1], m1);
   assert.strictEqual(merged[2], updated);
   // Rows read against another revision are not merged into a partial transcript.
-  assert.equal(mergeSessionMessages({ id: "s", rev: "r0", messages: [m0] },
-    { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, messages: [updated] }, "r1"), null);
+  assert.equal(
+    mergeSessionMessages(
+      { id: "s", rev: "r0", messages: [m0] },
+      { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, messages: [updated] },
+      "r1",
+    ),
+    null,
+  );
 });
 
 test("a delta of the running turn carries only its new blocks", () => {
-  const first = { kind: "markdown", text: "Plan" }, tool = { kind: "activities", items: [{ kind: "tool", title: "Read" }] };
+  const first = { kind: "markdown", text: "Plan" },
+    tool = { kind: "activities", items: [{ kind: "tool", title: "Read" }] };
   const m0 = { id: "u-0", role: "user", text: "Go" };
   const turn = { id: "a-1", role: "assistant", duration: null, blocks: [first, tool] };
   const previous = { id: "s", rev: "r1", messages: [m0, turn] };
   const grown = { kind: "markdown", text: "Done" };
-  const merged = mergeSessionMessages(previous, { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, keepBlocks: 2,
-    messages: [{ id: "a-1", role: "assistant", duration: 3, blocks: [grown] }] }, "r1");
+  const merged = mergeSessionMessages(
+    previous,
+    {
+      sessionId: "s",
+      delta: true,
+      dropHead: 0,
+      keepCount: 1,
+      keepBlocks: 2,
+      messages: [{ id: "a-1", role: "assistant", duration: 3, blocks: [grown] }],
+    },
+    "r1",
+  );
   assert.strictEqual(merged[0], m0);
   assert.deepEqual(merged[1], { id: "a-1", role: "assistant", duration: 3, blocks: [first, tool, grown] });
   assert.strictEqual(merged[1].blocks[1], tool);
   for (const bad of [{ keepBlocks: 3 }, { keepBlocks: 0 }, { keepBlocks: 1, id: "a-2" }]) {
-    assert.equal(mergeSessionMessages(previous, { sessionId: "s", delta: true, dropHead: 0, keepCount: 1, keepBlocks: bad.keepBlocks,
-      messages: [{ id: bad.id ?? "a-1", role: "assistant", blocks: [] }] }, "r1"), null);
+    assert.equal(
+      mergeSessionMessages(
+        previous,
+        {
+          sessionId: "s",
+          delta: true,
+          dropHead: 0,
+          keepCount: 1,
+          keepBlocks: bad.keepBlocks,
+          messages: [{ id: bad.id ?? "a-1", role: "assistant", blocks: [] }],
+        },
+        "r1",
+      ),
+      null,
+    );
   }
 });
 
@@ -154,7 +221,12 @@ test("a streaming Pi keeps its confirmed transcript while its log does not name 
   conv.session = { id: "pi-1", path: "/tmp/pi-1.jsonl", dir: "/tmp", rev: "r", messages: saved, raw: {}, processId: 77 };
   conv.screen = { rawText: "thinking", parsed: parseTerminalOutput("thinking", { agentKey: "pi", status: "working" }) };
   const payloads = [];
-  globalThis.fixture = { exec: python(payload => { payloads.push(payload); return { ok: false, noSession: true }; }) };
+  globalThis.fixture = {
+    exec: python((payload) => {
+      payloads.push(payload);
+      return { ok: false, noSession: true };
+    }),
+  };
   assert.equal(await sync.fetchAndApply(conv, cx, false), "ok");
   assert.equal(payloads[0].keepPrevOnStreaming, true);
   assert.equal(conv.session.id, "pi-1");
@@ -170,11 +242,20 @@ test("the attached view is the screen: it applies synchronously and only a chang
   const target = { address: "t1", app: "claude", status: "idle", processId: 42, rows: 2 };
   const { conv, sync, changes, cx } = harness(target, { visible: () => false });
   conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
-  let rows = [["Ready", false], ["", false]];
+  let rows = [
+    ["Ready", false],
+    ["", false],
+  ];
   const reads = [];
   globalThis.fixture = {
-    terminalRows: (_addr, from, count) => ({ total: rows.length, rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map(text => ({ text })), wrapped })) }),
-    hc: async args => { reads.push(args); return { code: 0, stdout: JSON.stringify({ text: "Ready" }) }; },
+    terminalRows: (_addr, from, count) => ({
+      total: rows.length,
+      rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map((text) => ({ text })), wrapped })),
+    }),
+    hc: async (args) => {
+      reads.push(args);
+      return { code: 0, stdout: JSON.stringify({ text: "Ready" }) };
+    },
     exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
   };
   sync.pollScreen(conv, target, cx);
@@ -183,11 +264,17 @@ test("the attached view is the screen: it applies synchronously and only a chang
   sync.pollScreen(conv, target, cx);
   assert.strictEqual(conv.screen.parsed, parsed);
   // A row wrapped by a narrower view is one logical line of the core grid.
-  rows = [["> long inp", true], ["ut", false]];
+  rows = [
+    ["> long inp", true],
+    ["ut", false],
+  ];
   sync.pollScreen(conv, target, cx);
   assert.equal(conv.screen.rawText, "> long input");
   assert.ok(changes.includes("screen"));
-  assert.ok(reads.every(args => args[3] === "0"), "hc read only revalidates the screen");
+  assert.ok(
+    reads.every((args) => args[3] === "0"),
+    "hc read only revalidates the screen",
+  );
 });
 
 test("a view that keeps disagreeing with the core grid is replaced by hc read", async () => {
@@ -210,7 +297,11 @@ test("a view that keeps disagreeing with the core grid is replaced by hc read", 
 });
 
 test("a screen read that only advances a spinner leaves a session-backed view untouched", () => {
-  const screen = text => ({ rawText: text, status: "working", parsed: parseTerminalOutput(text, { agentKey: "claude", status: "working" }) });
+  const screen = (text) => ({
+    rawText: text,
+    status: "working",
+    parsed: parseTerminalOutput(text, { agentKey: "claude", status: "working" }),
+  });
   const before = screen("Reply\n✻ Thinking… (3s)");
   assert.equal(visibleControlsChanged(before, screen("Reply\n✻ Thinking… (3s)")), false);
   const asking = screen("Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel");
@@ -219,8 +310,13 @@ test("a screen read that only advances a spinner leaves a session-backed view un
 });
 
 test("a working line that advances redraws only the live part of the chat", () => {
-  const screen = text => ({ rawText: text, status: "working", parsed: parseTerminalOutput(text, { agentKey: "claude", status: "working" }) });
-  const before = screen("Reply\n✻ Thinking… (3s)"), after = screen("Reply\n✻ Thinking… (4s)");
+  const screen = (text) => ({
+    rawText: text,
+    status: "working",
+    parsed: parseTerminalOutput(text, { agentKey: "claude", status: "working" }),
+  });
+  const before = screen("Reply\n✻ Thinking… (3s)"),
+    after = screen("Reply\n✻ Thinking… (4s)");
   assert.equal(visibleControlsChanged(before, after), false);
   assert.equal(liveLineChanged(before, after), true);
   assert.equal(liveLineChanged(before, screen("Reply\n✻ Thinking… (3s)")), false);
@@ -228,15 +324,24 @@ test("a working line that advances redraws only the live part of the chat", () =
   const target = { address: "t1", app: "claude", status: "working", processId: 42, rows: 2 };
   const { conv, sync, changes, cx } = harness(target, { visible: () => false });
   conv.session = { id: "s", messages: [], raw: {}, processId: 42 };
-  let rows = [["Reply", false], ["✻ Thinking… (3s)", false]];
+  let rows = [
+    ["Reply", false],
+    ["✻ Thinking… (3s)", false],
+  ];
   globalThis.fixture = {
-    terminalRows: (_addr, from, count) => ({ total: rows.length, rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map(text => ({ text })), wrapped })) }),
+    terminalRows: (_addr, from, count) => ({
+      total: rows.length,
+      rows: rows.slice(from, from + count).map(([text, wrapped]) => ({ cells: [...text].map((text) => ({ text })), wrapped })),
+    }),
     hc: async () => ({ code: 0, stdout: JSON.stringify({ text: "Reply\n✻ Thinking… (3s)" }) }),
     exec: python(() => ({ ok: true, unchanged: true, sessionId: "s" })),
   };
   sync.pollScreen(conv, target, cx);
   changes.length = 0;
-  rows = [["Reply", false], ["✻ Thinking… (4s)", false]];
+  rows = [
+    ["Reply", false],
+    ["✻ Thinking… (4s)", false],
+  ];
   sync.pollScreen(conv, target, cx);
   assert.deepEqual(changes, ["live"]);
 });
@@ -246,9 +351,20 @@ test("OpenCode's home screen over a loaded session starts the conversation over"
   const { conv, sync, changes, tasks, cx } = harness(target, { visible: () => false });
   conv.session = { id: "old", messages: [reply("a", "Earlier answer")], raw: {}, processId: 42 };
   conv.entry = { sessionId: "old" };
-  const home = ["", "  █▀▀█ █▀▀█ █▀▀█ █▀▀▄", "  ▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀", "", "  /update to install v2.5.1", "",
-    "  ┃", "  ┃  Build · QA Model OpenCode · xhigh", "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
-    "  ~/repo:main     shift+tab agents  ctrl+p commands", "", "                          2.4.5"].join("\n");
+  const home = [
+    "",
+    "  █▀▀█ █▀▀█ █▀▀█ █▀▀▄",
+    "  ▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀",
+    "",
+    "  /update to install v2.5.1",
+    "",
+    "  ┃",
+    "  ┃  Build · QA Model OpenCode · xhigh",
+    "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "  ~/repo:main     shift+tab agents  ctrl+p commands",
+    "",
+    "                          2.4.5",
+  ].join("\n");
   sync.applyScreen(conv, target, { text: home }, null, cx);
   await Promise.all(tasks.splice(0));
   assert.equal(conv.session, null);
@@ -278,7 +394,12 @@ test("row measurements during one frame coalesce into a single notify", () => {
   seed(view, "t1", { messages: [] });
   let notified = 0;
   const timers = [];
-  const cx = { notify() { notified++; }, timer: { after: (ms, fn) => timers.push({ ms, fn }) } };
+  const cx = {
+    notify() {
+      notified++;
+    },
+    timer: { after: (ms, fn) => timers.push({ ms, fn }) },
+  };
   for (let i = 0; i < 15; i++) view.handleRowSizeChange(`m-${i}`, { height: 100 + i }, cx);
   assert.equal(notified, 0);
   assert.equal(timers.length, 1);
@@ -290,10 +411,14 @@ test("a hidden conversation is loaded once in the background, and the visible on
   const target = { address: "t9", app: "claude", status: "idle", processId: 9, cwd: "/repo", rows: 3 };
   let visible = false;
   const { conv, sync, tasks, cx } = harness(target, { visible: () => visible });
-  const reads = [], payloads = [];
+  const reads = [],
+    payloads = [];
   globalThis.fixture = {
-    hc: async args => { reads.push(args); return { code: 0, stdout: JSON.stringify({ text: "> waiting" }) }; },
-    exec: python(payload => {
+    hc: async (args) => {
+      reads.push(args);
+      return { code: 0, stdout: JSON.stringify({ text: "> waiting" }) };
+    },
+    exec: python((payload) => {
       payloads.push(payload);
       return { ok: true, sessionId: "s9", sessionPath: "/s9.jsonl", sessionDir: "/", rev: "r1", messages: [reply("a", "Earlier answer")] };
     }),
@@ -307,7 +432,10 @@ test("a hidden conversation is loaded once in the background, and the visible on
   assert.equal(payloads[0].cwd, "/repo");
   assert.equal(payloads[0].watch, undefined);
   assert.equal(conv.lane.running, false);
-  assert.deepEqual(conv.entry.messages.map(m => m.id), ["a"]);
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["a"],
+  );
   assert.equal(conv.screenRead.key, null, "the first visible poll parses the screen again");
 
   visible = true;
@@ -324,13 +452,22 @@ test("other agents are loaded one at a time, skipping shells and the shown chat,
     t3: { address: "t3", app: "", isAgent: false, processId: 3, seq: 0 },
     t4: { address: "t4", app: "pi", isAgent: true, processId: 4, seq: 1 },
   };
-  Object.assign(view, { currentAddress: "t1", liveData: () => ({ terminals: Object.keys(records).map(address => ({ address })) }),
-    buildTargetRecord: address => records[address], isConversationTarget: target => target.isAgent });
+  Object.assign(view, {
+    currentAddress: "t1",
+    liveData: () => ({ terminals: Object.keys(records).map((address) => ({ address })) }),
+    buildTargetRecord: (address) => records[address],
+    isConversationTarget: (target) => target.isAgent,
+  });
   const loaded = [];
   let release;
-  view.sync.prefetch = async (conv, target) => { loaded.push([conv.address, target.seq]); await new Promise(done => { release = done; }); };
+  view.sync.prefetch = async (conv, target) => {
+    loaded.push([conv.address, target.seq]);
+    await new Promise((done) => {
+      release = done;
+    });
+  };
   const tasks = [];
-  const cx = { spawn: fn => tasks.push(fn(cx)) };
+  const cx = { spawn: (fn) => tasks.push(fn(cx)) };
   view.prefetchHidden(cx);
   view.prefetchHidden(cx);
   assert.deepEqual(loaded, [["t2", 7]]);
@@ -340,38 +477,64 @@ test("other agents are loaded one at a time, skipping shells and the shown chat,
   release();
   await tasks.shift();
   view.prefetchHidden(cx);
-  assert.deepEqual(loaded, [["t2", 7], ["t4", 1]]);
+  assert.deepEqual(loaded, [
+    ["t2", 7],
+    ["t4", 1],
+  ]);
   records.t2.seq = 8;
   view.prefetchHidden(cx);
-  assert.deepEqual(loaded, [["t2", 7], ["t4", 1], ["t2", 8]]);
+  assert.deepEqual(loaded, [
+    ["t2", 7],
+    ["t4", 1],
+    ["t2", 8],
+  ]);
   assert.equal(view.store.get("t1"), null, "the shown chat is bound by render, not by the prefetch");
 });
 
 test("a shown transcript follows its feed in order, restarts it on a broken chain and falls back when it cannot run", async () => {
   const target = { address: "lab/t1", app: "claude", status: "working", processId: 42, cwd: "/repo" };
   let visible = true;
-  const files = new Map(), reads = [];
-  const readTextFile = async (path, options) => { reads.push([path, options.on]); return files.get(path) ?? null; };
+  const files = new Map(),
+    reads = [];
+  const readTextFile = async (path, options) => {
+    reads.push([path, options.on]);
+    return files.get(path) ?? null;
+  };
   const { conv, sync, tasks } = harness(target, { visible: () => visible, readTextFile });
   const sleeps = [];
-  const cx = { spawn: fn => tasks.push(fn(cx)), notify() {}, sleep: () => new Promise(resolve => sleeps.push(resolve)) };
-  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
-  const feeds = [], longPolls = [];
-  globalThis.fixture = { exec: python(payload => {
-    if (payload.feed) return new Promise(resolve => feeds.push({ payload, end: () => resolve({ ok: true, feedEnded: true }) }));
-    if (payload.watch?.timeoutMs) {
-      longPolls.push(payload);
-      visible = false;
-      return { ok: true, idle: true, watchSig: "sig-2", watchPaths: ["/s.jsonl"] };
-    }
-    return { ok: true, sessionId: "s", sessionPath: "/s.jsonl", rev: "r1", messages: [reply("a", "Hi")],
-      watchSig: "sig-1", watchPaths: ["/s.jsonl"], stateDir: "/home/u/.state" };
-  }) };
+  const cx = { spawn: (fn) => tasks.push(fn(cx)), notify() {}, sleep: () => new Promise((resolve) => sleeps.push(resolve)) };
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const feeds = [],
+    longPolls = [];
+  globalThis.fixture = {
+    exec: python((payload) => {
+      if (payload.feed) return new Promise((resolve) => feeds.push({ payload, end: () => resolve({ ok: true, feedEnded: true }) }));
+      if (payload.watch?.timeoutMs) {
+        longPolls.push(payload);
+        visible = false;
+        return { ok: true, idle: true, watchSig: "sig-2", watchPaths: ["/s.jsonl"] };
+      }
+      return {
+        ok: true,
+        sessionId: "s",
+        sessionPath: "/s.jsonl",
+        rev: "r1",
+        messages: [reply("a", "Hi")],
+        watchSig: "sig-1",
+        watchPaths: ["/s.jsonl"],
+        stateDir: "/home/u/.state",
+      };
+    }),
+  };
   const publish = (entries, inline = false) => {
     const { id } = feeds.at(-1).payload.feed;
     files.set(`/home/u/.state/feed-${feeds.at(-1).payload.feed.key}.log`, JSON.stringify({ id, entries }));
-    files.set(`/home/u/.state/feed-${feeds.at(-1).payload.feed.key}.head`,
-      JSON.stringify({ id, ...(inline ? { entries } : {}), seq: entries.at(-1).seq }));
+    files.set(
+      `/home/u/.state/feed-${feeds.at(-1).payload.feed.key}.head`,
+      JSON.stringify({ id, ...(inline ? { entries } : {}), seq: entries.at(-1).seq }),
+    );
   };
   sync.requestRead(conv, cx);
   await settle();
@@ -380,17 +543,34 @@ test("a shown transcript follows its feed in order, restarts it on a broken chai
   assert.equal(feeds[0].payload.prevRev, "r1");
   assert.deepEqual(reads.at(-1)[1], "lab");
 
-  publish([{ seq: 1, prevRev: "r1", result: { ok: true, delta: true, sessionId: "s", rev: "r2", dropHead: 0, keepCount: 1, messages: [reply("b", "More")] } }], true);
+  publish(
+    [
+      {
+        seq: 1,
+        prevRev: "r1",
+        result: { ok: true, delta: true, sessionId: "s", rev: "r2", dropHead: 0, keepCount: 1, messages: [reply("b", "More")] },
+      },
+    ],
+    true,
+  );
   sleeps.shift()();
   await settle();
-  assert.deepEqual(conv.entry.messages.map(m => m.id), ["a", "b"]);
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["a", "b"],
+  );
   assert.ok(!reads.some(([path]) => path.endsWith(".log")), "a log inlined in the head is not read again");
 
   // A delta read against another revision would drop rows; the lane starts a feed from its own state instead.
-  publish([{ seq: 2, prevRev: "r9", result: { ok: true, delta: true, sessionId: "s", rev: "r3", dropHead: 0, keepCount: 0, messages: [] } }]);
+  publish([
+    { seq: 2, prevRev: "r9", result: { ok: true, delta: true, sessionId: "s", rev: "r3", dropHead: 0, keepCount: 0, messages: [] } },
+  ]);
   sleeps.shift()();
   await settle();
-  assert.deepEqual(conv.entry.messages.map(m => m.id), ["a", "b"]);
+  assert.deepEqual(
+    conv.entry.messages.map((m) => m.id),
+    ["a", "b"],
+  );
   assert.equal(feeds.length, 2);
   assert.equal(feeds[1].payload.prevRev, "r2");
   assert.notEqual(feeds[1].payload.feed.id, feeds[0].payload.feed.id);

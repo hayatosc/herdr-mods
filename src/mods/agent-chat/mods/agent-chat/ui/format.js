@@ -36,7 +36,8 @@ export function turnDurations(messages, working) {
     if (working && i === messages.length - 1) break;
     const ended = Date.parse(msg.timestamp ?? "");
     if (msg.duration) out.set(msg.id, msg.duration);
-    else if (Number.isFinite(started) && Number.isFinite(ended) && ended >= started) out.set(msg.id, elapsedLabel(started, ended + 1) || "<1s");
+    else if (Number.isFinite(started) && Number.isFinite(ended) && ended >= started)
+      out.set(msg.id, elapsedLabel(started, ended + 1) || "<1s");
     started = null;
   }
   return out;

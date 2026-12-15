@@ -36,8 +36,8 @@ export class ComposerState {
   validDraft(draft) {
     if (typeof draft?.value !== "string" || !draft.value) return null;
     const { start, end } = draft.range ?? {};
-    const valid = Number.isInteger(start) && Number.isInteger(end) &&
-      Math.min(start, end) >= 0 && Math.max(start, end) <= draft.value.length;
+    const valid =
+      Number.isInteger(start) && Number.isInteger(end) && Math.min(start, end) >= 0 && Math.max(start, end) <= draft.value.length;
     return { value: draft.value, range: valid ? { start, end } : null };
   }
 
@@ -47,7 +47,7 @@ export class ComposerState {
 
   answers(address) {
     const saved = this.read("draft", address)?.answers;
-    return Array.isArray(saved) ? saved.filter(a => typeof a?.key === "string" && this.validDraft(a)) : [];
+    return Array.isArray(saved) ? saved.filter((a) => typeof a?.key === "string" && this.validDraft(a)) : [];
   }
 
   writeDraft(address, draft, answers) {
@@ -59,7 +59,7 @@ export class ComposerState {
   }
 
   saveAnswer(address, scope, value, range) {
-    const answers = this.answers(address).filter(answer => answer.key !== scope.key);
+    const answers = this.answers(address).filter((answer) => answer.key !== scope.key);
     if (value) answers.push({ key: scope.key, group: scope.group, page: scope.page, value, range });
     this.writeDraft(address, this.draft(address), answers);
   }
@@ -68,18 +68,22 @@ export class ComposerState {
   // write that retires them. A reload cannot append a recovered answer twice.
   recoverAnswers(address, current, sending) {
     const answers = this.answers(address);
-    const abandoned = answers.filter(answer => {
+    const abandoned = answers.filter((answer) => {
       const sibling = current?.group && current.group === answer.group && current.page !== answer.page;
       return answer.key !== current?.key && answer.key !== sending && !sibling;
     });
     if (!abandoned.length) return null;
-    if (abandoned[0].group && abandoned.every(answer => answer.group === abandoned[0].group)) {
+    if (abandoned[0].group && abandoned.every((answer) => answer.group === abandoned[0].group)) {
       abandoned.sort((a, b) => a.page - b.page);
     }
     const draft = this.draft(address);
-    const value = [draft?.value, ...abandoned.map(a => a.value)].filter(Boolean).join("\n\n");
+    const value = [draft?.value, ...abandoned.map((a) => a.value)].filter(Boolean).join("\n\n");
     const recovered = { value, range: draft?.range || { start: value.length, end: value.length } };
-    this.writeDraft(address, recovered, answers.filter(answer => !abandoned.includes(answer)));
+    this.writeDraft(
+      address,
+      recovered,
+      answers.filter((answer) => !abandoned.includes(answer)),
+    );
     return recovered;
   }
 }

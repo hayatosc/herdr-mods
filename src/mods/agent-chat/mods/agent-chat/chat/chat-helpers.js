@@ -18,7 +18,10 @@ export function assistantCopyText(msg) {
   const blocks = msg?.blocks ?? [];
   const hit = msg && typeof msg === "object" ? assistantCopyCache.get(msg) : null;
   if (hit && hit.blocks === blocks) return hit.text;
-  const text = blocks.filter((b) => b.kind === "markdown").map((b) => b.text).join("\n\n");
+  const text = blocks
+    .filter((b) => b.kind === "markdown")
+    .map((b) => b.text)
+    .join("\n\n");
   if (msg && typeof msg === "object") assistantCopyCache.set(msg, { blocks, text });
   return text;
 }
@@ -62,5 +65,4 @@ export function summarizeActivities(items) {
 }
 
 export const messageViewKey = (addr, session, id) => `tv-${addr}-${session ?? "live"}-${id}`;
-export const planStartsOpen = steps => steps.length > 0 && steps.length <= 5;
-
+export const planStartsOpen = (steps) => steps.length > 0 && steps.length <= 5;

@@ -1,17 +1,20 @@
 // A missing session file and an idle, empty terminal are distinct states.
 // In particular, a PTY may contain only the tail of an ongoing response.
 export function terminalView(messages, status, sessionLookup, receipts, turn) {
-  const unpaired = sessionLookup?.noSession && !messages.some(row => row.role === "user") && !receipts.length;
+  const unpaired = sessionLookup?.noSession && !messages.some((row) => row.role === "user") && !receipts.length;
   if (!unpaired) return { messages, pendingHistory: false };
   return { messages: [], pendingHistory: turn > 0 || status === "working" || status === "blocked" || status === "done" };
 }
 
 export function recentOutput(text) {
   const tail = (text || "").trimEnd().split("\n").slice(-20);
-  return tail.map(line => {
-    if (line.length <= 420) return line;
-    return line.slice(0, 419).replace(/[\uD800-\uDBFF]$/u, "") + "…";
-  }).join("\n").trim();
+  return tail
+    .map((line) => {
+      if (line.length <= 420) return line;
+      return line.slice(0, 419).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+    })
+    .join("\n")
+    .trim();
 }
 
 export function visibleMessageAt(messages, heights, offset, zoom = 1, inset = 20) {
@@ -41,7 +44,10 @@ export function userMarkdown(text, range = null) {
   if (!text.includes("\n")) return { text, range };
   const lines = text.split("\n");
   const breaks = [];
-  let fence = null, sourceEnd = 0, startShift = 0, endShift = 0;
+  let fence = null,
+    sourceEnd = 0,
+    startShift = 0,
+    endShift = 0;
   for (let i = 0; i < lines.length - 1; i++) {
     const line = lines[i];
     sourceEnd += line.length;
@@ -50,8 +56,7 @@ export function userMarkdown(text, range = null) {
     if (marker) {
       if (!fence) fence = marker[1];
       else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-    } else if (!fence && line.trim() && lines[i + 1].trim() &&
-               !/^(?: {4}|\t)|(?: {2}|\\|\|)\s*$/.test(body)) {
+    } else if (!fence && line.trim() && lines[i + 1].trim() && !/^(?: {4}|\t)|(?: {2}|\\|\|)\s*$/.test(body)) {
       breaks.push(sourceEnd + 2 * breaks.length);
       lines[i] += "  ";
       if (range?.start > sourceEnd) startShift += 2;

@@ -4,21 +4,41 @@ import { TranscriptCache } from "../mods/agent-chat/core/transcript-cache.js";
 
 function storage() {
   const items = new Map();
-  return { items, getItem: key => items.get(key) ?? null, setItem: (key, value) => items.set(key, value), removeItem: key => items.delete(key) };
+  return {
+    items,
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => items.set(key, value),
+    removeItem: (key) => items.delete(key),
+  };
 }
 
 const row = (id, text) => ({ id, role: "assistant", blocks: [{ kind: "markdown", text }] });
-const conv = (address, identity, messages) => ({ address, identity, alive: true, session: {
-  id: "s", path: "/s.jsonl", rev: "r7", historyRev: "h7", progressRev: "p", title: "Title", messages, hasEarlier: false,
-  raw: { model: "m", provider: "p", context: "12%", messages, candidates: [] },
-} });
+const conv = (address, identity, messages) => ({
+  address,
+  identity,
+  alive: true,
+  session: {
+    id: "s",
+    path: "/s.jsonl",
+    rev: "r7",
+    historyRev: "h7",
+    progressRev: "p",
+    title: "Title",
+    messages,
+    hasEarlier: false,
+    raw: { model: "m", provider: "p", context: "12%", messages, candidates: [] },
+  },
+});
 
 test("a running harness's transcript comes back for the same process only, and its first read is complete", () => {
   const disk = storage();
   new TranscriptCache(disk).save(conv("lab/t1", "pid-1", [row("a", "Hi")]));
   const cache = new TranscriptCache(disk);
   const restored = cache.restore(conv("lab/t1", "pid-1", []));
-  assert.deepEqual(restored.messages.map(m => m.id), ["a"]);
+  assert.deepEqual(
+    restored.messages.map((m) => m.id),
+    ["a"],
+  );
   assert.deepEqual([restored.rev, restored.historyRev, restored.progressRev, restored.restored], [null, null, undefined, true]);
   assert.deepEqual(restored.raw, { model: "m", provider: "p", context: "12%" });
   assert.equal(cache.restore(conv("lab/t1", "pid-2", [])), null);

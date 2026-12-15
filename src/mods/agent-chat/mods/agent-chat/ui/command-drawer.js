@@ -32,8 +32,12 @@ export function openCommandDrawer({ address, width, typed = "" }) {
       id: "agent-chat-drawer",
       type: "column",
       children: [
-        { id: "agent-chat-drawer-bar", type: "block", size: { px: BAR_PX },
-          content: { mod: "agent-chat", props: { part: "drawer", terminal: address, typed } } },
+        {
+          id: "agent-chat-drawer-bar",
+          type: "block",
+          size: { px: BAR_PX },
+          content: { mod: "agent-chat", props: { part: "drawer", terminal: address, typed } },
+        },
         { id: "agent-chat-drawer-terminal", type: "block", content: { terminal: address } },
       ],
     },
@@ -61,11 +65,11 @@ export class DrawerBar {
   }
 
   term() {
-    return terminals().find(t => t.address === this.address) ?? null;
+    return terminals().find((t) => t.address === this.address) ?? null;
   }
 
   watch(cx) {
-    cx.timer.after(WATCH_MS, cx => {
+    cx.timer.after(WATCH_MS, (cx) => {
       if (this.closed) return;
       const term = this.term();
       const identity = term ? [term.foreground?.pid ?? term.pid, term.created_ms].join(":") : null;
@@ -85,15 +89,36 @@ export class DrawerBar {
 
   render(t) {
     const term = this.term();
-    return h_flex().id("agent-chat-drawer-bar").size_full().px(12).gap(8).items_center()
-      .bg(t.chrome).border_b_1().border_color(t.border)
+    return h_flex()
+      .id("agent-chat-drawer-bar")
+      .size_full()
+      .px(12)
+      .gap(8)
+      .items_center()
+      .bg(t.chrome)
+      .border_b_1()
+      .border_color(t.border)
       .child(programIcon(term?.program, 14, t.foreground))
-      .child(div().flex_1().min_w(0).truncate().text_size(TEXT.ui).text_color(t.muted)
-        .child(`${term?.program?.name ?? "Agent"} commands · Esc goes to the agent · click outside to return`))
-      .child(actionButton(t, "agent-chat-drawer-close", "Back to chat").size(24).items_center().justify_center()
-        .rounded(RADIUS.control).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click(() => this.close())
-        .child(icon("close", 12, t.muted)));
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(TEXT.ui)
+          .text_color(t.muted)
+          .child(`${term?.program?.name ?? "Agent"} commands · Esc goes to the agent · click outside to return`),
+      )
+      .child(
+        actionButton(t, "agent-chat-drawer-close", "Back to chat")
+          .size(24)
+          .items_center()
+          .justify_center()
+          .rounded(RADIUS.control)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => this.close())
+          .child(icon("close", 12, t.muted)),
+      );
   }
 }

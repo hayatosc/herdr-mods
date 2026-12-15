@@ -9,19 +9,30 @@ test("repeated prompts appear once per send and reconcile with wrapped terminal 
   const pending = withOptimisticPrompts(base, [first], 200);
   assert.equal(pending.length, 3);
   const second = { ...first, id: "s2", occurrence: countPrompt(pending, msg.text) + 1 };
-  assert.deepEqual(withOptimisticPrompts(pending, [first, second], 200).slice(-2).map(row => row.id), ["s1", "s2"]);
+  assert.deepEqual(
+    withOptimisticPrompts(pending, [first, second], 200)
+      .slice(-2)
+      .map((row) => row.id),
+    ["s1", "s2"],
+  );
   const partial = [...base, { ...msg, text: "Please\ncontinue" }];
-  assert.deepEqual(withOptimisticPrompts(partial, [first, second], 200).slice(-1).map(row => row.id), ["s2"]);
+  assert.deepEqual(
+    withOptimisticPrompts(partial, [first, second], 200)
+      .slice(-1)
+      .map((row) => row.id),
+    ["s2"],
+  );
   assert.deepEqual(withOptimisticPrompts([...partial, msg], [first, second], 200), [...partial, msg]);
   assert.deepEqual(withOptimisticPrompts(pending, [first], 60000), base);
 });
 
 test("loading older copies of a prompt cannot acknowledge a new send; rolling the window forward can", () => {
   const turn = (id, text) => ({ role: "user", id, text });
-  const first = turn("u-5", "continue"), anchor = turn("u-7", "check tests");
+  const first = turn("u-5", "continue"),
+    anchor = turn("u-7", "check tests");
   const entry = { source: "session", sessionId: "A", sessionMessages: [first, anchor], messages: [first, anchor] };
   const receipt = createPromptReceipt(entry, "continue", "sent-1", 100);
-  const merge = rows => withOptimisticPrompts(rows, [receipt], 200, "session");
+  const merge = (rows) => withOptimisticPrompts(rows, [receipt], 200, "session");
   assert.equal(merge([turn("u-1", "continue"), first, anchor]).at(-1).id, "sent-1");
   const confirmed = turn("u-9", "continue");
   assert.deepEqual(merge([anchor, confirmed]), [anchor, confirmed]);

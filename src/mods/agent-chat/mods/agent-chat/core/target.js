@@ -15,22 +15,23 @@ export function liveSnapshot(host) {
 /** Joins agents(), panes(), terminals() and spaces() into one record for a terminal address. */
 export function targetRecord(live, address) {
   if (!address) return null;
-  const agent = live.agents.find(a => a.address === address);
-  const pane = live.panes.find(p => p.terminal === address);
-  const term = live.terminals.find(t => t.address === address);
+  const agent = live.agents.find((a) => a.address === address);
+  const pane = live.panes.find((p) => p.terminal === address);
+  const term = live.terminals.find((t) => t.address === address);
   if (!agent && !pane && !term) return null;
 
   const machine = machineOf(address);
   // Core labels hold ids local to the terminal's machine.
-  const qualify = id => {
+  const qualify = (id) => {
     if (!id || !id.includes("/")) return id && machine ? machine + "/" + id : id;
     return machineOf(id) === machine ? id : null;
   };
   const space =
-    (agent ? live.spaces.find(s => s.id === agent.space) : null) ??
-    live.spaces.find(s => s.tabs.some(tb => tb.id === pane?.tab)) ??
-    live.spaces.find(s => s.id === qualify(term?.labels?.["herdr.space"])) ?? null;
-  const tab = space?.tabs?.find(tb => tb.id === (agent?.tab ?? pane?.tab ?? qualify(term?.labels?.["herdr.tab"])));
+    (agent ? live.spaces.find((s) => s.id === agent.space) : null) ??
+    live.spaces.find((s) => s.tabs.some((tb) => tb.id === pane?.tab)) ??
+    live.spaces.find((s) => s.id === qualify(term?.labels?.["herdr.space"])) ??
+    null;
+  const tab = space?.tabs?.find((tb) => tb.id === (agent?.tab ?? pane?.tab ?? qualify(term?.labels?.["herdr.tab"])));
 
   return {
     address,
@@ -67,25 +68,30 @@ export function targetRecord(live, address) {
 /** The terminal the chat follows: an explicit prop, else the focused split of the shown tab. */
 export function resolveActive(live, explicitTerminal = null) {
   if (explicitTerminal) return { active: targetRecord(live, explicitTerminal), tabPanes: [], activeTabId: null };
-  const space = live.spaces.find(s => s.active) ?? live.spaces[0] ?? null;
-  const tab = space?.tabs?.find(tb => tb.active) ?? space?.tabs?.[0] ?? null;
+  const space = live.spaces.find((s) => s.active) ?? live.spaces[0] ?? null;
+  const tab = space?.tabs?.find((tb) => tb.active) ?? space?.tabs?.[0] ?? null;
   const activeTabId = tab?.id ?? null;
-  const tabPanes = activeTabId ? live.panes.filter(p => p.tab === activeTabId && p.terminal) : [];
+  const tabPanes = activeTabId ? live.panes.filter((p) => p.tab === activeTabId && p.terminal) : [];
   const f = live.focused;
   let chosen = null;
   if (tabPanes.length) {
-    if (f?.terminal && tabPanes.some(p => p.terminal === f.terminal)) chosen = f.terminal;
-    else chosen = (live.panes.find(p => p.tab === activeTabId && p.focused) ?? tabPanes[0]).terminal;
+    if (f?.terminal && tabPanes.some((p) => p.terminal === f.terminal)) chosen = f.terminal;
+    else chosen = (live.panes.find((p) => p.tab === activeTabId && p.focused) ?? tabPanes[0]).terminal;
   } else if (activeTabId && f?.tab === activeTabId) {
     // focused().tab is the shown tab, but its terminal can still be the last one focused
     // in another tab (a tab of mod panes only, such as Review, has none to take focus).
     const candidate = f.terminal ?? f.agent ?? null;
-    const owner = candidate ? live.panes.find(p => p.terminal === candidate) : null;
+    const owner = candidate ? live.panes.find((p) => p.terminal === candidate) : null;
     chosen = owner && owner.tab !== activeTabId ? null : candidate;
   }
   return {
     active: targetRecord(live, chosen),
-    tabPanes: tabPanes.map(p => ({ address: p.terminal, label: p.name || p.program?.name || p.terminal, program: p.program, status: p.status })),
+    tabPanes: tabPanes.map((p) => ({
+      address: p.terminal,
+      label: p.name || p.program?.name || p.terminal,
+      program: p.program,
+      status: p.status,
+    })),
     activeTabId,
   };
 }
@@ -93,8 +99,13 @@ export function resolveActive(live, explicitTerminal = null) {
 /** Everything that makes a pane's conversation a different one when it changes. */
 export function harnessIdentity(target) {
   if (!target) return null;
-  return JSON.stringify([target.address, target.app || target.program?.key || "", Boolean(target.isAgent),
-    target.processId, target.createdMs]);
+  return JSON.stringify([
+    target.address,
+    target.app || target.program?.key || "",
+    Boolean(target.isAgent),
+    target.processId,
+    target.createdMs,
+  ]);
 }
 
 export function agentKeyOf(target) {
@@ -114,7 +125,11 @@ export class ConversationFilter {
 
   accepts(target) {
     if (!target) return false;
-    const foreground = target.foregroundName?.split(/[\\/]/u).pop().replace(/^-|\.exe$/gi, "") ?? "";
+    const foreground =
+      target.foregroundName
+        ?.split(/[\\/]/u)
+        .pop()
+        .replace(/^-|\.exe$/gi, "") ?? "";
     const native = Boolean(target.program?.shell) || NATIVE_PROGRAM.test(foreground);
     const reported = target.program?.agent || (!target.program && target.isAgent);
     if (reported && target.address && target.processId != null) {
@@ -126,8 +141,13 @@ export class ConversationFilter {
       return Boolean(detectFirstClassAgent(null, { fgName: target.foregroundName, fgArgv: target.foregroundArgv }));
     }
     if (native) return false;
-    return Boolean(reported || detectFirstClassAgent(target.program ? { app: target.program.key } : target,
-      { fgName: target.foregroundName, fgArgv: target.foregroundArgv }));
+    return Boolean(
+      reported ||
+      detectFirstClassAgent(target.program ? { app: target.program.key } : target, {
+        fgName: target.foregroundName,
+        fgArgv: target.foregroundArgv,
+      }),
+    );
   }
 }
 
@@ -142,7 +162,10 @@ export function findNode(node, id) {
 }
 
 function cleanTitle(raw) {
-  return (raw ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+  return (raw ?? "")
+    .replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "")
+    .replace(/^\[ [!.] \] /, "")
+    .trim();
 }
 
 export function targetDisplayName(target) {
@@ -152,7 +175,14 @@ export function targetDisplayName(target) {
   const program = target.program?.name ?? "";
   const live = cleanTitle(target.title);
   const looksLikePath = /^[~/]|^[A-Za-z]:\\/.test((target.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  if (live && live !== target.address && live !== program && !looksLikePath && !live.includes("@") &&
-      live.toLowerCase() !== (target.program?.key ?? "").toLowerCase()) return live;
+  if (
+    live &&
+    live !== target.address &&
+    live !== program &&
+    !looksLikePath &&
+    !live.includes("@") &&
+    live.toLowerCase() !== (target.program?.key ?? "").toLowerCase()
+  )
+    return live;
   return target.space_name || program || target.address;
 }

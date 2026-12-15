@@ -11,8 +11,12 @@ const runPython = pythonHelper("sessions", SESSION_EXTRACTOR_PY, 8000);
 // the full screen: 32 normalized fragments of at most 80 UTF-16 units leave
 // room for metadata even after JSON quoting on Windows.
 function piScreenSamples(text, opts = {}) {
-  const normalize = line => line.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").slice(0, 80)
-    .replace(/[\uD800-\uDBFF]$/, "");
+  const normalize = (line) =>
+    line
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]/gu, "")
+      .slice(0, 80)
+      .replace(/[\uD800-\uDBFF]$/, "");
   const unique = new Set();
   let source = text || "";
   if (opts.spread) {
@@ -79,7 +83,9 @@ export async function fetchAgentSession(target, opts = {}) {
     createdMs: opts.createdMs ?? null,
     resetAt: opts.resetAt ?? null,
     clearedSessions: opts.clearedSessions ?? [],
-    watch: opts.watch?.paths?.length ? { paths: opts.watch.paths, sig: opts.watch.sig ?? null, timeoutMs: opts.watch.timeoutMs ?? 0 } : undefined,
+    watch: opts.watch?.paths?.length
+      ? { paths: opts.watch.paths, sig: opts.watch.sig ?? null, timeoutMs: opts.watch.timeoutMs ?? 0 }
+      : undefined,
     feed: opts.feed,
   };
 

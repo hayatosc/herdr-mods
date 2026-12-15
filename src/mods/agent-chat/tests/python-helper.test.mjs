@@ -8,10 +8,12 @@ import test from "node:test";
 
 const execProgram = promisify(execFile);
 const cache = await readFile(new URL("../mods/agent-chat/agents/helper_cache.py", import.meta.url), "utf8");
-const implementation = (await readFile(new URL("../mods/agent-chat/agents/python-helper.js", import.meta.url), "utf8"))
-  .replace('import HELPER_PY from "./helper_cache.py";', () => `const HELPER_PY = ${JSON.stringify(cache)};`);
+const implementation = (await readFile(new URL("../mods/agent-chat/agents/python-helper.js", import.meta.url), "utf8")).replace(
+  'import HELPER_PY from "./helper_cache.py";',
+  () => `const HELPER_PY = ${JSON.stringify(cache)};`,
+);
 const realSession = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
-const moduleUrl = source => "data:text/javascript," + encodeURIComponent(source);
+const moduleUrl = (source) => "data:text/javascript," + encodeURIComponent(source);
 let serial = 0;
 
 async function harness(t, alterResponse) {
@@ -25,8 +27,7 @@ async function harness(t, alterResponse) {
     // python executable for the protocol test.
     if (process.platform === "win32" && bin !== "python") return { code: 1, stdout: "", stderr: "not installed" };
     const action = probe ? "probe" : args[args.indexOf("-c") + 2];
-    const windowsArg = arg => '"' + arg.replace(/(\\*)"/g, (_m, bs) => bs + bs + '\\"')
-      .replace(/(\\+)$/, bs => bs + bs) + '"';
+    const windowsArg = (arg) => '"' + arg.replace(/(\\*)"/g, (_m, bs) => bs + bs + '\\"').replace(/(\\+)$/, (bs) => bs + bs) + '"';
     const size = [bin, ...args].map(windowsArg).join(" ").length + 1;
     // Include room for Herdr's Windows-to-WSL transport, even for UTF-8 text.
     assert.ok(Buffer.byteLength(JSON.stringify(args), "utf8") < 10000, "WSL argument batch too large");
@@ -34,8 +35,11 @@ async function harness(t, alterResponse) {
     assert.ok(size < 32767, "Windows process command line too large: " + size);
     let result;
     try {
-      result = await execProgram(bin, args, { encoding: "utf8", maxBuffer: 2 ** 22,
-        env: { ...process.env, HOME: home, USERPROFILE: home } });
+      result = await execProgram(bin, args, {
+        encoding: "utf8",
+        maxBuffer: 2 ** 22,
+        env: { ...process.env, HOME: home, USERPROFILE: home },
+      });
     } catch (error) {
       if (typeof error.code !== "number") throw error;
       return { code: error.code, stdout: error.stdout, stderr: error.stderr };
@@ -43,15 +47,19 @@ async function harness(t, alterResponse) {
     if (alterResponse) alterResponse(action, result);
     return { code: 0, ...result };
   };
-  t.after(() => { delete globalThis[name]; });
+  t.after(() => {
+    delete globalThis[name];
+  });
   const helper = await import(moduleUrl(implementation.replace('import { exec } from "herdr";', "const exec = globalThis." + name + ";")));
   return { make: helper.pythonHelper, calls, home };
 }
 
-test("missing Python names the requirement and terminal machine", async t => {
+test("missing Python names the requirement and terminal machine", async (t) => {
   const name = "helperMissing" + ++serial;
   globalThis[name] = async () => ({ code: 1, stdout: "", stderr: "not found" });
-  t.after(() => { delete globalThis[name]; });
+  t.after(() => {
+    delete globalThis[name];
+  });
   const helper = await import(moduleUrl(implementation.replace('import { exec } from "herdr";', "const exec = globalThis." + name + ";")));
   await assert.rejects(
     helper.pythonHelper("missing", "print('x')\n", 6000)({}, "build-box"),
@@ -59,9 +67,10 @@ test("missing Python names the requirement and terminal machine", async t => {
   );
 });
 
-test("one cold session install uses bounded argv and reuses the verified program", async t => {
+test("one cold session install uses bounded argv and reuses the verified program", async (t) => {
   const h = await harness(t);
-  const run = h.make("sessions", realSession, 6000), req = { agent: "copilot", cwd: "/empty" };
+  const run = h.make("sessions", realSession, 6000),
+    req = { agent: "copilot", cwd: "/empty" };
   const first = await run(req);
   assert.ok(JSON.parse(first.stdout).noSession);
   assert.ok(h.calls.includes("append"));
@@ -74,32 +83,35 @@ test("one cold session install uses bounded argv and reuses the verified program
   assert.deepEqual(h.calls, ["inspect", "run"]);
 });
 
-test("small helpers verify in one staging call and large quoted Unicode fragments round-trip", async t => {
+test("small helpers verify in one staging call and large quoted Unicode fragments round-trip", async (t) => {
   const h = await harness(t);
   const runner = 'import json, sys\nprint(json.loads(sys.argv[1])["text"])\n';
   await h.make("example", runner, 6000)({ text: "small" });
   assert.deepEqual(h.calls, ["probe", "inspect", "publish", "run"]);
   h.calls.length = 0;
-  const source = ("# " + ('\\"\\\\🌱表'.repeat(1800)) + "\n").repeat(12) + runner;
+  const source = ("# " + '\\"\\\\🌱表'.repeat(1800) + "\n").repeat(12) + runner;
   const result = await h.make("quoted", source, 6000)({ text: "exact" });
   assert.equal(result.stdout.trim(), "exact");
   const dir = join(h.home, ".herdr-agent-chat-cache");
-  const stored = (await readdir(dir)).find(file => file.startsWith("quoted-"));
+  const stored = (await readdir(dir)).find((file) => file.startsWith("quoted-"));
   assert.equal(await readFile(join(dir, stored), "utf8"), source);
   assert.ok(h.calls.includes("inspect-upload"));
 });
 
-test("large simultaneous requests are reconstructed independently and removed after execution", async t => {
+test("large simultaneous requests are reconstructed independently and removed after execution", async (t) => {
   const h = await harness(t);
-  const run = h.make("requests", 'import json,sys\nprint(json.dumps(json.loads(sys.argv[1])))', 6000);
-  const inputs = ["日本語🌱", 'path\\"with\nquotes'].map(s => ({ text: s.repeat(3200) }));
-  const results = await Promise.all(inputs.map(data => run(data)));
-  assert.deepEqual(results.map(result => JSON.parse(result.stdout)), inputs);
-  assert.equal(h.calls.filter(action => action === "run-file").length, 2);
-  assert.ok((await readdir(join(h.home, ".herdr-agent-chat-cache"))).every(file => file.endsWith(".py")));
+  const run = h.make("requests", "import json,sys\nprint(json.dumps(json.loads(sys.argv[1])))", 6000);
+  const inputs = ["日本語🌱", 'path\\"with\nquotes'].map((s) => ({ text: s.repeat(3200) }));
+  const results = await Promise.all(inputs.map((data) => run(data)));
+  assert.deepEqual(
+    results.map((result) => JSON.parse(result.stdout)),
+    inputs,
+  );
+  assert.equal(h.calls.filter((action) => action === "run-file").length, 2);
+  assert.ok((await readdir(join(h.home, ".herdr-agent-chat-cache"))).every((file) => file.endsWith(".py")));
 });
 
-test("a mismatched small upload is discarded before publishing or executing", async t => {
+test("a mismatched small upload is discarded before publishing or executing", async (t) => {
   const h = await harness(t, (action, result) => {
     if (action !== "inspect") return;
     const staged = JSON.parse(result.stdout);
@@ -111,12 +123,12 @@ test("a mismatched small upload is discarded before publishing or executing", as
   assert.deepEqual(await readdir(join(h.home, ".herdr-agent-chat-cache")), []);
 });
 
-test("concurrent first calls share an install and a changed cache is reinstalled before retry", async t => {
+test("concurrent first calls share an install and a changed cache is reinstalled before retry", async (t) => {
   const h = await harness(t);
   const program = 'print("verified")\n';
   const run = h.make("retry", program, 6000);
   const results = await Promise.all([run({}), run({})]);
-  assert.ok(results.every(result => result.stdout.trim() === "verified"));
+  assert.ok(results.every((result) => result.stdout.trim() === "verified"));
   assert.deepEqual(h.calls, ["probe", "inspect", "publish", "run", "run"]);
   const folder = join(h.home, ".herdr-agent-chat-cache");
   const [script] = await readdir(folder);

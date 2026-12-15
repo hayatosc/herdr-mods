@@ -120,7 +120,7 @@ export class ConversationStore {
 
 /** Converts parsed PTY turns into the block shape session transcripts use. */
 function terminalMessagesToBlocks(parsed) {
-  return (parsed ?? []).map(m => {
+  return (parsed ?? []).map((m) => {
     if (m.role === "user") return { id: m.id, role: "user", text: m.text, attachments: 0 };
     const blocks = [];
     if (m.activities?.length) blocks.push({ kind: "activities", items: m.activities });
@@ -135,15 +135,34 @@ function terminalMessagesToBlocks(parsed) {
  */
 export function mergeSessionMessages(previous, result, prevRev) {
   if (result.delta !== true) return result.messages ?? [];
-  if (!(previous && previous.id === result.sessionId && previous.rev === prevRev &&
-      Array.isArray(previous.messages) && Number.isInteger(result.dropHead) && Number.isInteger(result.keepCount) &&
-      result.dropHead >= 0 && result.keepCount >= 0 && result.dropHead + result.keepCount <= previous.messages.length)) return null;
+  if (!(
+    previous &&
+    previous.id === result.sessionId &&
+    previous.rev === prevRev &&
+    Array.isArray(previous.messages) &&
+    Number.isInteger(result.dropHead) &&
+    Number.isInteger(result.keepCount) &&
+    result.dropHead >= 0 &&
+    result.keepCount >= 0 &&
+    result.dropHead + result.keepCount <= previous.messages.length
+  ))
+    return null;
   const end = result.dropHead + result.keepCount;
   const rest = result.messages ?? [];
   if (result.keepBlocks === undefined) return previous.messages.slice(result.dropHead, end).concat(rest);
-  const base = previous.messages[end], head = rest[0];
-  if (!Number.isInteger(result.keepBlocks) || result.keepBlocks < 1 || !base || !head || base.id !== head.id ||
-      !Array.isArray(base.blocks) || !Array.isArray(head.blocks) || base.blocks.length < result.keepBlocks) return null;
+  const base = previous.messages[end],
+    head = rest[0];
+  if (
+    !Number.isInteger(result.keepBlocks) ||
+    result.keepBlocks < 1 ||
+    !base ||
+    !head ||
+    base.id !== head.id ||
+    !Array.isArray(base.blocks) ||
+    !Array.isArray(head.blocks) ||
+    base.blocks.length < result.keepBlocks
+  )
+    return null;
   const joined = { ...head, blocks: base.blocks.slice(0, result.keepBlocks).concat(head.blocks) };
   return previous.messages.slice(result.dropHead, end).concat([joined], rest.slice(1));
 }
@@ -159,19 +178,31 @@ export function composeEntry(conv, target, now = Date.now()) {
   const meta = parsed?.meta ?? null;
   const status = target?.status ?? screen?.status ?? null;
   const base = {
-    rawText: screen?.rawText ?? "", status, termParsed: parsed,
-    error: screen?.error ?? null, epoch: conv.epoch,
+    rawText: screen?.rawText ?? "",
+    status,
+    termParsed: parsed,
+    error: screen?.error ?? null,
+    epoch: conv.epoch,
   };
 
   // Codex keeps only the parent thread on disk while its side chat shows.
   if (meta?.sideChat) {
-    return { ...base, source: "terminal", sideChat: true, sessionId: null, sessionTitle: "Codex side chat",
-      sessionMessages: [], messages: [], model: meta.model ?? null, context: meta.context ?? null };
+    return {
+      ...base,
+      source: "terminal",
+      sideChat: true,
+      sessionId: null,
+      sessionTitle: "Codex side chat",
+      sessionMessages: [],
+      messages: [],
+      model: meta.model ?? null,
+      context: meta.context ?? null,
+    };
   }
 
   const session = conv.session;
   if (session) {
-    const receipts = conv.receipts = promptsForSession(conv.receipts, session.id);
+    const receipts = (conv.receipts = promptsForSession(conv.receipts, session.id));
     return {
       ...base,
       source: "session",
@@ -194,12 +225,13 @@ export function composeEntry(conv, target, now = Date.now()) {
       processId: session.processId,
       historyPane: session.pane,
       sessionError: conv.sessionError,
-      ...(meta ? sessionTelemetry(meta, session.raw) : { model: session.raw.model ?? null, modelProvider: session.raw.provider ?? null,
-        context: session.raw.context ?? null }),
+      ...(meta
+        ? sessionTelemetry(meta, session.raw)
+        : { model: session.raw.model ?? null, modelProvider: session.raw.provider ?? null, context: session.raw.context ?? null }),
     };
   }
 
-  const recent = conv.receipts.filter(receipt => now - receipt.at <= 45000);
+  const recent = conv.receipts.filter((receipt) => now - receipt.at <= 45000);
   const reset = conv.reset;
   const turn = target?.turn ?? 0;
   const fresh = reset && turn <= reset.turn && !recent.length && status !== "working" && status !== "blocked";
@@ -225,11 +257,13 @@ export function composeEntry(conv, target, now = Date.now()) {
  * apart from the working line and the recent output (see `liveLineChanged`).
  */
 export function visibleControlsChanged(prev, next) {
-  const pm = prev?.parsed?.meta, nm = next?.parsed?.meta;
+  const pm = prev?.parsed?.meta,
+    nm = next?.parsed?.meta;
   if (!pm || !nm) return pm !== nm;
   if (prev.status !== next.status || (prev.error ?? null) !== (next.error ?? null)) return true;
   if (pm.sideChat !== nm.sideChat) return true;
-  if (pm.model !== nm.model || pm.activeModel !== nm.activeModel || pm.modelProvider !== nm.modelProvider || pm.context !== nm.context) return true;
+  if (pm.model !== nm.model || pm.activeModel !== nm.activeModel || pm.modelProvider !== nm.modelProvider || pm.context !== nm.context)
+    return true;
   if (pm.approvalKind !== nm.approvalKind || pm.approvalContext !== nm.approvalContext) return true;
   if (JSON.stringify(pm.approvalLines ?? []) !== JSON.stringify(nm.approvalLines ?? [])) return true;
   return JSON.stringify(pm.picker ?? null) !== JSON.stringify(nm.picker ?? null);
@@ -240,7 +274,8 @@ export function visibleControlsChanged(prev, next) {
  * an agent works, so the chat redraws only the part that shows them.
  */
 export function liveLineChanged(prev, next) {
-  const pm = prev?.parsed?.meta, nm = next?.parsed?.meta;
+  const pm = prev?.parsed?.meta,
+    nm = next?.parsed?.meta;
   return (pm?.activity ?? null) !== (nm?.activity ?? null) || (pm?.outputPreview ?? null) !== (nm?.outputPreview ?? null);
 }
 
@@ -249,15 +284,15 @@ export function liveLineChanged(prev, next) {
  * conversation, so it disappears when another harness takes the pane.
  */
 export function conversationField(store, field) {
-  const present = value => value != null && value !== false;
+  const present = (value) => value != null && value !== false;
   return {
     get size() {
       let n = 0;
       for (const conv of store.byAddress.values()) if (present(conv[field])) n++;
       return n;
     },
-    get: addr => store.get(addr)?.[field] ?? undefined,
-    has: addr => present(store.get(addr)?.[field]),
+    get: (addr) => store.get(addr)?.[field] ?? undefined,
+    has: (addr) => present(store.get(addr)?.[field]),
     set(addr, value) {
       const conv = store.get(addr);
       if (conv) conv[field] = value;

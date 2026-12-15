@@ -24,7 +24,9 @@ function hcReadText(stdout) {
 
 /** Both sources compare equal once trailing blanks are gone. */
 function normalizeScreen(text) {
-  const lines = String(text ?? "").split("\n").map(line => line.replace(/\s+$/u, ""));
+  const lines = String(text ?? "")
+    .split("\n")
+    .map((line) => line.replace(/\s+$/u, ""));
   while (lines.length && !lines.at(-1)) lines.pop();
   return lines.join("\n");
 }

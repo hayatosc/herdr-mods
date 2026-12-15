@@ -53,11 +53,15 @@ export function parseFetch(stdout) {
 }
 
 const B64 = new Int16Array(128).fill(-1);
-[..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"].forEach((c, i) => { B64[c.charCodeAt(0)] = i; });
+[..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"].forEach((c, i) => {
+  B64[c.charCodeAt(0)] = i;
+});
 
 export function decodeBase64(text) {
-  const out = new Uint8Array(Math.floor(text.length * 3 / 4) + 3);
-  let o = 0, acc = 0, bits = 0;
+  const out = new Uint8Array(Math.floor((text.length * 3) / 4) + 3);
+  let o = 0,
+    acc = 0,
+    bits = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     const value = code < 128 ? B64[code] : -1;
@@ -83,19 +87,35 @@ export function imageInfo(b) {
   if (b.length >= 24 && b[0] === 0x89 && ascii(b, 1, 3) === "PNG") return { format: "PNG", width: u32be(b, 16), height: u32be(b, 20) };
   if (b.length >= 10 && ascii(b, 0, 4) === "GIF8") return { format: "GIF", width: u16le(b, 6), height: u16le(b, 8) };
   if (b.length >= 26 && ascii(b, 0, 2) === "BM") return { format: "BMP", width: Math.abs(i32le(b, 18)), height: Math.abs(i32le(b, 22)) };
-  if (b.length >= 8 && b[0] === 0 && b[1] === 0 && b[2] === 1 && b[3] === 0) return { format: "ICO", width: b[6] || 256, height: b[7] || 256 };
+  if (b.length >= 8 && b[0] === 0 && b[1] === 0 && b[2] === 1 && b[3] === 0)
+    return { format: "ICO", width: b[6] || 256, height: b[7] || 256 };
   if (b.length >= 30 && ascii(b, 0, 4) === "RIFF" && ascii(b, 8, 4) === "WEBP") {
     const chunk = ascii(b, 12, 4);
     if (chunk === "VP8 ") return { format: "WebP", width: u16le(b, 26) & 0x3fff, height: u16le(b, 28) & 0x3fff };
-    if (chunk === "VP8L") return { format: "WebP", width: 1 + (((b[22] & 0x3f) << 8) | b[21]), height: 1 + (((b[24] & 0xf) << 10) | (b[23] << 2) | ((b[22] & 0xc0) >> 6)) };
-    if (chunk === "VP8X") return { format: "WebP", width: 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), height: 1 + (b[27] | (b[28] << 8) | (b[29] << 16)) };
+    if (chunk === "VP8L")
+      return {
+        format: "WebP",
+        width: 1 + (((b[22] & 0x3f) << 8) | b[21]),
+        height: 1 + (((b[24] & 0xf) << 10) | (b[23] << 2) | ((b[22] & 0xc0) >> 6)),
+      };
+    if (chunk === "VP8X")
+      return { format: "WebP", width: 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), height: 1 + (b[27] | (b[28] << 8) | (b[29] << 16)) };
   }
   if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
     for (let i = 2; i + 9 < b.length;) {
-      if (b[i] !== 0xff) { i++; continue; }
+      if (b[i] !== 0xff) {
+        i++;
+        continue;
+      }
       const marker = b[i + 1];
-      if (marker === 0xff) { i++; continue; }
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { i += 2; continue; }
+      if (marker === 0xff) {
+        i++;
+        continue;
+      }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        i += 2;
+        continue;
+      }
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
         return { format: "JPEG", width: u16be(b, i + 7), height: u16be(b, i + 5) };
       }
@@ -113,8 +133,11 @@ export function svgInfo(bytes) {
   const tag = head.match(/<svg\b[^>]*>/i)?.[0];
   if (!tag) return null;
   const attr = (name) => tag.match(new RegExp(`\\s${name}\\s*=\\s*["']([^"']*)["']`, "i"))?.[1];
-  const px = (value) => /^\s*[\d.]+\s*(px)?\s*$/i.test(value ?? "") ? parseFloat(value) : 0;
-  const box = attr("viewBox")?.trim().split(/[\s,]+/).map(Number);
+  const px = (value) => (/^\s*[\d.]+\s*(px)?\s*$/i.test(value ?? "") ? parseFloat(value) : 0);
+  const box = attr("viewBox")
+    ?.trim()
+    .split(/[\s,]+/)
+    .map(Number);
   const width = px(attr("width")) || (box?.length === 4 ? box[2] : 0);
   const height = px(attr("height")) || (box?.length === 4 ? box[3] : 0);
   return { format: "SVG", width, height };

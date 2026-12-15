@@ -5,15 +5,22 @@ import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/
 import { requestControls } from "../mods/agent-chat/screen/terminal-request.js";
 
 function fixture(raw, status = "blocked") {
-  const core = { turn: 4, created_ms: 12, status: status ? { state: status, app: "codex" } : null,
-    foreground: { name: "codex", pid: 34 } };
+  const core = { turn: 4, created_ms: 12, status: status ? { state: status, app: "codex" } : null, foreground: { name: "codex", pid: 34 } };
   const data = { text: raw };
   const writes = [];
-  const request = { app: "codex", address: "lab/t5", pid: 34, turn: 4, createdMs: 12,
-    expectPicker: true, prompt: parseTerminalOutput(raw, { agentKey: "codex", status, expectPicker: true }).meta };
+  const request = {
+    app: "codex",
+    address: "lab/t5",
+    pid: 34,
+    turn: 4,
+    createdMs: 12,
+    expectPicker: true,
+    prompt: parseTerminalOutput(raw, { agentKey: "codex", status, expectPicker: true }).meta,
+  };
   const tools = {
-    identify: app => app, selected: () => true,
-    hc: async args => {
+    identify: (app) => app,
+    selected: () => true,
+    hc: async (args) => {
       if (args[0] === "read") {
         assert.deepEqual(args, ["read", "--json", "--lines", "0", "lab/t5"]);
         return { code: 0, stdout: JSON.stringify(data) };
@@ -23,7 +30,7 @@ function fixture(raw, status = "blocked") {
       return { code: 0 };
     },
   };
-  return { core, data, request, tools, writes, send: action => sendVerifiedAction(request, action, tools) };
+  return { core, data, request, tools, writes, send: (action) => sendVerifiedAction(request, action, tools) };
 }
 
 test("OpenCode confirms an interrupt only on the same live turn's armed Escape footer", async () => {
@@ -83,7 +90,10 @@ test("a menu footer followed by terminal output is history, even while a slash p
   }
   const open = parseTerminalOutput(menu.join("\n"), { status: "idle", expectPicker: true });
   assert.equal(open.meta.picker.title, "Select an option");
-  assert.deepEqual(open.meta.picker.options.map(o => o.text), ["Continue", "Cancel"]);
+  assert.deepEqual(
+    open.meta.picker.options.map((o) => o.text),
+    ["Continue", "Cancel"],
+  );
   assert.match(JSON.stringify(open.messages), /The earlier conversation/);
 });
 
@@ -100,13 +110,28 @@ test("a picker that exists only in scrollback cannot disable the composer", () =
 
 test("a changed question, turn, PID, shell, status, harness or split invalidates the click", async () => {
   for (const modify of [
-    h => { h.data.text = "Allow editing index.js? [y/N]"; },
-    h => { h.core.turn++; },
-    h => { h.core.foreground.pid++; },
-    h => { h.core.foreground.name = "/bin/zsh"; },
-    h => { h.core.status.state = "idle"; },
-    h => { h.core.status.app = "another-agent"; },
-    h => { let calls = 0; h.tools.selected = () => ++calls === 1; },
+    (h) => {
+      h.data.text = "Allow editing index.js? [y/N]";
+    },
+    (h) => {
+      h.core.turn++;
+    },
+    (h) => {
+      h.core.foreground.pid++;
+    },
+    (h) => {
+      h.core.foreground.name = "/bin/zsh";
+    },
+    (h) => {
+      h.core.status.state = "idle";
+    },
+    (h) => {
+      h.core.status.app = "another-agent";
+    },
+    (h) => {
+      let calls = 0;
+      h.tools.selected = () => ++calls === 1;
+    },
   ]) {
     const h = fixture("Allow editing app.js? [y/N]");
     modify(h);
@@ -133,9 +158,14 @@ test("free text only answers the original open question and retains literal lead
 });
 
 test("a status-free slash picker targets the clicked row, even beyond twenty options", async () => {
-  const screen = cursor => ["╭────────────────────────╮", "│Select model│",
-    ...Array.from({ length: 46 }, (_, i) => `│${i === cursor ? "❯ " : "  "}Model ${i}│`),
-    "│Enter to select│", "╰────────────────────────╯"].join("\n");
+  const screen = (cursor) =>
+    [
+      "╭────────────────────────╮",
+      "│Select model│",
+      ...Array.from({ length: 46 }, (_, i) => `│${i === cursor ? "❯ " : "  "}Model ${i}│`),
+      "│Enter to select│",
+      "╰────────────────────────╯",
+    ].join("\n");
   const h = fixture(screen(0), null);
   h.data.text = screen(2);
   await assert.rejects(h.send({ kind: "key", key: "enter" }), /changed/);
@@ -143,25 +173,40 @@ test("a status-free slash picker targets the clicked row, even beyond twenty opt
   assert.deepEqual(h.writes, [["keys", "lab/t5", ...Array(43).fill("down")]]);
   h.writes.length = 0;
   const hc = h.tools.hc;
-  h.tools.hc = async args => {
+  h.tools.hc = async (args) => {
     if (args[0] === "keys" && args[2] === "down") h.data.text = screen(45);
     return hc(args);
   };
   await h.send({ kind: "option", index: 45 });
-  assert.deepEqual(h.writes, [["keys", "lab/t5", ...Array(43).fill("down")], ["keys", "lab/t5", "enter"]]);
+  assert.deepEqual(h.writes, [
+    ["keys", "lab/t5", ...Array(43).fill("down")],
+    ["keys", "lab/t5", "enter"],
+  ]);
   h.data.text = screen(2).replace("Model 45", "Model X");
   await assert.rejects(h.send({ kind: "option", index: 45 }), /changed/);
 });
 
 test("Codex distinguishes a one-time approval from a persistent approval and keeps the requesting thread in view", async () => {
-  const text = ["Would you like to run the following command?", "", "  Thread: Reader [explorer]", "  $ git status", "  1. Example in command text (z)",
-    "", "› 1. Yes, proceed (y)", "  2. Yes, and don't ask again for this command (p)",
-    "  3. No, and tell Codex what to do differently (esc)", "", "  Press enter to confirm or esc to cancel or o to open thread"].join("\n");
+  const text = [
+    "Would you like to run the following command?",
+    "",
+    "  Thread: Reader [explorer]",
+    "  $ git status",
+    "  1. Example in command text (z)",
+    "",
+    "› 1. Yes, proceed (y)",
+    "  2. Yes, and don't ask again for this command (p)",
+    "  3. No, and tell Codex what to do differently (esc)",
+    "",
+    "  Press enter to confirm or esc to cancel or o to open thread",
+  ].join("\n");
   const h = fixture(text, "working");
   assert.equal(h.request.prompt.approvalKind, "codex-decision");
-  assert.equal(requestControls("codex-decision", h.request.prompt.approvalLines).find(item => item.key === "p").label,
-    "Yes, and don't ask again for this command");
-  assert.ok(!requestControls("codex-decision", h.request.prompt.approvalLines).some(item => item.key === "z"));
+  assert.equal(
+    requestControls("codex-decision", h.request.prompt.approvalLines).find((item) => item.key === "p").label,
+    "Yes, and don't ask again for this command",
+  );
+  assert.ok(!requestControls("codex-decision", h.request.prompt.approvalLines).some((item) => item.key === "z"));
   await h.send({ kind: "key", key: "p" });
   assert.deepEqual(h.writes, [["keys", "lab/t5", "p"]]);
   h.data.text = text.replace("Reader [explorer]", "Other [explorer]");
@@ -169,9 +214,17 @@ test("Codex distinguishes a one-time approval from a persistent approval and kee
 });
 
 test("Codex questions honor navigation, countdown refresh, remapped keys and editable fields", async () => {
-  const text = ["Prior conversation", "  Question 1/2 (2 unanswered) · auto-resolves in 1m 00s", "  Choose a branch.",
-    "", "  › 1. main", "    2. release", "", "  tab to add notes | enter to submit answer",
-    "  ←/→ to navigate questions | f12 to interrupt"].join("\n");
+  const text = [
+    "Prior conversation",
+    "  Question 1/2 (2 unanswered) · auto-resolves in 1m 00s",
+    "  Choose a branch.",
+    "",
+    "  › 1. main",
+    "    2. release",
+    "",
+    "  tab to add notes | enter to submit answer",
+    "  ←/→ to navigate questions | f12 to interrupt",
+  ].join("\n");
   const h = fixture(text, "working");
   assert.equal(h.request.prompt.approvalKind, "codex-question");
   assert.notEqual(parseTerminalOutput(text, { agentKey: "my-codex-helper", status: "working" }).meta.approvalKind, "codex-question");
@@ -194,8 +247,13 @@ test("Codex questions honor navigation, countdown refresh, remapped keys and edi
 });
 
 test("OpenCode's color-only permission selection cannot be accepted by a guessed key", async () => {
-  const text = ["┃  △ Permission required", "┃    $ git status", "┃", "┃  Allow once   Always allow   Reject",
-    "┃  ctrl+f fullscreen  ⇆ select  enter confirm"].join("\n");
+  const text = [
+    "┃  △ Permission required",
+    "┃    $ git status",
+    "┃",
+    "┃  Allow once   Always allow   Reject",
+    "┃  ctrl+f fullscreen  ⇆ select  enter confirm",
+  ].join("\n");
   const h = fixture(text, "idle");
   h.core.foreground.name = h.core.status.app = h.request.app = "opencode";
   h.request.prompt = parseTerminalOutput(text, { agentKey: "opencode", status: "idle" }).meta;
@@ -257,7 +315,9 @@ test("a boxed Pi extension question survives bottom chrome removal without guess
   const h = fixture(text);
   h.core.foreground.name = h.core.status.app = h.request.app = "pi";
   h.request.prompt = parsed.meta;
-  redrawOnMove(h, () => { h.data.text = text.replace("→ main", "  main").replace("  test", "→ test"); });
+  redrawOnMove(h, () => {
+    h.data.text = text.replace("→ main", "  main").replace("  test", "→ test");
+  });
   await h.send({ kind: "request-option", index: 1 });
   assert.deepEqual(h.writes, [["keys", "lab/t5", "down"]]);
 });
@@ -300,23 +360,28 @@ test("an OSC-reported custom provider works but a replaced or newly blocked proc
 
 function redrawOnMove(h, redraw) {
   const hc = h.tools.hc;
-  h.tools.hc = async args => {
+  h.tools.hc = async (args) => {
     if (args[0] === "keys" && ["up", "down"].includes(args[2])) redraw();
     return hc(args);
   };
 }
 
 test("named permission rows recheck the cursor, request body and process before confirming", async () => {
-  const menu = (selected, filename = "notes.md") => [
-    `Allow editing ${filename}?`, "Select an option",
-    ...["Allow once", "Always allow", "Reject"].map((label, i) => (i === selected ? "❯ " : "  ") + label),
-    "Enter to confirm · Esc to cancel",
-  ].join("\n");
+  const menu = (selected, filename = "notes.md") =>
+    [
+      `Allow editing ${filename}?`,
+      "Select an option",
+      ...["Allow once", "Always allow", "Reject"].map((label, i) => (i === selected ? "❯ " : "  ") + label),
+      "Enter to confirm · Esc to cancel",
+    ].join("\n");
   for (const result of ["correct", "unchanged", "different command", "different process"]) {
     const h = fixture(menu(0));
     const controls = requestControls("menu", h.request.prompt.approvalLines);
-    assert.deepEqual(controls.filter(item => item.index != null).map(item => item.label), ["Allow once", "Always allow", "Reject"]);
-    assert.ok(!controls.some(item => item.key === "up" || item.key === "down"));
+    assert.deepEqual(
+      controls.filter((item) => item.index != null).map((item) => item.label),
+      ["Allow once", "Always allow", "Reject"],
+    );
+    assert.ok(!controls.some((item) => item.key === "up" || item.key === "down"));
     redrawOnMove(h, () => {
       if (result === "different process") h.core.foreground.pid++;
       h.data.text = menu(result === "unchanged" ? 0 : 2, result === "different command" ? "private.md" : "notes.md");
@@ -329,18 +394,31 @@ test("named permission rows recheck the cursor, request body and process before 
 });
 
 test("Codex question rows move without submission across a scrolling multi-page native question", async () => {
-  const screen = (cursor, first, label = "ship") => [
-    "  Question 1/2 (2 unanswered)", "  Choose the next step.", "",
-    ...["discuss", "build", "test", label, "review"].slice(first - 1, first + 2)
-      .map((text, i) => (first + i === cursor ? "  › " : "    ") + (first + i) + ". " + text),
-    "", `  option ${cursor}/5 | tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt`,
-  ].join("\n");
+  const screen = (cursor, first, label = "ship") =>
+    [
+      "  Question 1/2 (2 unanswered)",
+      "  Choose the next step.",
+      "",
+      ...["discuss", "build", "test", label, "review"]
+        .slice(first - 1, first + 2)
+        .map((text, i) => (first + i === cursor ? "  › " : "    ") + (first + i) + ". " + text),
+      "",
+      `  option ${cursor}/5 | tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt`,
+    ].join("\n");
   for (const changed of [false, true]) {
     const h = fixture(screen(2, 2), "working");
     const controls = requestControls("codex-question", h.request.prompt.approvalLines);
-    assert.deepEqual(controls.find(row => row.label === "ship"), { lineIndex: 5, label: "ship", index: 2 });
-    assert.equal(controls.some(row => ["up", "down"].includes(row.key)), false);
-    redrawOnMove(h, () => { h.data.text = screen(4, 3, changed ? "delete" : "ship"); });
+    assert.deepEqual(
+      controls.find((row) => row.label === "ship"),
+      { lineIndex: 5, label: "ship", index: 2 },
+    );
+    assert.equal(
+      controls.some((row) => ["up", "down"].includes(row.key)),
+      false,
+    );
+    redrawOnMove(h, () => {
+      h.data.text = screen(4, 3, changed ? "delete" : "ship");
+    });
     const result = h.send({ kind: "request-option", index: 2 });
     if (changed) await assert.rejects(result, /changed/);
     else await result;
@@ -349,23 +427,50 @@ test("Codex question rows move without submission across a scrolling multi-page 
 });
 
 test("a shortcut-free Codex confirmation uses the displayed key only after the named row is highlighted", async () => {
-  const menu = active => ["Submit with unanswered questions?", "2 unanswered questions", "",
-    (active ? "    " : "  › ") + "1. Proceed  Submit with 2 unanswered questions",
-    (active ? "  › " : "    ") + "2. Go back  Return to the first unanswered question", "", "Press f2 to confirm or esc to go back"].join("\n");
+  const menu = (active) =>
+    [
+      "Submit with unanswered questions?",
+      "2 unanswered questions",
+      "",
+      (active ? "    " : "  › ") + "1. Proceed  Submit with 2 unanswered questions",
+      (active ? "  › " : "    ") + "2. Go back  Return to the first unanswered question",
+      "",
+      "Press f2 to confirm or esc to go back",
+    ].join("\n");
   const h = fixture(menu(false), "working");
-  redrawOnMove(h, () => { h.data.text = menu(true); });
+  redrawOnMove(h, () => {
+    h.data.text = menu(true);
+  });
   await h.send({ kind: "request-option", index: 1 });
-  assert.deepEqual(h.writes, [["keys", "lab/t5", "down"], ["keys", "lab/t5", "f2"]]);
+  assert.deepEqual(h.writes, [
+    ["keys", "lab/t5", "down"],
+    ["keys", "lab/t5", "f2"],
+  ]);
 });
 
 test("wrapped Codex decision labels include their full permission scope and native shortcut", async () => {
-  const screen = ["Would you like to run the following command?", "", "  $ git status", "",
-    "› 1. Yes, proceed (y)", "  2. Yes, and don't ask again for commands", "     that begin with git status (p)",
-    "  3. No (esc)", "", "Press enter to confirm or esc to cancel"].join("\n");
+  const screen = [
+    "Would you like to run the following command?",
+    "",
+    "  $ git status",
+    "",
+    "› 1. Yes, proceed (y)",
+    "  2. Yes, and don't ask again for commands",
+    "     that begin with git status (p)",
+    "  3. No (esc)",
+    "",
+    "Press enter to confirm or esc to cancel",
+  ].join("\n");
   const h = fixture(screen, "working");
-  assert.deepEqual(requestControls("codex-decision", h.request.prompt.approvalLines).find(row => row.key === "p"), {
-    key: "p", lineIndex: 5, endLineIndex: 6, label: "Yes, and don't ask again for commands that begin with git status",
-  });
+  assert.deepEqual(
+    requestControls("codex-decision", h.request.prompt.approvalLines).find((row) => row.key === "p"),
+    {
+      key: "p",
+      lineIndex: 5,
+      endLineIndex: 6,
+      label: "Yes, and don't ask again for commands that begin with git status",
+    },
+  );
   h.data.text = screen.replace("begin with git status", "run in this project");
   await assert.rejects(h.send({ kind: "key", key: "p" }), /changed/);
   assert.deepEqual(h.writes, []);
@@ -379,24 +484,50 @@ test("ambiguous cursors, multiselect and editable notes offer no inferred direct
     ["Select a branch", "❯ main", "❯ test", "Enter to confirm"],
     ["Select a branch", "❯ [ ] main", "  [ ] test", "Space to toggle", "Enter to confirm"],
     ["Select a branch", "❯ 1. main", "  3. test", "Enter to confirm"],
-  ]) assert.ok(!requestControls("menu", lines).some(row => row.index != null || ["up", "down"].includes(row.key)));
-  const notes = ["Question 1/2 (1 unanswered)", "Choose one", "", "  › 1. main", "    2. release", "",
-    "  › Add notes", "", "  tab or esc to clear notes | enter to submit answer"];
-  assert.ok(!requestControls("codex-answer", notes).some(row => row.index != null || ["up", "down"].includes(row.key)));
+  ])
+    assert.ok(!requestControls("menu", lines).some((row) => row.index != null || ["up", "down"].includes(row.key)));
+  const notes = [
+    "Question 1/2 (1 unanswered)",
+    "Choose one",
+    "",
+    "  › 1. main",
+    "    2. release",
+    "",
+    "  › Add notes",
+    "",
+    "  tab or esc to clear notes | enter to submit answer",
+  ];
+  assert.ok(!requestControls("codex-answer", notes).some((row) => row.index != null || ["up", "down"].includes(row.key)));
 });
 
 test("a live Pi extension field accepts answers only while its same empty native editor is open", async () => {
-  const screen = (title, input = "") => ["Earlier turn", "────────────────────", "",
-    " " + title, "", "> " + input, "", " enter submit  escape/ctrl+c cancel", "",
-    "────────────────────", "~", "0.0%/0 (auto)                                      unknown"].join("\n");
+  const screen = (title, input = "") =>
+    [
+      "Earlier turn",
+      "────────────────────",
+      "",
+      " " + title,
+      "",
+      "> " + input,
+      "",
+      " enter submit  escape/ctrl+c cancel",
+      "",
+      "────────────────────",
+      "~",
+      "0.0%/0 (auto)                                      unknown",
+    ].join("\n");
   const h = fixture(screen("Task name?"), "working");
   h.core.foreground.name = h.core.status.app = h.request.app = "pi";
-  const parse = text => parseTerminalOutput(text, { agentKey: "pi", status: "working" }).meta;
+  const parse = (text) => parseTerminalOutput(text, { agentKey: "pi", status: "working" }).meta;
   h.request.prompt = parse(h.data.text);
   assert.equal(h.request.prompt.approvalKind, "pi-answer");
   await h.send({ kind: "reply", text: "--my task" });
   assert.deepEqual(h.writes, [["send", "--force", "--", "lab/t5", "--my task"]]);
-  for (const replacement of [screen("Repository?"), screen("Task name?", "already typed"), screen("Task name?") + "\nThe extension exited."]) {
+  for (const replacement of [
+    screen("Repository?"),
+    screen("Task name?", "already typed"),
+    screen("Task name?") + "\nThe extension exited.",
+  ]) {
     h.data.text = replacement;
     await assert.rejects(h.send({ kind: "reply", text: "new task" }), /changed/);
   }
@@ -441,6 +572,6 @@ test("Grok and Copilot cancel the running turn using their native Ctrl+C shortcu
 test("reports an interrupt that the core acknowledges without stopping the agent", async () => {
   const h = fixture("working", "working");
   const hc = h.tools.hc;
-  h.tools.hc = args => args[0] === "interrupt" ? { code: 0, stdout: '{"outcome":"still_working"}' } : hc(args);
+  h.tools.hc = (args) => (args[0] === "interrupt" ? { code: 0, stdout: '{"outcome":"still_working"}' } : hc(args));
   await assert.rejects(h.send({ kind: "interrupt" }), /still working/);
 });

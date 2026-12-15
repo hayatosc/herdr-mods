@@ -42,24 +42,36 @@ type Listing = { top: string | null; folders: Map<string, Entry[]>; missing: str
  * the root that Git ignores.
  */
 export function parseListing(stdout: string, requested: Iterable<string>): Listing {
-  const fields = stdout.split("\0"), folders = new Map<string, Entry[]>(), missing: string[] = [];
-  let top = null, ignored: string[] = [];
+  const fields = stdout.split("\0"),
+    folders = new Map<string, Entry[]>(),
+    missing: string[] = [];
+  let top = null,
+    ignored: string[] = [];
   for (const rel of requested) folders.set(rel, []);
   for (let i = 0; i < fields.length;) {
-    const tag = fields[i], folder = fields[i + 1], name = fields[i + 2];
-    if (tag === "T") { top = fields[i + 1] || null; i += 2; }
-    else if (tag === "X" && folder !== undefined) { missing.push(folder); folders.delete(folder); i += 2; }
-    else if (tag === "d" || tag === "f") {
+    const tag = fields[i],
+      folder = fields[i + 1],
+      name = fields[i + 2];
+    if (tag === "T") {
+      top = fields[i + 1] || null;
+      i += 2;
+    } else if (tag === "X" && folder !== undefined) {
+      missing.push(folder);
+      folders.delete(folder);
+      i += 2;
+    } else if (tag === "d" || tag === "f") {
       if (folder === undefined || !name) break;
       folders.get(folder)?.push({ name, dir: tag === "d" });
       i += 3;
-    } else if (tag === "I") { ignored = fields.slice(i + 1).filter(Boolean); break; }
-    else i++;
+    } else if (tag === "I") {
+      ignored = fields.slice(i + 1).filter(Boolean);
+      break;
+    } else i++;
   }
   return { top, folders, missing, ignored };
 }
 
-export const parentOf = (path: string): string => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+export const parentOf = (path: string): string => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 
 export function sortEntries<T extends Entry>(entries: T[]): T[] {
   return entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));

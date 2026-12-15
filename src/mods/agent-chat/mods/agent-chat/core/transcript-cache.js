@@ -37,9 +37,17 @@ export class TranscriptCache {
     if (!this.storage || !session || session.restored || !conv.alive) return;
     const raw = session.raw ?? {};
     const stored = {
-      id: session.id, path: session.path, dir: session.dir, title: session.title, hasEarlier: session.hasEarlier,
-      firstUser: session.firstUser, worktreeRoot: session.worktreeRoot, progress: session.progress,
-      candidates: session.candidates, processId: session.processId, pane: session.pane,
+      id: session.id,
+      path: session.path,
+      dir: session.dir,
+      title: session.title,
+      hasEarlier: session.hasEarlier,
+      firstUser: session.firstUser,
+      worktreeRoot: session.worktreeRoot,
+      progress: session.progress,
+      candidates: session.candidates,
+      processId: session.processId,
+      pane: session.pane,
       raw: { model: raw.model, provider: raw.provider, modelId: raw.modelId, context: raw.context },
       messages: session.messages,
     };
@@ -53,7 +61,7 @@ export class TranscriptCache {
         text = JSON.stringify({ address: conv.address, identity: conv.identity, session: stored });
       }
       if (text.length > BUDGET) return;
-      const index = this.index().filter(item => item !== key);
+      const index = this.index().filter((item) => item !== key);
       index.push(key);
       for (const evicted of index.splice(0, Math.max(0, index.length - LIMIT))) this.storage.removeItem(evicted);
       this.storage.setItem(key, text);
@@ -66,7 +74,7 @@ export class TranscriptCache {
   index() {
     try {
       const index = JSON.parse(this.storage.getItem(INDEX) ?? "[]");
-      return Array.isArray(index) ? index.filter(item => typeof item === "string" && item.startsWith(PREFIX)) : [];
+      return Array.isArray(index) ? index.filter((item) => typeof item === "string" && item.startsWith(PREFIX)) : [];
     } catch {
       return [];
     }

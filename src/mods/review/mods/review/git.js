@@ -11,7 +11,10 @@ function ok(result, what) {
 }
 
 export class Repo {
-  constructor(root, on) { this.root = root; this.on = on; }
+  constructor(root, on) {
+    this.root = root;
+    this.on = on;
+  }
 
   git(args, timeout = 60000) {
     return exec("git", [...READ, ...args], { cwd: this.root, on: this.on, timeout });
@@ -68,13 +71,22 @@ export class Repo {
       this.git(["diff", "--numstat", "-z", "--no-renames", base, tree]),
     ]);
     const stats = parseNumstat(ok(nums, "diff --numstat"));
-    return parseNameStatus(ok(names, "diff --name-status"))
-      .map((f) => ({ ...f, ...(stats[f.path] ?? { add: 0, del: 0, binary: false }) }));
+    return parseNameStatus(ok(names, "diff --name-status")).map((f) => ({ ...f, ...(stats[f.path] ?? { add: 0, del: 0, binary: false }) }));
   }
 
   async fileDiff(base, tree, path, full) {
-    const r = await this.git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-      `-U${full ? 1000000 : 3}`, base, tree, "--", `:(literal)${path}`]);
+    const r = await this.git([
+      "diff",
+      "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      `-U${full ? 1000000 : 3}`,
+      base,
+      tree,
+      "--",
+      `:(literal)${path}`,
+    ]);
     return ok(r, "diff");
   }
 
@@ -106,7 +118,9 @@ export class Repo {
     return { files: files.slice(0, limit), truncated: files.length > limit };
   }
 
-  readFile(path) { return readTextFile(`${this.root}/${path}`, { on: this.on }); }
+  readFile(path) {
+    return readTextFile(`${this.root}/${path}`, { on: this.on });
+  }
 
   async grep(query) {
     const r = await this.git(["grep", "-n", "-z", "-I", "-i", "-F", "--untracked", "--max-count=20", "-e", query], 15000);
@@ -136,11 +150,26 @@ export class Repo {
       if (/gh auth login|not logged/i.test(msg)) return { error: "gh is not logged in: run `gh auth login`." };
       return { error: msg || `gh exited ${view.code}` };
     }
-    const data = JSON.parse(view.stdout), repo = repoOfUrl(data.url);
+    const data = JSON.parse(view.stdout),
+      repo = repoOfUrl(data.url);
     let threads = null;
     if (repo) {
-      const t = await exec("gh", ["api", "graphql", "-f", `query=${THREADS_QUERY}`, "-f", `owner=${repo.owner}`,
-        "-f", `name=${repo.name}`, "-F", `number=${data.number}`], { cwd: this.root, on: this.on, timeout: 30000 }).catch(() => null);
+      const t = await exec(
+        "gh",
+        [
+          "api",
+          "graphql",
+          "-f",
+          `query=${THREADS_QUERY}`,
+          "-f",
+          `owner=${repo.owner}`,
+          "-f",
+          `name=${repo.name}`,
+          "-F",
+          `number=${data.number}`,
+        ],
+        { cwd: this.root, on: this.on, timeout: 30000 },
+      ).catch(() => null);
       if (t?.code === 0) threads = JSON.parse(t.stdout);
     }
     const pr = parsePr(data, threads);

@@ -19,7 +19,7 @@ head -c "$2" -- "$1" | "$found" ${BAT_ARGS.join(" ")} --file-name "$1" -`;
 // base16 meanings: 8 comments, 9 numbers and attributes, 10-13 and 15 are
 // shades of the background and foreground, 14 embedded code.
 const EXTENDED = { 8: "dim", 9: "ansi6", 10: "dim", 11: "dim", 12: "muted", 13: null, 14: "ansi1", 15: null };
-const color = (n) => n >= 1 && n <= 6 ? `ansi${n}` : n in EXTENDED ? EXTENDED[n] : null;
+const color = (n) => (n >= 1 && n <= 6 ? `ansi${n}` : n in EXTENDED ? EXTENDED[n] : null);
 
 /**
  * Splits bat's output into lines of `[color, text]` runs, where color is a
@@ -28,18 +28,24 @@ const color = (n) => n >= 1 && n <= 6 ? `ansi${n}` : n in EXTENDED ? EXTENDED[n]
  */
 export function parseAnsi(output) {
   const lines = [[]];
-  let current = null, colored = false;
+  let current = null,
+    colored = false;
   const push = (text) => {
-    const line = lines[lines.length - 1], tail = line[line.length - 1];
+    const line = lines[lines.length - 1],
+      tail = line[line.length - 1];
     if (tail && tail[0] === current) tail[1] += text;
     else line.push([current, text]);
   };
   const re = /\x1b\[([\d;]*)m/g;
   let at = 0;
-  const text = (chunk) => chunk.replace(/\r/g, "").split("\n").forEach((part, i) => {
-    if (i > 0) lines.push([]);
-    if (part) push(part);
-  });
+  const text = (chunk) =>
+    chunk
+      .replace(/\r/g, "")
+      .split("\n")
+      .forEach((part, i) => {
+        if (i > 0) lines.push([]);
+        if (part) push(part);
+      });
   for (let m; (m = re.exec(output));) {
     text(output.slice(at, m.index));
     at = re.lastIndex;
@@ -49,8 +55,10 @@ export function parseAnsi(output) {
       if (c === 0 || c === 39) current = null;
       else if (c >= 30 && c <= 37) current = color(c - 30);
       else if (c >= 90 && c <= 97) current = color(c - 82);
-      else if (c === 38 && codes[i + 1] === 5) { current = color(codes[i + 2]); i += 2; }
-      else if (c === 38 && codes[i + 1] === 2) i += 4;
+      else if (c === 38 && codes[i + 1] === 5) {
+        current = color(codes[i + 2]);
+        i += 2;
+      } else if (c === 38 && codes[i + 1] === 2) i += 4;
       if (current) colored = true;
     }
   }
