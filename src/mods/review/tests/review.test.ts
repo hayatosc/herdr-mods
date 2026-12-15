@@ -99,10 +99,16 @@ await test("comments locate back to their row and format for the agent", () => {
 });
 
 await test("git output parsers", () => {
-  assert.deepEqual(parseNumstat("3\t1\ta b.js\0-\t-\timg.png\0"), {
+  assert.deepEqual(Object.fromEntries(Object.entries(parseNumstat("3\t1\ta b.js\0-\t-\timg.png\0"))), {
     "a b.js": { add: 3, del: 1, binary: false },
     "img.png": { add: 0, del: 0, binary: true },
   });
+  const reserved = parseNumstat("1\t2\t__proto__\0-\t-\tconstructor\0");
+  assert.equal(Object.hasOwn(reserved, "__proto__"), true);
+  assert.deepEqual(reserved["__proto__"], { add: 1, del: 2, binary: false });
+  assert.deepEqual(reserved.constructor, { add: 0, del: 0, binary: true });
+  assert.equal(reserved.toString, undefined);
+  assert.equal(reserved.add, undefined);
   assert.deepEqual(parseNameStatus("M\0a.js\0A\0new file.txt\0"), [
     { status: "M", path: "a.js" },
     { status: "A", path: "new file.txt" },

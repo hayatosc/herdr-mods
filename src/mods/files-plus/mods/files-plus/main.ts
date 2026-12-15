@@ -103,8 +103,8 @@ export default class Files extends View {
   entries: Listing["folders"] = new Map();
   folders = new Set<string>();
   pending = new Set<string>();
-  marks: Record<string, string> = {};
-  inside: Record<string, string> = {};
+  marks: Record<string, string> = Object.create(null);
+  inside: Record<string, string> = Object.create(null);
   ignored = new Set<string>();
   hideIgnored = false;
   size: Size | null = null;
@@ -213,8 +213,8 @@ export default class Files extends View {
       this.entries = new Map();
       this.folders = new Set(saved?.folders);
       this.pending = new Set();
-      this.marks = {};
-      this.inside = {};
+      this.marks = Object.create(null);
+      this.inside = Object.create(null);
       this.ignored = new Set();
       this.top = null;
       this.show(null);
@@ -253,7 +253,7 @@ export default class Files extends View {
         if (!this.current(context)) return;
         this.apply(listing, rels);
         this.top = listing.top;
-        const marks: Record<string, string> = {};
+        const marks: Record<string, string> = Object.create(null);
         let covered = dirtyAtListing;
         if (listing.top) {
           const root = listing.top;
@@ -277,7 +277,7 @@ export default class Files extends View {
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.marks = marks;
-        this.inside = listing.top ? folderMarks(marks, listing.top) : {};
+        this.inside = listing.top ? folderMarks(marks, listing.top) : Object.create(null);
         this.error = null;
       } catch (e) {
         if (this.current(context)) this.error = String(e);

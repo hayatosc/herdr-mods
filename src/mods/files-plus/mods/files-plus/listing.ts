@@ -80,7 +80,7 @@ export function sortEntries<T extends Entry>(entries: T[]): T[] {
 /** Folders that hold changes, up to the repository root: a conflict wins, then one kind, else modified. */
 export function folderMarks(marks: Record<string, string>, top: string): Record<string, string> {
   const stop = top.replace(/\/+$/, "");
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [path, mark] of Object.entries(marks)) {
     for (let dir = path.slice(0, path.lastIndexOf("/")); dir.length > stop.length; dir = dir.slice(0, dir.lastIndexOf("/"))) {
       const seen = out[dir];

@@ -16,6 +16,21 @@ await test("mod boundaries apply to nested files, reexports and dynamic imports"
   ])
     assert.ok(check(code).length, code);
 });
+await test("a plain object is not keyed by a path", () => {
+  const check = (code: string) => inspect("src/mods/a/mods/a/core/file.ts", code);
+  const keyed = check(`const stats = {}; for (const path of paths) stats[path] = { add: 1, del: 0, binary: false };`);
+  assert.equal(keyed.length, 1);
+  assert.match(keyed[0] ?? "", /Map or Object\.create\(null\)/);
+  for (const code of [
+    `const stats = {}; stats["a.js"] = 1`,
+    `const stats = Object.create(null); stats[path] = 1`,
+    `const stats = new Map(); stats.set(path, 1)`,
+    `const next = { ...state() }; next[key] = 1`,
+    `const prev = []; prev[i] = 1`,
+    `const stats = {}; function inner(stats) { stats[path] = 1 }`,
+  ])
+    assert.deepEqual(check(code), [], code);
+});
 await test("manifest agrees with available entry points", () => {
   assert.equal(manifest({ place: "right", size: 200 }, true, false), null);
   const links = { place: "none", link_handlers: [{ kind: "file" }] };
