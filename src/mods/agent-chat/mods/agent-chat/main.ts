@@ -1,3 +1,52 @@
+import type { Context, Entity, Size, ScrollWheelEvent, ClickEvent } from "gpui-kit";
+import type { Stack, Target, Live } from "./core/target.ts";
+import type { Conversation } from "./core/conversation.ts";
+import type { Activity, Entry, Message, Output, Page, Position, Receipt, Step, Range } from "./core/types.ts";
+import type { Request, Action } from "./screen/terminal-action.ts";
+import type { Picker, Prompt } from "./screen/types.ts";
+import type { Scope } from "./chat/composer-state.ts";
+import { chatTheme, type Theme } from "./ui.ts";
+import { isRecord, text as stringValue, field } from "../../../../shared/decode.ts";
+type Editor = ReturnType<typeof TextareaState.new>;
+type Answer = Scope & { address: string; editor: Editor };
+type Mention = NonNullable<ReturnType<typeof parseFileMention>>;
+type Suggestion = ReturnType<typeof matchingFiles>[number];
+type FileIndex = { paths: string[]; loading: boolean; expires?: number; query?: string; items?: Suggestion[] | null; error?: string };
+type OwnedReceipt = Receipt & { owner: ReturnType<Conversation["capture"]> | null };
+type UserContent = { range?: Range | null; selectedText?: (r: Range) => string };
+type OutputTarget = {
+  addr: string;
+  agent: string | null | undefined;
+  pid: number | null | undefined;
+  sessionId: string | null | undefined;
+  messageId: string;
+  block: number;
+  item: number;
+  ref: string | undefined;
+  length: number | undefined;
+  key: string;
+};
+type Reader = {
+  copied?: boolean;
+  key: string;
+  offset: number;
+  pending: boolean;
+  page: Page | undefined;
+  jump: ReturnType<typeof InputState.new> | undefined;
+  jumpError?: string;
+  error?: string;
+};
+function props() {
+  const v: unknown = hostProps();
+  const p = isRecord(v) ? v : {};
+  return {
+    part: stringValue(p.part),
+    stack: stringValue(p.stack) || null,
+    overlay: stringValue(p.overlay),
+    typed: stringValue(p.typed),
+    terminal: stringValue(p.terminal),
+  };
+}
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Button, Input, InputState, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
@@ -14,7 +63,7 @@ import {
   run,
   theme,
   window,
-  props,
+  props as hostProps,
   settings,
   closeOverlay,
   nextCommand,
@@ -23,15 +72,15 @@ import {
   shared,
   setShared,
 } from "herdr";
-import { ConversationFilter, harnessIdentity, liveSnapshot, resolveActive, targetRecord } from "./core/target.js";
-import { ConversationStore, composeEntry, conversationField } from "./core/conversation.js";
-import { ConversationSync } from "./core/sync.js";
-import { TranscriptCache } from "./core/transcript-cache.js";
-import { conversationProgress } from "./chat/conversation-progress.js";
-import { createPromptReceipt } from "./chat/prompt-receipts.js";
-import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-state.js";
-import { isInfoPanel, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.js";
-import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.js";
+import { ConversationFilter, harnessIdentity, liveSnapshot, resolveActive, targetRecord } from "./core/target.ts";
+import { ConversationStore, composeEntry, conversationField } from "./core/conversation.ts";
+import { ConversationSync } from "./core/sync.ts";
+import { TranscriptCache } from "./core/transcript-cache.ts";
+import { conversationProgress } from "./chat/conversation-progress.ts";
+import { createPromptReceipt } from "./chat/prompt-receipts.ts";
+import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-state.ts";
+import { isInfoPanel, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.ts";
+import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.ts";
 import {
   CHAT_KEY,
   MENTION_KEY,
@@ -41,15 +90,15 @@ import {
   panelMention,
   parseFileMention,
   projectFiles,
-} from "./chat/files.js";
-import { ComposerState } from "./chat/composer-state.js";
-import { terminalResetBaseline } from "./screen/terminal-parser.js";
-import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.js";
-import { foregroundProgram } from "./agents/agent-detect.js";
-import { icon, programIcon, actionButton, chatButton } from "./ui.js";
-import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.js";
-import { DrawerBar, keyFor, openCommandDrawer } from "./ui/command-drawer.js";
-import { LivePartView } from "./ui/live-part-view.js";
+} from "./chat/files.ts";
+import { ComposerState } from "./chat/composer-state.ts";
+import { terminalResetBaseline } from "./screen/terminal-parser.ts";
+import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.ts";
+import { foregroundProgram } from "./agents/agent-detect.ts";
+import { icon, programIcon, actionButton, chatButton } from "./ui.ts";
+import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.ts";
+import { DrawerBar, keyFor, openCommandDrawer } from "./ui/command-drawer.ts";
+import { LivePartView } from "./ui/live-part-view.ts";
 import { RADIUS, TEXT } from "../../../../shared/look.ts";
 import {
   cachedUserMarkdown,
@@ -60,13 +109,13 @@ import {
   planStartsOpen,
   SPIN,
   STATUS_LABEL,
-} from "./chat/chat-helpers.js";
-import { findNode, machineOf, targetDisplayName } from "./core/target.js";
-import { controlEpoch, pendingBlockedRequest } from "./core/sync.js";
+} from "./chat/chat-helpers.ts";
+import { findNode, machineOf, targetDisplayName } from "./core/target.ts";
+import { controlEpoch, pendingBlockedRequest } from "./core/sync.ts";
 import { nearBottom, scrollWheel } from "./chat/scroll.ts";
-import { readView } from "./core/screen.js";
+import { readView } from "./core/screen.ts";
 
-const MENU_KEYS = {
+const MENU_KEYS: Record<string, string> = {
   up: "previous",
   "ctrl-p": "previous",
   down: "next",
@@ -78,7 +127,7 @@ const MENU_KEYS = {
 let editorKeysInstalled = false;
 // Herdr broadcasts named commands to every shown copy, including the layout
 // behind a dialog. Overlay ids arrive in props, and close() also runs on Esc.
-const commandDialogs = [];
+const commandDialogs: AgentChat[] = [];
 
 const SUGGEST_LIST_H = 288;
 const SUGGEST_ROW_H = 32;
@@ -88,6 +137,66 @@ const POLL_ACTIVE_MS = 100;
 const POLL_IDLE_MS = 500;
 
 export default class AgentChat extends View {
+  drawer?: DrawerBar;
+  handle!: ReturnType<Context["focus_handle"]>;
+  scroll!: ReturnType<typeof ScrollHandle.new>;
+  suggestList!: ReturnType<typeof ScrollHandle.new>;
+  composer!: Editor;
+  answerEditor!: Editor;
+  answer: Answer | null = null;
+  answerScreen: { address: string | undefined; key: string | null; verified: boolean; editable: boolean } | null = null;
+  rawChoices?: ComposerState;
+  draftStore!: ComposerState;
+  transcripts!: TranscriptCache;
+  draftSnapshot: ReturnType<ComposerState["draft"]> = null;
+  cacheDirty = new Set<Conversation>();
+  fileIndexes = new Map<string, FileIndex>();
+  rowHeights = new Map<string, number>();
+  expandedActivities = new Set<string>();
+  expandedDetails = new Set<string>();
+  frameSnapshot: Live | null = null;
+  livePill!: Entity;
+  liveWork!: Entity;
+  liveDrawn: { pill: string | null; work: string | null } = { pill: null, work: null };
+  lastSeenSeq: number | null = null;
+  restorePosition: Position | null = null;
+  copied: { key: string } | null = null;
+  turnDurations = new Map<string, string>();
+  dismissedTrigger: Mention | null = null;
+  controlFocus?: { addr: string | null | undefined; surface: string | null | undefined; fromTerminal: boolean };
+  quoteSelection: { key: string; markdown: string; text: string; available: () => boolean } | null = null;
+  outputReader: Reader | null = null;
+  messageTarget: Request | null = null;
+  blockedReply: Request | null = null;
+  renderedComposerControls?: ReturnType<AgentChat["composerControls"]>;
+  currentAddress: string | null = null;
+  highlightedCommand: string | null = null;
+  handledMention: string | null = null;
+  progressOpen: string | null = null;
+  openTerminalOutput: string | null = null;
+  isTogglePart = false;
+  composerFocused = false;
+  answerFocused = false;
+  lastAnswerHasText = false;
+  stackSyncPending = false;
+  closingForShell = false;
+  cacheScheduled = false;
+  liveSyncScheduled = false;
+  paused = false;
+  prefetching = false;
+  rowSizeNotifyScheduled = false;
+  stickToBottom = false;
+  pendingScrollBottom = false;
+  bodyWidth = 0;
+  fastPollUntil = 0;
+  lastRowCount = 0;
+  pollDue = 0;
+  pollGen = 0;
+  scrollLockUntil = 0;
+  scrollSettleGen = 0;
+  sendSerial = 0;
+  viewportHeight = 0;
+
   // Conversation state exists before init so every method can rely on it.
   store = new ConversationStore();
   conversationFilter = new ConversationFilter();
@@ -105,7 +214,7 @@ export default class AgentChat extends View {
     },
   );
 
-  init(_props, cx) {
+  init(_props: unknown, cx: Context) {
     if (props()?.part === "drawer") {
       this.drawer = new DrawerBar(props(), cx);
       return;
@@ -263,7 +372,7 @@ export default class AgentChat extends View {
     this.listenForCommands(cx);
   }
 
-  listenForCommands(cx) {
+  listenForCommands(cx: Context) {
     if (props()?.overlay) commandDialogs.push(this);
     cx.spawn(async (cx) => {
       for (;;) this.handleCommand(await nextCommand(), cx);
@@ -283,27 +392,27 @@ export default class AgentChat extends View {
     return !checking() && !props()?.overlay && !this.isTogglePart && !this.drawer;
   }
 
-  syncFilesPanel(active, cx) {
+  syncFilesPanel(active: Target | null, cx: Context) {
     if (!this.publishesToFiles()) return;
     const shown = this.isConversationTarget(active) && this.isChatShown();
     const want = shown ? { address: active.address, cwd: active.cwd ?? null } : null;
-    const have = shared(CHAT_KEY) ?? null;
-    if (want?.address !== have?.address || want?.cwd !== have?.cwd) {
+    const have = shared(CHAT_KEY);
+    if (want?.address !== field(have, "address") || want?.cwd !== field(have, "cwd")) {
       // setShared re-renders every mod, so it waits until this frame is drawn.
       cx.timer.after(0, () => setShared(CHAT_KEY, want));
     }
     const request = shown ? shared(MENTION_KEY) : null;
-    if (!request?.id || request.id === this.handledMention) return;
+    if (!active || !isRecord(request) || typeof request.id !== "string" || !request.id || request.id === this.handledMention) return;
     this.handledMention = request.id;
     const target = { address: active.address, cwd: active.cwd ?? null, machine: machineOf(active.address) };
     cx.timer.after(0, (cx) => {
-      if (shared(MENTION_KEY)?.id === request.id) setShared(MENTION_KEY, null);
+      if (field(shared(MENTION_KEY), "id") === request.id) setShared(MENTION_KEY, null);
       const text = panelMention(request, target, Date.now());
       if (text) this.insertMention(text, cx);
     });
   }
 
-  insertMention(text, cx) {
+  insertMention(text: string, cx: Context) {
     const { active } = this.resolveActiveTarget();
     if (!this.isConversationTarget(active) || active.address !== this.currentAddress) return;
     const draft = this.composer.value();
@@ -316,7 +425,7 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  handleCommand(cmd, cx) {
+  handleCommand(cmd: string, cx: Context) {
     // Open Terminal targets the layout controller even while the overlay that
     // issued it is closing. All other commands belong to the frontmost chat.
     const dialog = commandDialogs.at(-1);
@@ -339,7 +448,7 @@ export default class AgentChat extends View {
     return this.frameSnapshot ?? liveSnapshot({ spaces, panes, terminals, agents, focused });
   }
 
-  buildTargetRecord(address) {
+  buildTargetRecord(address: string) {
     return targetRecord(this.liveData(), address);
   }
 
@@ -347,13 +456,13 @@ export default class AgentChat extends View {
     return resolveActive(this.liveData(), props()?.terminal ?? null);
   }
 
-  selectSplitPane(tabId, address) {
+  selectSplitPane(tabId: string | null, address: string) {
     const { activeTabId, tabPanes } = this.resolveActiveTarget();
     if (!tabId || activeTabId !== tabId || !tabPanes.some((p) => p.address === address)) return;
     run("pane.focus", { terminal: address });
   }
 
-  switchTarget(nextAddr, cx) {
+  switchTarget(nextAddr: string | null, cx: Context) {
     if (this.currentAddress === nextAddr) return;
     this.scrollSettleGen++;
     this.rememberReadingPosition();
@@ -368,7 +477,7 @@ export default class AgentChat extends View {
     if (draft?.range)
       cx.timer.after(0, () => {
         if (this.currentAddress === nextAddr && this.composer.value() === draft.value) {
-          this.composer.set_selected_range(draft.range);
+          if (draft.range) this.composer.set_selected_range(draft.range);
         }
       });
     this.highlightedCommand = null;
@@ -391,7 +500,7 @@ export default class AgentChat extends View {
     this.draftSnapshot = { value, range };
   }
 
-  finishDraft(addr, submitted) {
+  finishDraft(addr: string, submitted: string) {
     if (this.currentAddress === addr) {
       if (this.composer.value() === submitted) {
         this.composer.set_value("");
@@ -408,10 +517,10 @@ export default class AgentChat extends View {
     this.draftStore.saveAnswer(this.answer.address, this.answer, this.answerEditor.value(), this.answerEditor.selected_range());
   }
 
-  syncAnswer(active, entry) {
+  syncAnswer(active: Target | null, entry: Entry | null) {
     const addr = active?.address;
     const verified = entry?.termParsed && !entry.error && !entry.termParsed.retryControls && !pendingBlockedRequest(active, entry);
-    const prompt = verified ? entry.termParsed.meta : null;
+    const prompt = verified ? (entry.termParsed?.meta ?? null) : null;
     const scope = questionDraftScope(active, prompt);
     const key = scope?.key ?? null;
     const editable = hasAnswerField(prompt) && Boolean(key);
@@ -434,14 +543,14 @@ export default class AgentChat extends View {
       this.composer.set_selected_range(recovered.range);
       this.draftSnapshot = recovered;
     }
-    if (!editable) return;
+    if (!editable || !scope) return;
     const draft = this.draftStore.validDraft(this.draftStore.answers(addr).find((answer) => answer.key === key));
     this.answerEditor.set_value(draft?.value ?? "");
     if (draft?.range) this.answerEditor.set_selected_range(draft.range);
     this.answer = { address: addr, ...scope, editor: this.answerEditor };
   }
 
-  finishAnswer(answer, submitted) {
+  finishAnswer(answer: Answer, submitted: string) {
     if (this.answer?.address === answer.address && this.answer.key === answer.key) this.saveAnswer();
     const saved = this.draftStore.answers(answer.address).find((a) => a.key === answer.key);
     if (saved?.value !== submitted) return;
@@ -456,7 +565,7 @@ export default class AgentChat extends View {
     const entry = this.entryOf(addr);
     if ((!evenAtEnd && this.stickToBottom) || !entry?.messages?.length || !entry.sessionId) return;
     const offset = this.scroll.offset().y;
-    const zoom = settings().zoom || 1;
+    const zoom = Number(settings().zoom) || 1;
     const inset = entry.hasEarlier ? 66 : 20;
     const messageId = visibleMessageAt(entry.messages, this.rowHeights, offset, zoom, inset);
     const top = messageTop(entry.messages, this.rowHeights, messageId, zoom, inset);
@@ -477,7 +586,7 @@ export default class AgentChat extends View {
     this.scroll.scroll_to_item(this.lastRowCount - 1);
   }
 
-  scheduleScrollSettle(cx, addr) {
+  scheduleScrollSettle(cx: Context, addr: string | null) {
     const gen = ++this.scrollSettleGen;
     for (const delay of [90, 260]) {
       cx.timer.after(delay, (cx) => {
@@ -498,7 +607,7 @@ export default class AgentChat extends View {
     }
   }
 
-  handleRowSizeChange(rowKey, size, cx) {
+  handleRowSizeChange(rowKey: string, size: Size, cx: Context) {
     const prevH = this.rowHeights.get(rowKey);
     if (prevH !== undefined && Math.abs(prevH - size.height) < 0.5) return;
     this.rowHeights.set(rowKey, size.height);
@@ -520,7 +629,7 @@ export default class AgentChat extends View {
     });
   }
 
-  handleViewportSizeChange(size, cx) {
+  handleViewportSizeChange(size: Size, cx: Context) {
     if (Math.abs(this.viewportHeight - size.height) < 0.5) return;
     this.viewportHeight = size.height;
     if (this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress))) {
@@ -529,7 +638,7 @@ export default class AgentChat extends View {
     }
   }
 
-  handleScrollWheel(e, cx) {
+  handleScrollWheel(e: ScrollWheelEvent, cx: Context) {
     if (scrollWheel(this, e?.delta_lines?.y ?? e?.delta?.y ?? 0)) cx.notify();
   }
 
@@ -539,7 +648,7 @@ export default class AgentChat extends View {
     return !stackId || findNode(layout(), stackId)?.active === "chat";
   }
 
-  maybeMarkSeen(active, cx) {
+  maybeMarkSeen(active: Target, cx: Context) {
     if (!active || active.status !== "done") return;
     const addr = active.address;
     const epoch = controlEpoch(active);
@@ -591,30 +700,30 @@ export default class AgentChat extends View {
     });
   }
 
-  conversation(addr) {
+  conversation(addr: string | null | undefined) {
     return addr ? this.store.get(addr) : null;
   }
 
-  entryOf(addr) {
+  entryOf(addr: string | null | undefined) {
     return this.store.get(addr)?.entry ?? null;
   }
 
   /** The live target for a conversation, or null once it no longer runs there. */
-  liveTargetOf(conv) {
+  liveTargetOf(conv: Conversation) {
     if (!conv?.alive) return null;
     const target = targetRecord(this.liveData(), conv.address);
     return target && harnessIdentity(target) === conv.identity && this.isConversationTarget(target) ? target : null;
   }
 
-  pollInterval(active, conv) {
+  pollInterval(active: Target | null) {
     const fast = active?.status === "working" || active?.status === "blocked" || Date.now() < this.fastPollUntil;
     return fast ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   }
 
   /** One timer drives the screen reads of the visible conversation. */
-  schedulePoll(cx, delay = null) {
+  schedulePoll(cx: Context, delay: number | null = null) {
     const { active } = this.resolveActiveTarget();
-    const interval = delay ?? this.pollInterval(active, this.conversation(active?.address));
+    const interval = delay ?? this.pollInterval(active);
     const due = Date.now() + interval;
     if (this.pollDue && this.pollDue <= due + 20) return;
     this.pollDue = due;
@@ -631,7 +740,7 @@ export default class AgentChat extends View {
     });
   }
 
-  tick(cx) {
+  tick(cx: Context) {
     const { active } = this.resolveActiveTarget();
     if (!this.isConversationTarget(active) || active.address !== this.currentAddress) return;
     const conv = this.conversation(active.address);
@@ -654,7 +763,7 @@ export default class AgentChat extends View {
    * Loads the other agents' conversations one at a time in the background, and
    * again after each status report, so switching to one shows it at once.
    */
-  prefetchHidden(cx) {
+  prefetchHidden(cx: Context) {
     if (this.prefetching || checking() || props()?.overlay) return;
     for (const term of this.liveData().terminals) {
       if (term.address === this.currentAddress) continue;
@@ -679,7 +788,7 @@ export default class AgentChat extends View {
    * Render may neither notify, which a synchronous view read does, nor spawn:
    * a task started during render never resumes after its first await.
    */
-  refreshAfterRender(cx, resume = false) {
+  refreshAfterRender(cx: Context, resume = false) {
     cx.timer.after(0, (cx) => {
       const conv = resume ? this.conversation(this.currentAddress) : null;
       if (conv && this.isChatShown()) this.sync.resume(conv, cx);
@@ -688,7 +797,7 @@ export default class AgentChat extends View {
   }
 
   /** Reads the screen now and, with `force`, the whole transcript again. */
-  refresh(cx, force = false) {
+  refresh(cx: Context, force = false) {
     if (!this.isChatShown()) return;
     const { active } = this.resolveActiveTarget();
     if (!this.isConversationTarget(active)) return;
@@ -698,7 +807,7 @@ export default class AgentChat extends View {
     if (force) this.sync.requestRead(conv, cx, true);
   }
 
-  conversationChanged(conv, cx, kind) {
+  conversationChanged(conv: Conversation, cx: Context, kind: string) {
     if (kind !== "screen" && kind !== "live") this.cacheLater(conv, cx);
     if (conv.address !== this.currentAddress) return;
     if (kind === "live") {
@@ -721,7 +830,7 @@ export default class AgentChat extends View {
   }
 
   /** Saves changed transcripts together, a few seconds after the first change. */
-  cacheLater(conv, cx) {
+  cacheLater(conv: Conversation, cx: Context) {
     if (!this.transcripts) return;
     this.cacheDirty.add(conv);
     if (this.cacheScheduled) return;
@@ -733,7 +842,7 @@ export default class AgentChat extends View {
     });
   }
 
-  waitingForChoice(active) {
+  waitingForChoice(active: Target | null) {
     if (!active) return false;
     const entry = this.entryOf(active.address);
     if (pendingBlockedRequest(active, entry)) return true;
@@ -741,7 +850,9 @@ export default class AgentChat extends View {
     return Boolean(meta?.picker || (meta?.approvalKind && meta.approvalKind !== "unknown" && !hasAnswerField(meta)));
   }
 
-  actionSnapshot(target, prompt = null) {
+  actionSnapshot(target: Target, prompt?: Prompt | null): Request;
+  actionSnapshot(target: Target | null, prompt?: Prompt | null): Request | null;
+  actionSnapshot(target: Target | null, prompt: Prompt | null = null): Request | null {
     if (!target) return null;
     const addr = target.address;
     const terminal = this.liveData().terminals.find((term) => term.address === addr);
@@ -768,11 +879,12 @@ export default class AgentChat extends View {
     };
   }
 
-  isActionTarget(snapshot) {
+  isActionTarget(snapshot: Request | null) {
     if (!snapshot) return false;
     const target = this.resolveActiveTarget().active;
     const current = this.actionSnapshot(target);
     return (
+      current !== null &&
       this.currentAddress === snapshot.address &&
       target?.address === snapshot.address &&
       (snapshot.turn == null || current?.turn == null || snapshot.turn === current.turn) &&
@@ -788,15 +900,16 @@ export default class AgentChat extends View {
     );
   }
 
-  verifiedAction(request, action, cx, stillCurrent = () => true) {
-    const selected = (snapshot) => stillCurrent() && this.isActionTarget(snapshot);
-    const identify = (app, argv) =>
+  verifiedAction(request: Request, action: Action, cx: Context, stillCurrent = () => true) {
+    const selected = (snapshot: Request) => stillCurrent() && this.isActionTarget(snapshot);
+    const identify = (app: string | null | undefined, argv?: string[]) =>
       detectFirstClassAgent({ app }, { fgArgv: argv }) ||
-      String(app ?? "")
-        .toLowerCase()
-        .split(/[\\/]/u)
-        .pop()
-        .replace(/\.(?:exe|cmd)$/i, "");
+      (
+        String(app ?? "")
+          .toLowerCase()
+          .split(/[\\/]/u)
+          .pop() ?? ""
+      ).replace(/\.(?:exe|cmd)$/i, "");
     return sendVerifiedAction(request, action, {
       selected,
       identify,
@@ -811,14 +924,14 @@ export default class AgentChat extends View {
   }
 
   /** The present screen from the attached view, or null when hc read must serve it. */
-  trustedView(address) {
+  trustedView(address: string) {
     const conv = this.conversation(address);
     const term = this.liveData().terminals.find((t) => t.address === address);
     if (!conv?.viewTrust.usable() || !term?.rows) return null;
     return readView(terminalRows, address, term.rows);
   }
 
-  sendMessage(cx, answerRequest = null) {
+  sendMessage(cx: Context, answerRequest: Request | null = null) {
     if (this.attachingTo?.has(this.currentAddress)) return;
     const { active } = this.resolveActiveTarget();
     if (
@@ -860,7 +973,7 @@ export default class AgentChat extends View {
     this.fastPollUntil = Date.now() + 9000;
     // The prompt shows and the composer clears now; a failed write takes both back.
     const optimistic = !answer && !command;
-    if (optimistic) {
+    if (optimistic && receipt) {
       this.recordSentPrompt(addr, text, cx, receipt);
       this.finishDraft(addr, text);
     }
@@ -884,8 +997,8 @@ export default class AgentChat extends View {
           this.commandSent(active, command, before, cx);
         }
       } catch (e) {
-        this.sendErrors.set(addr, String(e?.message ?? e));
-        if (optimistic) this.withdrawPrompt(addr, receipt, text);
+        this.sendErrors.set(addr, String(e instanceof Error ? e.message : e));
+        if (optimistic && receipt) this.withdrawPrompt(addr, receipt, text);
       } finally {
         if (answer) {
           this.sendingAnswers.delete(addr);
@@ -899,7 +1012,7 @@ export default class AgentChat extends View {
     });
   }
 
-  commandSent(active, command, before, cx) {
+  commandSent(active: Target, command: string, before: Entry | null, cx: Context) {
     const conv = this.conversation(active.address);
     if (!conv || this.currentAddress !== active.address) return;
     if (!RESET_COMMAND.test(command)) {
@@ -911,14 +1024,14 @@ export default class AgentChat extends View {
   }
 
   /** Shows the harness's own editor for its commands; `typed` is what the composer already received. */
-  openCommands(active, typed = "") {
+  openCommands(active: Target | null, typed = "") {
     if (!this.isConversationTarget(active) || props()?.part || checking()) return;
     this.saveCurrentDraft();
     openCommandDrawer({ address: active.address, width: this.bodyWidth, typed });
   }
 
   /** A "/" typed into an empty composer goes to the harness, which owns its commands. */
-  handOffSlash(cx) {
+  handOffSlash(cx: Context) {
     const value = this.composer.value();
     if (this.answer || !value.startsWith("/") || value.includes("\n")) return false;
     const { active } = this.resolveActiveTarget();
@@ -936,22 +1049,22 @@ export default class AgentChat extends View {
     return true;
   }
 
-  promptReceipt(addr, text) {
+  promptReceipt(addr: string, text: string) {
     const receipt = createPromptReceipt(this.entryOf(addr), text, "sent-" + ++this.sendSerial);
-    receipt.owner = this.conversation(addr)?.capture() ?? null;
-    return receipt;
+    return { ...receipt, owner: this.conversation(addr)?.capture() ?? null };
   }
 
-  ownsPromptReceipt(addr, receipt) {
+  ownsPromptReceipt(addr: string, receipt: OwnedReceipt) {
     const entry = this.entryOf(addr);
     if (entry?.termParsed?.meta.sideChat) return false;
     const session = entry?.sessionId;
     return Boolean(this.conversation(addr)?.owns(receipt.owner)) && (!receipt.sessionId || !session || receipt.sessionId === session);
   }
 
-  recordSentPrompt(addr, text, cx, receipt = this.promptReceipt(addr, text)) {
+  recordSentPrompt(addr: string, text: string, cx: Context, receipt = this.promptReceipt(addr, text)) {
     if (!this.ownsPromptReceipt(addr, receipt)) return;
     const conv = this.conversation(addr);
+    if (!conv) return;
     conv.receipts = [...conv.receipts, receipt].slice(-12);
     const target = this.liveTargetOf(conv);
     if (target) conv.entry = composeEntry(conv, target);
@@ -960,7 +1073,7 @@ export default class AgentChat extends View {
   }
 
   /** Takes back a prompt that never reached the terminal, returning its text to an empty draft. */
-  withdrawPrompt(addr, receipt, text) {
+  withdrawPrompt(addr: string, receipt: OwnedReceipt, text: string) {
     const conv = this.conversation(addr);
     if (conv?.receipts.includes(receipt)) {
       conv.receipts = conv.receipts.filter((item) => item !== receipt);
@@ -976,7 +1089,7 @@ export default class AgentChat extends View {
     }
   }
 
-  followLatest(cx) {
+  followLatest(cx: Context) {
     this.restorePosition = null;
     this.stickToBottom = true;
     this.pendingScrollBottom = true;
@@ -985,7 +1098,7 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  runUserAction(cx, request, action) {
+  runUserAction(cx: Context, request: Request, action: Action) {
     if (!request) return;
     const addr = request.address;
     if (this.sendingTo.has(addr)) return;
@@ -998,7 +1111,7 @@ export default class AgentChat extends View {
         const res = await this.verifiedAction(request, action, cx);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Terminal action failed").trim());
       } catch (e) {
-        this.sendErrors.set(addr, String(e?.message ?? e));
+        this.sendErrors.set(addr, String(e instanceof Error ? e.message : e));
       } finally {
         cx.notify();
         await cx.sleep(80);
@@ -1009,11 +1122,11 @@ export default class AgentChat extends View {
     });
   }
 
-  interruptAgent(cx, request) {
+  interruptAgent(cx: Context, request: Request) {
     this.runUserAction(cx, request, { kind: "interrupt" });
   }
 
-  sendQuickApproval(cx, request, key) {
+  sendQuickApproval(cx: Context, request: Request, key: string) {
     if (key === "enter" && hasAnswerField(request?.prompt) && this.answer?.editor.value().trim()) {
       if (this.answer.address === request.address && requestIdentity(request.prompt) === requestIdentity(this.blockedReply?.prompt)) {
         this.sendMessage(cx, request);
@@ -1023,7 +1136,7 @@ export default class AgentChat extends View {
     this.runUserAction(cx, request, { kind: "key", key });
   }
 
-  sendPickerJump(cx, request, index) {
+  sendPickerJump(cx: Context, request: Request, index: number) {
     this.runUserAction(cx, request, { kind: "option", index });
   }
 
@@ -1035,17 +1148,17 @@ export default class AgentChat extends View {
     return dismissed?.start === draft.start && dismissed.query === draft.query ? null : draft;
   }
 
-  fileIndexFor(target, cx) {
+  fileIndexFor(target: Target, cx: Context): FileIndex {
     const cwd = target?.cwd;
-    if (!cwd) return { paths: [], error: "No project folder for this terminal" };
+    if (!cwd) return { paths: [], loading: false, error: "No project folder for this terminal" };
     const on = machineOf(target.address);
     const key = JSON.stringify([on, cwd]);
     let entry = this.fileIndexes.get(key);
-    if (entry?.loading || (entry && Date.now() < entry.expires) || !cx || checking()) {
-      return entry ?? { paths: [] };
+    if (entry?.loading || (entry && Date.now() < (entry.expires ?? 0)) || !cx || checking()) {
+      return entry ?? { paths: [], loading: false };
     }
     for (const [otherKey, other] of this.fileIndexes) {
-      if (otherKey !== key && other.expires < Date.now()) this.fileIndexes.delete(otherKey);
+      if (otherKey !== key && other.expires !== undefined && other.expires < Date.now()) this.fileIndexes.delete(otherKey);
     }
     entry = { paths: entry?.paths ?? [], loading: true };
     this.fileIndexes.set(key, entry);
@@ -1056,7 +1169,7 @@ export default class AgentChat extends View {
           entry.paths = await projectFiles(exec, cwd, on);
           entry.items = null;
         } catch (err) {
-          entry.error = String(err?.message ?? err);
+          entry.error = String(err instanceof Error ? err.message : err);
         } finally {
           entry.expires = Date.now() + (entry.error ? 15000 : 60000);
           entry.loading = false;
@@ -1067,7 +1180,7 @@ export default class AgentChat extends View {
     return entry;
   }
 
-  suggestions(target, draft, cx) {
+  suggestions(target: Target, draft: Mention, cx: Context) {
     const index = this.fileIndexFor(target, cx);
     if (index.loading && !index.paths.length) return { items: [], loading: true };
     if (index.query !== draft.query || !index.items) {
@@ -1084,7 +1197,7 @@ export default class AgentChat extends View {
     return { hasText: Boolean(text), draft: this.mentionTrigger(value) };
   }
 
-  notifyComposerControls(cx, controls = this.composerControls()) {
+  notifyComposerControls(cx: Context, controls = this.composerControls()) {
     // The native textarea updates itself; only its surrounding controls need a view redraw.
     const prev = this.renderedComposerControls;
     const draft = controls.draft;
@@ -1096,13 +1209,13 @@ export default class AgentChat extends View {
       lastDraft?.query !== draft?.query ||
       lastDraft?.start !== draft?.start ||
       lastDraft?.end !== draft?.end ||
-      lastDraft?.inline !== draft?.inline
+      lastDraft?.prefix !== draft?.prefix
     ) {
       cx.notify();
     }
   }
 
-  handleMenuAction(action, target, cx, fromMenuInput = false) {
+  handleMenuAction(action: string, target: Target, cx: Context, fromMenuInput = false) {
     // The Input key binding can arrive before the textarea's focus notification.
     if (!target || (!fromMenuInput && !this.composerFocused) || this.answer || this.waitingForChoice(target)) return false;
     const draft = this.mentionTrigger();
@@ -1117,24 +1230,26 @@ export default class AgentChat extends View {
         items.findIndex((item) => item.id === this.highlightedCommand),
       );
       if (action === "complete" || action === "activate") {
-        if (action === "activate") this.activateCommand(items[index], draft, cx);
-        else this.completeCommand(items[index], draft, cx);
+        const selected = items[index];
+        if (!selected) return false;
+        if (action === "activate") this.activateCommand(selected, draft, cx);
+        else this.completeCommand(selected, draft, cx);
         return true;
       }
       const step = action === "next" ? 1 : -1;
       const next = (index + step + items.length) % items.length;
-      this.highlightedCommand = items[next].id;
+      this.highlightedCommand = items[next]?.id ?? null;
       this.suggestList.scroll_to_item(next);
     }
     cx.notify();
     return true;
   }
 
-  activateCommand(item, draft, cx) {
+  activateCommand(item: Suggestion, draft: Mention, cx: Context) {
     this.completeCommand(item, draft, cx);
   }
 
-  completeCommand(item, draft, cx) {
+  completeCommand(item: Suggestion, draft: Mention, cx: Context) {
     const text = this.composer.value();
     const end = draft.end + (text[draft.end] === " " ? 1 : 0);
     this.composer.set_selected_range({ start: draft.start, end });
@@ -1143,7 +1258,7 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  openUnderlyingTerminal(target) {
+  openUnderlyingTerminal(target: Target | null) {
     const p = props();
     if (p?.stack) {
       if (target?.address === this.resolveActiveTarget().active?.address) run("agent-chat.terminal", {});
@@ -1159,42 +1274,48 @@ export default class AgentChat extends View {
     }
   }
 
-  toggleActivities(key, cx) {
+  toggleActivities(key: string, cx: Context) {
     if (this.expandedActivities.has(key)) this.expandedActivities.delete(key);
     else this.expandedActivities.add(key);
     cx.notify();
   }
 
-  toggleActivityDetail(key, cx) {
+  toggleActivityDetail(key: string, cx: Context) {
     if (this.expandedDetails.has(key)) this.expandedDetails.delete(key);
     else this.expandedDetails.add(key);
     cx.notify();
   }
 
-  renderStatusDot(t, status, size = 8) {
+  renderStatusDot(t: Theme, status: string | null, size = 8) {
     if (status === "working") {
-      return div().w(12).flex_none().text_size(TEXT.meta).text_color(t.working).frames(SPIN, 90).child(SPIN[0]);
+      return div()
+        .w(12)
+        .flex_none()
+        .text_size(TEXT.meta)
+        .text_color(t.working)
+        .frames(SPIN, 90)
+        .child(SPIN[0] ?? "");
     }
-    const color = t[status] ?? t.dim;
+    const color = status === "blocked" || status === "done" || status === "working" ? t[status] : t.dim;
     return div().size(size).rounded_full().flex_none().bg(color);
   }
 
-  isConversationTarget(target) {
+  isConversationTarget(target: Target | null): target is Target {
     return this.conversationFilter.accepts(target);
   }
 
-  rawOwner(active) {
+  rawOwner(active: Target) {
     return JSON.stringify([active.app, active.processId]);
   }
 
-  preferredChild(active) {
+  preferredChild(active: Target | null) {
     if (!this.isConversationTarget(active)) return "main";
     return this.rawChoices?.read("terminal-view", active.address) === this.rawOwner(active) ? "main" : "chat";
   }
 
   // The floating control stays mounted above both stack children. Observe
   // Herdr's live selection during render and change layout in an event task.
-  scheduleStackSync(stack, active, cx) {
+  scheduleStackSync(stack: Stack, active: Target | null, cx: Context) {
     if (checking() || this.stackSyncPending || this.preferredChild(active) === stack.active) return;
     this.stackSyncPending = true;
     cx.timer.after(0, () => {
@@ -1206,20 +1327,20 @@ export default class AgentChat extends View {
     });
   }
 
-  switchStack(command, cx) {
+  switchStack(command: string, cx: Context) {
     const stack = findNode(layout(), props()?.stack ?? "main-stack");
     if (!stack) return;
     const { active } = this.resolveActiveTarget();
     const agent = this.isConversationTarget(active);
     if (!agent || !["toggle", "terminal"].includes(command)) return;
     const child = command === "terminal" || stack.active === "chat" ? "main" : "chat";
-    if (agent) this.rawChoices.write("terminal-view", active.address, child === "main" ? this.rawOwner(active) : null);
+    if (agent) this.rawChoices?.write("terminal-view", active.address, child === "main" ? this.rawOwner(active) : null);
     if (child !== stack.active) run("layout.select", { stack: stack.id, child });
     cx.notify();
   }
 
   /** With the terminal shown in the stack, its own editor takes the command. */
-  typeIntoShownTerminal(key, cx) {
+  typeIntoShownTerminal(key: string, cx: Context) {
     const stack = findNode(layout(), props()?.stack ?? "main-stack");
     const { active } = this.resolveActiveTarget();
     if (stack?.active !== "main" || !this.isConversationTarget(active)) return;
@@ -1228,7 +1349,7 @@ export default class AgentChat extends View {
   }
 
   /** Binds the active pane to its conversation. True when a different harness replaced the previous one. */
-  syncHarness(active) {
+  syncHarness(active: Target | null) {
     if (!active) return false;
     const { replaced } = this.store.sync(active);
     if (!replaced) return false;
@@ -1250,7 +1371,7 @@ export default class AgentChat extends View {
     else (this.answer?.editor ?? this.composer).focus();
   }
 
-  syncControlFocus(active, available, cx) {
+  syncControlFocus(active: Target | null, available: boolean, cx: Context) {
     const addr = available && window()?.active !== false ? active?.address : null;
     const surface = addr && (this.answer ? "answer" : this.waitingForChoice(active) ? "choices" : "editor");
     const previous = this.controlFocus;
@@ -1277,7 +1398,7 @@ export default class AgentChat extends View {
     });
   }
 
-  appendContext(text, cx, fromAttachment = false) {
+  appendContext(text: string, cx: Context, fromAttachment = false) {
     const { active } = this.resolveActiveTarget();
     if (!text || !this.isConversationTarget(active) || active.address !== this.currentAddress) return;
     const draft = this.composer.value();
@@ -1291,8 +1412,8 @@ export default class AgentChat extends View {
       const { start, end } = this.composer.selected_range();
       const before = draft.slice(Math.max(0, start - 2), start);
       const after = draft.slice(end, end + 2);
-      const lead = before ? "\n\n".slice(before.match(/\n*$/u)[0].length) : "";
-      const tail = after ? "\n\n".slice(after.match(/^\n*/u)[0].length) : "";
+      const lead = before ? "\n\n".slice(before.match(/\n*$/u)?.[0].length ?? 0) : "";
+      const tail = after ? "\n\n".slice(after.match(/^\n*/u)?.[0].length ?? 0) : "";
       this.composer.replace(lead + text + tail);
       this.composer.focus();
     }
@@ -1300,7 +1421,7 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  draftContextOwner(active) {
+  draftContextOwner(active: Target) {
     const addr = active.address;
     const initial = this.entryOf(addr);
     let origin = initial?.sessionId;
@@ -1313,6 +1434,7 @@ export default class AgentChat extends View {
       return (
         this.currentAddress === addr &&
         current?.address === addr &&
+        token !== undefined &&
         Boolean(this.conversation(addr)?.owns(token)) &&
         harnessIdentity(current) === token.conv.identity &&
         current.cwd === active.cwd &&
@@ -1326,7 +1448,7 @@ export default class AgentChat extends View {
     };
   }
 
-  attachFiles(active, cx, droppedPaths) {
+  attachFiles(active: Target, cx: Context, droppedPaths?: string[] | undefined) {
     const addr = active.address;
     const available = this.draftContextOwner(active);
     if (!available() || checking()) return;
@@ -1336,7 +1458,7 @@ export default class AgentChat extends View {
       return;
     }
     const machine = machineOf(addr);
-    const wsl = settings()?.wsl;
+    const wsl = Boolean(settings()?.wsl);
     const batch = { available, paths: new Set(droppedPaths) };
     this.attachingTo.set(addr, batch);
     const current = () => this.attachingTo.get(addr) === batch && available();
@@ -1352,7 +1474,7 @@ export default class AgentChat extends View {
             });
             for (const path of paths ?? []) batch.paths.add(path);
           } catch (error) {
-            errors.push(String(error?.message ?? error));
+            errors.push(String(error instanceof Error ? error.message : error));
           }
         }
         for (const path of batch.paths) {
@@ -1375,7 +1497,7 @@ export default class AgentChat extends View {
                     .pop()
                     ?.replace(/[\x00-\x1f\x7f-\x9f]/gu, "")
                 : "";
-            errors.push((name ? name + ": " : "") + String(error?.message ?? error));
+            errors.push((name ? name + ": " : "") + String(error instanceof Error ? error.message : error));
           }
         }
         if (errors.length && current()) this.sendErrors.set(addr, errors.join("\n"));
@@ -1386,7 +1508,7 @@ export default class AgentChat extends View {
     });
   }
 
-  loadEarlier(addr, cx) {
+  loadEarlier(addr: string, cx: Context) {
     const conv = this.conversation(addr);
     if (addr !== this.currentAddress || !conv || conv.loadingOlder) return;
     this.rememberReadingPosition(true);
@@ -1400,7 +1522,7 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  renderModelLabel(t, entry, compact) {
+  renderModelLabel(t: Theme, entry: Entry | null, compact: boolean) {
     if (!entry?.model) return div();
     const description = [entry.modelProvider, entry.model].filter(Boolean).join(" · ");
     return h_flex()
@@ -1420,7 +1542,7 @@ export default class AgentChat extends View {
       .child(div().truncate().text_size(TEXT.meta).text_color(t.muted).child(modelLabel(entry.model)));
   }
 
-  renderProgress(t, active, entry) {
+  renderProgress(t: Theme, active: Target, entry: Entry | null) {
     const groups = conversationProgress(active, entry, this.liveData().terminals);
     if (!groups.length) return null;
     const scope = JSON.stringify([active.address, active.processId, entry?.sessionId]);
@@ -1486,7 +1608,14 @@ export default class AgentChat extends View {
                             .min_w(0)
                             .child(div().text_size(TEXT.ui).child(row.name))
                             .when(Boolean(row.detail && row.detail !== row.name), (col) =>
-                              col.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).tooltip(row.detail).child(row.detail)),
+                              col.child(
+                                div()
+                                  .truncate()
+                                  .text_size(TEXT.meta)
+                                  .text_color(t.dim)
+                                  .tooltip(row.detail ?? "")
+                                  .child(row.detail ?? ""),
+                              ),
                             ),
                         ),
                     ),
@@ -1497,14 +1626,14 @@ export default class AgentChat extends View {
       );
   }
 
-  statusLabel(active) {
+  statusLabel(active: Target | null) {
     if (!active?.status) return "";
     const live = active.status === "working" || active.status === "blocked";
     const elapsed = live ? elapsedLabel(active.reportedAt) : "";
     return (STATUS_LABEL[active.status] ?? active.status) + (elapsed ? " · " + elapsed : "");
   }
 
-  pillKey(active) {
+  pillKey(active: Target | null) {
     return JSON.stringify([active?.address ?? null, active?.status ?? null, this.statusLabel(active)]);
   }
 
@@ -1512,10 +1641,10 @@ export default class AgentChat extends View {
   drawStatusPill() {
     const { active } = this.resolveActiveTarget();
     this.liveDrawn.pill = this.pillKey(active);
-    return active?.status ? this.renderStatusPill(theme(), active) : div();
+    return active?.status ? this.renderStatusPill(chatTheme(theme()), active) : div();
   }
 
-  renderStatusPill(t, active) {
+  renderStatusPill(t: Theme, active: Target) {
     const live = active.status === "working" || active.status === "blocked";
     const label = this.statusLabel(active);
     return h_flex()
@@ -1536,13 +1665,26 @@ export default class AgentChat extends View {
       );
   }
 
-  renderHeader(t, active, entry, tabPanes, activeTabId) {
+  renderHeader(
+    t: Theme,
+    active: Target,
+    entry: Entry | null,
+    tabPanes: ReturnType<typeof resolveActive>["tabPanes"],
+    activeTabId: string | null,
+  ) {
     const liveTitle = targetDisplayName(active);
     const title =
       active.pane_name ||
       (active.tab_named && active.tab_name) ||
       (liveTitle !== active.space_name && liveTitle !== active.program?.name ? liveTitle : entry?.sessionTitle || liveTitle);
-    const button = (id, glyph, label, action, selected = false, drawLabel = false) =>
+    const button = (
+      id: string,
+      glyph: string,
+      label: string,
+      action: (cx: Context) => void,
+      selected = false,
+      drawLabel: boolean | string = false,
+    ) =>
       Button.new(id)
         .tab_stop(true)
         .focus((s) => s.bg(t.selected))
@@ -1653,7 +1795,7 @@ export default class AgentChat extends View {
       .child(div().h(1).w_full().bg(t.border));
   }
 
-  renderCopy(t, addr, msg, content) {
+  renderCopy(t: Theme, addr: string, msg: Pick<Message, "id">, content: string) {
     const key = `copy-${addr}-${msg.id}`;
     const copied = this.copied?.key === key;
     const label = copied ? "Copied" : "Copy message as Markdown";
@@ -1680,7 +1822,7 @@ export default class AgentChat extends View {
       .child(icon(copied ? "check" : "copy", 13, copied ? t.accent : t.muted));
   }
 
-  renderUserBubble(t, addr, msg) {
+  renderUserBubble(t: Theme, addr: string, msg: Message) {
     const key = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
     const content = cachedUserMarkdown(msg, null);
     const files = Array.isArray(msg.attachments) ? msg.attachments : [];
@@ -1698,7 +1840,7 @@ export default class AgentChat extends View {
           .justify_end()
           .items_center()
           .gap(6)
-          .when(Boolean(msg.text), (el) => el.child(this.renderCopy(t, addr, msg, msg.text)))
+          .when(Boolean(msg.text), (el) => el.child(this.renderCopy(t, addr, msg, msg.text ?? "")))
           .child(
             v_flex()
               .max_w("80%")
@@ -1723,7 +1865,7 @@ export default class AgentChat extends View {
                 ),
               )
               .children(
-                files.map((file, i) =>
+                files.map((file) =>
                   div()
                     .text_size(TEXT.meta)
                     .text_color(t.dim)
@@ -1735,17 +1877,17 @@ export default class AgentChat extends View {
       );
   }
 
-  openPlan(key, steps) {
+  openPlan(key: string, steps: Step[]) {
     if (!steps?.length) return;
     if (planStartsOpen(steps)) this.expandedDetails.delete(key);
     else this.expandedDetails.add(key);
   }
 
-  renderPlanSteps(t, key, steps, nested = false) {
+  renderPlanSteps(t: Theme, key: string, steps: Step[]) {
     const completed = steps.filter((s) => s.status === "completed").length;
     const current = steps.find((s) => s.status === "in_progress");
     const expanded = this.expandedDetails.has(key) !== planStartsOpen(steps);
-    const marks = { completed: "✓", in_progress: "◉", pending: "○", cancelled: "–", unknown: "·" };
+    const marks: Record<string, string> = { completed: "✓", in_progress: "◉", pending: "○", cancelled: "–", unknown: "·" };
     return v_flex()
       .w_full()
       .rounded(RADIUS.card)
@@ -1802,7 +1944,14 @@ export default class AgentChat extends View {
         ),
       )
       .when(!expanded && Boolean(current), (box) =>
-        box.child(div().px(12).pb(9).text_size(TEXT.ui).text_color(t.foreground).child(current.label)),
+        box.child(
+          div()
+            .px(12)
+            .pb(9)
+            .text_size(TEXT.ui)
+            .text_color(t.foreground)
+            .child(current?.label ?? ""),
+        ),
       )
       .when(expanded, (box) =>
         box.child(
@@ -1811,7 +1960,7 @@ export default class AgentChat extends View {
             .pb(10)
             .gap(4)
             .children(
-              steps.map((s, i) => {
+              steps.map((s) => {
                 const color = s.status === "completed" ? t.done : s.status === "in_progress" ? t.working : t.dim;
                 return h_flex()
                   .gap(8)
@@ -1838,14 +1987,14 @@ export default class AgentChat extends View {
       );
   }
 
-  markdownView(t, key, markdown) {
+  markdownView(t: Theme, key: string, markdown: string) {
     return TextView.markdown(key, markdown).selectable(true).raw_html(false);
   }
 
-  renderSelectableMarkdown(t, addr, key, markdown, userContent) {
+  renderSelectableMarkdown(t: Theme, addr: string, key: string, markdown: string, userContent?: UserContent) {
     const session = this.entryOf(addr)?.sessionId;
     const selection = this.quoteSelection?.key === key && this.quoteSelection.markdown === markdown ? this.quoteSelection : null;
-    const quote = (_e, cx) => {
+    const quote = (_e: ClickEvent, cx: Context) => {
       cx.stop_propagation();
       if (!selection || this.quoteSelection !== selection || !selection.available()) return;
       this.quoteSelection = null;
@@ -1858,7 +2007,7 @@ export default class AgentChat extends View {
       );
       cx.notify();
     };
-    const view = this.markdownView(t, key, markdown, userContent?.range).on_selection_change((sel, cx) => {
+    const view = this.markdownView(t, key, markdown).on_selection_change((sel, cx) => {
       if (this.currentAddress !== addr || this.entryOf(addr)?.sessionId !== session) return;
       if (!sel) {
         const cleared = this.quoteSelection;
@@ -1907,7 +2056,7 @@ export default class AgentChat extends View {
       );
   }
 
-  renderProposal(t, addr, key, plan) {
+  renderProposal(t: Theme, addr: string, key: string, plan: string) {
     const long = plan.length > 900 || plan.split("\n").length > 20;
     const open = !long || this.expandedDetails.has(key);
     const title = /^#\s+(.+)$/m.exec(plan)?.[1];
@@ -1942,11 +2091,11 @@ export default class AgentChat extends View {
           : div()
               .text_size(TEXT.body)
               .text_color(t.muted)
-              .child(title || plan.split("\n")[0].slice(0, 160)),
+              .child(title || (plan.slice(0, 160).split("\n").shift() ?? "")),
       );
   }
 
-  savedOutputOwner(target) {
+  savedOutputOwner(target: OutputTarget) {
     const active = this.resolveActiveTarget().active;
     const entry = this.entryOf(target.addr);
     if (
@@ -1960,16 +2109,17 @@ export default class AgentChat extends View {
     )
       return null;
     const msg = entry.messages.find((row) => row.id === target.messageId);
-    const result = msg?.id === target.messageId && msg.blocks?.[target.block]?.items?.[target.item]?.result;
+    const block = msg?.blocks?.[target.block];
+    const result = block?.kind === "activities" ? block.items[target.item]?.result : null;
     return result?.ref === target.ref ? { active, entry } : null;
   }
 
-  readSavedOutput(target, offset, cx) {
+  readSavedOutput(target: OutputTarget, offset: number, cx: Context) {
     const owner = this.savedOutputOwner(target);
     if (!owner) return;
     const previous = this.outputReader?.key === target.key ? this.outputReader : null;
     if (previous?.pending && previous.offset === offset) return;
-    const request = { key: target.key, offset, pending: true, page: previous?.page, jump: previous?.jump };
+    const request: Reader = { key: target.key, offset, pending: true, page: previous?.page, jump: previous?.jump };
     this.outputReader = request;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -1989,7 +2139,8 @@ export default class AgentChat extends View {
         if (
           !result.ok ||
           result.sessionId !== sessionId ||
-          page?.ref !== ref ||
+          !page ||
+          page.ref !== ref ||
           page.offset !== offset ||
           !Number.isInteger(page.size) ||
           page.size <= 0 ||
@@ -2026,7 +2177,7 @@ export default class AgentChat extends View {
     });
   }
 
-  renderSavedOutput(t, addr, messageId, block, item, result, detailKey) {
+  renderSavedOutput(t: Theme, addr: string, messageId: string, block: number, item: number, result: Output, detailKey: string) {
     const entry = this.entryOf(addr);
     const agent = entry?.sessionLookup?.agent;
     const key = JSON.stringify([addr, agent, entry?.processId, entry?.sessionId, messageId, block, item, result.ref]);
@@ -2046,7 +2197,7 @@ export default class AgentChat extends View {
     const current = this.outputReader;
     const reader = available && current?.key === key ? current : null;
     const page = reader?.page;
-    const control = (suffix, label, disabled, action) =>
+    const control = (suffix: string, label: string, disabled: boolean, action: (cx: Context) => void) =>
       actionButton(t, `${detailKey}-output-${suffix}`, label)
         .disabled(disabled)
         .px(6)
@@ -2081,49 +2232,64 @@ export default class AgentChat extends View {
             ),
           )
           .when(Boolean(page), (el) =>
-            el
-              .child(control("prev", "Previous page", page.offset === 0, (cx) => this.readSavedOutput(target, page.offset - page.size, cx)))
-              .child(
-                div()
-                  .text_size(TEXT.meta)
-                  .text_color(t.muted)
-                  .child(`Page ${1 + page.offset / page.size} of ${Math.ceil(page.length / page.size)}`),
-              )
-              .child(
-                control("next", "Next page", page.offset + page.size >= page.length, (cx) =>
-                  this.readSavedOutput(target, page.offset + page.size, cx),
-                ),
-              )
-              .child(
-                control("copy", reader.copied ? "Copied" : "Copy page", false, (cx) => {
-                  if (this.outputReader?.page !== page || !this.savedOutputOwner(target)) return;
-                  cx.write_to_clipboard(page.text);
-                  reader.copied = true;
-                  cx.notify();
-                }),
-              ),
+            !page || !reader
+              ? el
+              : el
+                  .child(
+                    control("prev", "Previous page", page.offset === 0, (cx) => this.readSavedOutput(target, page.offset - page.size, cx)),
+                  )
+                  .child(
+                    div()
+                      .text_size(TEXT.meta)
+                      .text_color(t.muted)
+                      .child(`Page ${1 + page.offset / page.size} of ${Math.ceil(page.length / page.size)}`),
+                  )
+                  .child(
+                    control("next", "Next page", page.offset + page.size >= page.length, (cx) =>
+                      this.readSavedOutput(target, page.offset + page.size, cx),
+                    ),
+                  )
+                  .child(
+                    control("copy", reader.copied ? "Copied" : "Copy page", false, (cx) => {
+                      if (this.outputReader?.page !== page || !this.savedOutputOwner(target)) return;
+                      cx.write_to_clipboard(page.text);
+                      reader.copied = true;
+                      cx.notify();
+                    }),
+                  ),
           )
           .when(Boolean(reader?.jump), (el) =>
-            el.child(
-              Input.new(reader.jump)
-                .w(65)
-                .h(23)
-                .text_size(TEXT.meta)
-                .accessibility_label("Go to output page")
-                .tooltip("Enter a page number and press Enter"),
-            ),
+            !reader?.jump
+              ? el
+              : el.child(
+                  Input.new(reader.jump)
+                    .w(65)
+                    .h(23)
+                    .text_size(TEXT.meta)
+                    .accessibility_label("Go to output page")
+                    .tooltip("Enter a page number and press Enter"),
+                ),
           ),
       )
-      .when(Boolean(reader?.jumpError), (el) => el.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(reader.jumpError)))
+      .when(Boolean(reader?.jumpError), (el) =>
+        el.child(
+          div()
+            .text_size(TEXT.meta)
+            .text_color(t.ansi1)
+            .child(reader?.jumpError ?? ""),
+        ),
+      )
       .when(Boolean(reader?.pending), (el) => el.child(div().text_size(TEXT.meta).text_color(t.muted).child("Reading saved output…")))
       .when(Boolean(reader?.error), (el) =>
-        el.child(
-          h_flex()
-            .items_center()
-            .gap(5)
-            .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(reader.error))
-            .child(control("retry", "Retry", false, (cx) => this.readSavedOutput(target, reader.offset, cx))),
-        ),
+        !reader?.error
+          ? el
+          : el.child(
+              h_flex()
+                .items_center()
+                .gap(5)
+                .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(reader.error))
+                .child(control("retry", "Retry", false, (cx) => this.readSavedOutput(target, reader.offset, cx))),
+            ),
       )
       .child(
         div()
@@ -2131,11 +2297,11 @@ export default class AgentChat extends View {
           .text_size(TEXT.meta)
           .line_height("17px")
           .text_color(t.foreground)
-          .child(page ? page.text : result.text),
+          .child(page ? page.text : (result.text ?? "")),
       );
   }
 
-  renderActivityGroup(t, addr, msgId, blockIdx, items, key) {
+  renderActivityGroup(t: Theme, addr: string, msgId: string, blockIdx: number, items: Activity[], key: string) {
     const open = this.expandedActivities.has(key);
     const summary = summarizeActivities(items);
 
@@ -2162,7 +2328,7 @@ export default class AgentChat extends View {
               .text_size(TEXT.ui)
               .font_medium()
               .text_color(items.some((item) => item.result?.status === "failed") ? t.ansi1 : t.muted)
-              .child(summary),
+              .child(summary ?? ""),
           ),
       )
       .when(open, (el) =>
@@ -2209,53 +2375,69 @@ export default class AgentChat extends View {
                           .child(act.title),
                       )
                       .when(Boolean(act.patch), (row) =>
-                        row
-                          .child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${act.patch.added}`))
-                          .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${act.patch.removed}`)),
+                        !act.patch
+                          ? row
+                          : row
+                              .child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${act.patch.added}`))
+                              .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${act.patch.removed}`)),
                       )
                       .when(Boolean(act.result), (row) =>
-                        row.child(
-                          div()
-                            .text_size(TEXT.meta)
-                            .text_color(act.result.status === "failed" ? t.ansi1 : t.dim)
-                            .child(
-                              {
-                                failed: "Failed",
-                                interrupted: "Interrupted",
-                                rejected: "Rejected",
-                                completed: "Done",
-                                returned: "Returned",
-                              }[act.result.status] || act.result.status,
+                        !act.result
+                          ? row
+                          : row.child(
+                              div()
+                                .text_size(TEXT.meta)
+                                .text_color(act.result.status === "failed" ? t.ansi1 : t.dim)
+                                .child(
+                                  {
+                                    failed: "Failed",
+                                    interrupted: "Interrupted",
+                                    rejected: "Rejected",
+                                    completed: "Done",
+                                    returned: "Returned",
+                                  }[act.result.status] || act.result.status,
+                                ),
                             ),
-                        ),
                       )
                       .when(hasDetail, (row) => row.child(icon(detailOpen ? "chevron-down" : "chevron-right", 11, t.dim))),
                   )
                   .when(detailOpen && Boolean(act.patch), (el) =>
-                    el.child(
-                      v_flex()
-                        .ml(13)
-                        .p(8)
-                        .rounded(RADIUS.control)
-                        .bg(t.background)
-                        .border_1()
-                        .border_color(t.border)
-                        .child(div().pb(4).text_size(TEXT.meta).text_color(t.muted).child("Requested edit"))
-                        .when(Boolean(act.patch.file), (box) =>
-                          box.child(div().text_size(TEXT.meta).text_color(t.foreground).child(act.patch.file)),
-                        )
-                        .children(
-                          act.patch.lines.map((line, i) => {
-                            const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : t.muted;
-                            return div().font_family("monospace").text_size(TEXT.meta).line_height("17px").text_color(color).child(line);
-                          }),
-                        )
-                        .when(act.patch.hidden > 0, (box) =>
-                          box.child(div().pt(4).text_size(TEXT.meta).text_color(t.dim).child(`… ${act.patch.hidden} more lines`)),
+                    !act.patch
+                      ? el
+                      : el.child(
+                          v_flex()
+                            .ml(13)
+                            .p(8)
+                            .rounded(RADIUS.control)
+                            .bg(t.background)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(div().pb(4).text_size(TEXT.meta).text_color(t.muted).child("Requested edit"))
+                            .when(Boolean(act.patch.file), (box) =>
+                              box.child(
+                                div()
+                                  .text_size(TEXT.meta)
+                                  .text_color(t.foreground)
+                                  .child(act.patch?.file ?? ""),
+                              ),
+                            )
+                            .children(
+                              act.patch.lines.map((line) => {
+                                const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : t.muted;
+                                return div()
+                                  .font_family("monospace")
+                                  .text_size(TEXT.meta)
+                                  .line_height("17px")
+                                  .text_color(color)
+                                  .child(line);
+                              }),
+                            )
+                            .when(act.patch.hidden > 0, (box) =>
+                              box.child(div().pt(4).text_size(TEXT.meta).text_color(t.dim).child(`… ${act.patch?.hidden} more lines`)),
+                            ),
                         ),
-                    ),
                   )
-                  .when(detailOpen && Boolean(act.steps), (el) => el.child(this.renderPlanSteps(t, detailKey + "-steps", act.steps, true)))
+                  .when(detailOpen && Boolean(act.steps), (el) => el.child(this.renderPlanSteps(t, detailKey + "-steps", act.steps ?? [])))
                   .when(Boolean(act.detail) && detailOpen, (el) =>
                     el.child(
                       div()
@@ -2268,11 +2450,11 @@ export default class AgentChat extends View {
                         .text_size(TEXT.meta)
                         .line_height("17px")
                         .text_color(t.dim)
-                        .child(act.detail),
+                        .child(act.detail ?? ""),
                     ),
                   )
                   .when(detailOpen && Boolean(act.result?.text), (el) =>
-                    el.child(this.renderSavedOutput(t, addr, msgId, blockIdx, idx, act.result, detailKey)),
+                    !act.result ? el : el.child(this.renderSavedOutput(t, addr, msgId, blockIdx, idx, act.result, detailKey)),
                   );
               }),
             ),
@@ -2280,7 +2462,7 @@ export default class AgentChat extends View {
       );
   }
 
-  renderAssistantTurn(t, active, msg) {
+  renderAssistantTurn(t: Theme, active: Target, msg: Message) {
     const addr = active.address;
     const rowKey = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
     const label = active.program?.name || "Assistant";
@@ -2367,22 +2549,23 @@ export default class AgentChat extends View {
       );
   }
 
-  renderBlockedCard(t, active, approvalLines, approvalKind, pending = false) {
+  renderBlockedCard(t: Theme, active: Target, approvalLines: string[], approvalKind: string | null, pending = false) {
     const approvalContext = this.entryOf(active.address)?.termParsed?.meta.approvalContext;
     const request = this.actionSnapshot(active, { approvalLines, approvalKind, approvalContext });
     const native =
-      hasAnswerField(request?.prompt) || ["codex-decision", "codex-question", "opencode-permission", "pi-input"].includes(approvalKind);
-    const controls = active.status === "blocked" || native ? requestControls(approvalKind, approvalLines) : [];
+      hasAnswerField(request?.prompt) ||
+      ["codex-decision", "codex-question", "opencode-permission", "pi-input"].includes(approvalKind ?? "");
+    const controls = active.status === "blocked" || native ? requestControls(approvalKind ?? "", approvalLines) : [];
     const rowChoices = new Map(controls.filter((item) => item.lineIndex != null).map((item) => [item.lineIndex, item]));
     const continuations = new Set();
     for (const choice of rowChoices.values()) {
-      for (let line = choice.lineIndex + 1; line <= choice.endLineIndex; line++) continuations.add(line);
+      for (let line = (choice.lineIndex ?? 0) + 1; line <= (choice.endLineIndex ?? 0); line++) continuations.add(line);
     }
     // The native controls replace terminal-only instructions at the end of a prompt.
     let footer = approvalLines.length;
     if (rowChoices.size || hasAnswerField(request?.prompt)) {
       while (footer > 0) {
-        const line = approvalLines[footer - 1].trim();
+        const line = approvalLines[footer - 1]?.trim() ?? "";
         if (
           line &&
           !/^(?:Press \S+ to confirm or \S+ to (?:cancel|go back)|\S+ to (?:submit (?:answer|all)|interrupt|add notes|navigate questions)|tab or esc to clear notes|⌃p \/ ⌃n change question|(?:↑\s*\/?\s*↓|Enter) (?:to )?(?:select|confirm|navigate)|enter submit\s+escape\/ctrl\+c cancel)/i.test(
@@ -2405,7 +2588,7 @@ export default class AgentChat extends View {
               ? "OpenCode permission request"
               : "Agent needs your input";
     const busy = this.sendingTo.has(active.address);
-    const btn = (id, label, primary, onClick) =>
+    const btn = (id: string, label: string, primary: boolean, onClick: Parameters<typeof chatButton>[4]) =>
       chatButton(t, id, label, primary, onClick).when(busy && id !== "inspect-terminal", (el) => el.disabled(true).opacity(0.55));
 
     return h_flex()
@@ -2467,7 +2650,9 @@ export default class AgentChat extends View {
                           .on_click((_e, cx) =>
                             choice.key
                               ? this.sendQuickApproval(cx, request, choice.key)
-                              : this.runUserAction(cx, request, { kind: "request-option", index: choice.index }),
+                              : choice.index === undefined
+                                ? undefined
+                                : this.runUserAction(cx, request, { kind: "request-option", index: choice.index }),
                           )
                           .child(
                             h_flex()
@@ -2507,7 +2692,9 @@ export default class AgentChat extends View {
                 controls
                   .filter((item) => item.lineIndex == null && !(rowChoices.size && item.label === "Confirm selection"))
                   .map(({ key, label }) =>
-                    btn(`appr-${key}`, label, key === "enter", (_e, cx) => this.sendQuickApproval(cx, request, key)),
+                    btn(`appr-${key}`, label, key === "enter", (_e, cx) => {
+                      if (key) this.sendQuickApproval(cx, request, key);
+                    }),
                   ),
               )
               .child(btn("inspect-terminal", "Open Terminal", false, () => this.openUnderlyingTerminal(active))),
@@ -2515,7 +2702,7 @@ export default class AgentChat extends View {
       );
   }
 
-  renderSuggestions(t, draft, items, loading, error) {
+  renderSuggestions(t: Theme, draft: Mention, items: Suggestion[], loading: boolean, error: string | undefined) {
     const target = this.messageTarget;
     const selected = items.find((item) => item.id === this.highlightedCommand) ?? items[0];
     const list = v_flex()
@@ -2591,22 +2778,14 @@ export default class AgentChat extends View {
                   .font_semibold()
                   .child(item.name || item.dispatch),
               )
-              .child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .truncate()
-                  .text_size(TEXT.ui)
-                  .text_color(t.muted)
-                  .child(item.description || ""),
-              )
-              .tooltip([item.dispatch, item.argHint, item.description].filter(Boolean).join(" "));
+              .child(div().flex_1().min_w(0).truncate().text_size(TEXT.ui).text_color(t.muted).child(""))
+              .tooltip([item.dispatch].join(" "));
           }),
         ),
     );
   }
 
-  dismissPicker(active, cx) {
+  dismissPicker(active: Target, cx: Context) {
     if (!active) return false;
     const entry = this.entryOf(active.address) ?? null;
     const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
@@ -2616,11 +2795,11 @@ export default class AgentChat extends View {
     return true;
   }
 
-  renderPickerCard(t, active, picker) {
-    const request = this.actionSnapshot(active, { picker });
+  renderPickerCard(t: Theme, active: Target, picker: Picker) {
+    const request = this.actionSnapshot(active, { picker, approvalLines: [] });
     const levels = picker.kind === "pi-thinking";
     const busy = this.sendingTo.has(active.address);
-    const btn = (id, label, primary, onClick) =>
+    const btn = (id: string, label: string, primary: boolean, onClick: Parameters<typeof chatButton>[4]) =>
       chatButton(t, id, label, primary, onClick).when(busy && !["pk-term", "model-sign-in-terminal", "pk-esc"].includes(id), (el) =>
         el.disabled(true).opacity(0.55),
       );
@@ -2648,7 +2827,13 @@ export default class AgentChat extends View {
             .bg(t.surface)
             .border_1()
             .border_color(t.border)
-            .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground).child(picker.title))
+            .child(
+              div()
+                .text_size(TEXT.title)
+                .font_semibold()
+                .text_color(t.foreground)
+                .child(picker.title ?? ""),
+            )
             .child(
               div()
                 .text_size(TEXT.ui)
@@ -2741,7 +2926,14 @@ export default class AgentChat extends View {
                 .child(levels ? "No matching levels" : "No matching models"),
             ),
           )
-          .when(Boolean(picker.notice), (row) => row.child(div().text_size(TEXT.ui).text_color(t.muted).child(picker.notice)))
+          .when(Boolean(picker.notice), (row) =>
+            row.child(
+              div()
+                .text_size(TEXT.ui)
+                .text_color(t.muted)
+                .child(picker.notice ?? ""),
+            ),
+          )
           .when(picker.lines.length > 0, (col) =>
             col.child(
               v_flex()
@@ -2820,18 +3012,18 @@ export default class AgentChat extends View {
             col.child(
               v_flex()
                 .gap(5)
-                .children(picker.details.map((line) => div().text_size(TEXT.ui).text_color(t.muted).child(line)))
+                .children((picker.details ?? []).map((line) => div().text_size(TEXT.ui).text_color(t.muted).child(line)))
                 .child(
                   h_flex()
                     .gap(5)
                     .flex_wrap()
                     .child(
-                      btn("picker-variant-left", "Previous " + picker.adjustment.toLowerCase(), false, (_e, cx) =>
+                      btn("picker-variant-left", "Previous " + picker.adjustment?.toLowerCase(), false, (_e, cx) =>
                         this.sendQuickApproval(cx, request, "left"),
                       ).tooltip(`Previous ${picker.adjustment}`),
                     )
                     .child(
-                      btn("picker-variant-right", "Next " + picker.adjustment.toLowerCase(), false, (_e, cx) =>
+                      btn("picker-variant-right", "Next " + picker.adjustment?.toLowerCase(), false, (_e, cx) =>
                         this.sendQuickApproval(cx, request, "right"),
                       ).tooltip(`Next ${picker.adjustment}`),
                     )
@@ -2839,7 +3031,7 @@ export default class AgentChat extends View {
                       row.child(
                         btn(
                           "picker-next-field",
-                          picker.adjustment.toLowerCase() === "planner" ? "Edit executor" : "Edit planner",
+                          picker.adjustment?.toLowerCase() === "planner" ? "Edit executor" : "Edit planner",
                           false,
                           (_e, cx) => this.sendQuickApproval(cx, request, "tab"),
                         ),
@@ -2857,7 +3049,7 @@ export default class AgentChat extends View {
                 row.child(btn("pk-enter", "Apply selection", true, (_e, cx) => this.sendQuickApproval(cx, request, "enter"))),
               )
               .when(Boolean(picker.cancelLabel) && picker.cancelLabel !== "Clear search", (row) =>
-                row.child(btn("pk-esc", picker.cancelLabel, false, (_e, cx) => this.sendQuickApproval(cx, request, "escape"))),
+                row.child(btn("pk-esc", picker.cancelLabel ?? "Cancel", false, (_e, cx) => this.sendQuickApproval(cx, request, "escape"))),
               )
               .child(div().flex_1())
               .child(btn("pk-term", "Open Terminal", false, () => this.openUnderlyingTerminal(active))),
@@ -2865,8 +3057,8 @@ export default class AgentChat extends View {
       );
   }
 
-  renderEmptyState(t, active, entry) {
-    const reading = entry.pendingHistory || (!entry.sessionId && this.conversation(active.address)?.lane.running);
+  renderEmptyState(t: Theme, active: Target, entry: Entry | null) {
+    const reading = entry?.pendingHistory || (!entry?.sessionId && this.conversation(active.address)?.lane.running);
     const name = active.program?.name || "the agent";
     return v_flex()
       .id("chat-empty")
@@ -2896,7 +3088,7 @@ export default class AgentChat extends View {
   }
 
   /** What the working rows show; equal keys draw the same rows. */
-  workKey(active) {
+  workKey(active: Target | null) {
     const entry = active ? this.entryOf(active.address) : null;
     const meta = entry?.termParsed?.meta;
     return JSON.stringify([
@@ -2915,13 +3107,13 @@ export default class AgentChat extends View {
    * times a second while an agent works, and redrawing them must not redraw the conversation.
    */
   drawWorkingRows() {
-    const t = theme();
+    const t = chatTheme(theme());
     const { active } = this.resolveActiveTarget();
     this.liveDrawn.work = this.workKey(active);
     if (!active || active.status !== "working") return div();
     const entry = this.entryOf(active.address);
     const termMeta = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
-    const preview = termMeta && entry.termParsed.messages?.length ? recentOutput(termMeta.outputPreview) : null;
+    const preview = termMeta && entry?.termParsed?.messages?.length ? recentOutput(termMeta.outputPreview ?? "") : null;
     const open = this.openTerminalOutput === active.address;
     return v_flex()
       .w_full()
@@ -2983,7 +3175,7 @@ export default class AgentChat extends View {
                       .text_size(TEXT.ui)
                       .line_height("17px")
                       .text_color(t.foreground)
-                      .child(preview),
+                      .child(preview ?? ""),
                   ),
                 ),
             ),
@@ -3001,7 +3193,15 @@ export default class AgentChat extends View {
               .pl(30)
               .gap(8)
               .items_center()
-              .child(div().w(14).flex_none().text_size(TEXT.body).text_color(t.working).frames(SPIN, 90).child(SPIN[0]))
+              .child(
+                div()
+                  .w(14)
+                  .flex_none()
+                  .text_size(TEXT.body)
+                  .text_color(t.working)
+                  .frames(SPIN, 90)
+                  .child(SPIN[0] ?? ""),
+              )
               .child(
                 div()
                   .min_w(0)
@@ -3015,7 +3215,7 @@ export default class AgentChat extends View {
   }
 
   /** A redraw of the chat can change what the live parts show; they redraw only when notified. */
-  syncLiveParts(active, cx) {
+  syncLiveParts(active: Target | null, cx: Context) {
     if (this.liveSyncScheduled || (this.pillKey(active) === this.liveDrawn.pill && this.workKey(active) === this.liveDrawn.work)) return;
     this.liveSyncScheduled = true;
     cx.timer.after(0, (cx) => {
@@ -3026,7 +3226,7 @@ export default class AgentChat extends View {
     });
   }
 
-  renderMessages(t, active, entry) {
+  renderMessages(t: Theme, active: Target, entry: Entry | null) {
     const messages = entry?.messages ?? [];
     const checkingRequest = pendingBlockedRequest(active, entry);
     const termMeta = checkingRequest ? null : entry?.termParsed?.meta;
@@ -3100,7 +3300,7 @@ export default class AgentChat extends View {
         this.pendingScrollBottom = false;
         this.stickToBottom = false;
         this.scrollLockUntil = Date.now() + 650;
-        const zoom = settings().zoom || 1;
+        const zoom = Number(settings().zoom) || 1;
         const top = messageTop(messages, this.rowHeights, anchor.messageId, zoom, entry.hasEarlier ? 66 : 20);
         const height = this.viewportHeight / zoom || anchor.viewport;
         if (top != null && height > 0) {
@@ -3137,10 +3337,10 @@ export default class AgentChat extends View {
       .children(rows);
   }
 
-  renderComposer(t, active, entry, cx) {
+  renderComposer(t: Theme, active: Target, entry: Entry | null, cx: Context) {
     const editor = this.answer?.editor ?? this.composer;
     const questionKey = this.answer?.key;
-    const send = (cx) => {
+    const send = (cx: Context) => {
       if (this.currentAddress === active?.address && this.answer?.key === questionKey) this.sendMessage(cx);
     };
     const controls = this.composerControls();
@@ -3170,14 +3370,14 @@ export default class AgentChat extends View {
     if (hasAnswerField(prompt)) hint = `${shortcut} answers this question`;
     if (waitingForChoice)
       hint =
-        ["auth", "permission", "opencode-permission", "pi-input"].includes(prompt?.approvalKind) ||
-        ["sign-in", "terminal-only"].includes(prompt?.picker?.kind)
+        ["auth", "permission", "opencode-permission", "pi-input"].includes(prompt?.approvalKind ?? "") ||
+        ["sign-in", "terminal-only"].includes(prompt?.picker?.kind ?? "")
           ? "Continue in the terminal"
           : "Choose an option above to continue";
     if (isSending) hint = "Sending…";
     if (attaching) hint = "Adding files…";
     const canSuggest = Boolean(draft) && !waitingForChoice && !this.blockedReply;
-    const { items, loading, error } = canSuggest ? this.suggestions(active, draft, cx) : { items: [] };
+    const { items, loading, error } = canSuggest && draft ? this.suggestions(active, draft, cx) : { items: [] };
     const paletteVisible = canSuggest;
     const progress = active ? this.renderProgress(t, active, entry) : null;
 
@@ -3212,7 +3412,12 @@ export default class AgentChat extends View {
                 .border_color(t.ansi1)
                 .text_size(TEXT.ui)
                 .text_color(t.ansi1)
-                .child(div().flex_1().min_w(0).child(errText))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .child(errText ?? ""),
+                )
                 // Reading recovers by itself; Retry asks for the full transcript now.
                 .when(!this.sendErrors.get(active?.address), (row) =>
                   row.child(
@@ -3230,8 +3435,8 @@ export default class AgentChat extends View {
                 ),
             ),
           )
-          .when(Boolean(progress), (el) => el.child(progress))
-          .when(Boolean(pickerCard), (col) => col.child(this.renderPickerCard(t, active, pickerCard)))
+          .when(Boolean(progress), (el) => (progress ? el.child(progress) : el))
+          .when(Boolean(pickerCard), (col) => (pickerCard ? col.child(this.renderPickerCard(t, active, pickerCard)) : col))
           .when(inputShown, (col) =>
             col.child(
               v_flex()
@@ -3338,7 +3543,13 @@ export default class AgentChat extends View {
                             ),
                         )
                         .when(Boolean(contextBadge), (el) =>
-                          el.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(contextBadge)),
+                          el.child(
+                            div()
+                              .truncate()
+                              .text_size(TEXT.meta)
+                              .text_color(t.dim)
+                              .child(contextBadge ?? ""),
+                          ),
                         )
                         .child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(hint)),
                     )
@@ -3363,7 +3574,7 @@ export default class AgentChat extends View {
                               .cursor_pointer()
                               .tooltip("Interrupt agent")
                               .hover((s) => s.bg(t.hover))
-                              .on_click((_e, cx) => this.interruptAgent(cx, stopRequest))
+                              .on_click((_e, cx) => stopRequest && this.interruptAgent(cx, stopRequest))
                               .child(icon("stop", 13, t.foreground)),
                           ),
                         )
@@ -3392,14 +3603,14 @@ export default class AgentChat extends View {
                         ),
                     ),
                 )
-                .when(paletteVisible, (el) => el.child(this.renderSuggestions(t, draft, items, loading, error))),
+                .when(paletteVisible, (el) => (draft ? el.child(this.renderSuggestions(t, draft, items, !!loading, error)) : el)),
             ),
           ),
       );
   }
 
-  render(cx) {
-    const t = theme();
+  render(cx: Context) {
+    const t = chatTheme(theme());
     if (this.drawer) return this.drawer.render(t);
     if (this.isTogglePart) {
       const stackId = props()?.stack ?? "main-stack";
@@ -3487,13 +3698,13 @@ export default class AgentChat extends View {
           if (before < 550 !== size.width < 550) cx.notify();
         })
         .on_key_down((e, cx) => {
-          if (MENU_KEYS[e.keystroke] && this.handleMenuAction(MENU_KEYS[e.keystroke], active, cx)) {
+          if (MENU_KEYS[e.keystroke] && this.handleMenuAction(MENU_KEYS[e.keystroke] ?? "", active, cx)) {
             cx.stop_propagation();
             return;
           }
           if (e.keystroke === "escape" && (dismissRequest || overlay)) {
             if (!e.is_held) {
-              if (dismissRequest) this.sendQuickApproval(cx, dismissRequest, dismissKey);
+              if (dismissRequest && dismissKey) this.sendQuickApproval(cx, dismissRequest, dismissKey);
               else closeOverlay(overlay);
             }
             cx.stop_propagation();

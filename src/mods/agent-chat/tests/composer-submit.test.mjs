@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { loadNativeView, seed } from "./native-view.mjs";
 import test from "node:test";
-import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.ts";
 
 // Load the real view and its event registration in Node. Only the three
 // native Herdr/GPUI modules are substituted.

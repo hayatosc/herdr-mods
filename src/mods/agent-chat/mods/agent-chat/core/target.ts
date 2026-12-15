@@ -119,12 +119,18 @@ export function resolveActive(live: Live, explicitTerminal: string | null = null
   }
   return {
     active: targetRecord(live, chosen),
-    tabPanes: tabPanes.map((p) => ({
-      address: p.terminal,
-      label: p.name || p.program?.name || p.terminal,
-      program: p.program,
-      status: p.status,
-    })),
+    tabPanes: tabPanes.flatMap((p) =>
+      p.terminal
+        ? [
+            {
+              address: p.terminal,
+              label: p.name || p.program?.name || p.terminal,
+              program: p.program,
+              status: p.status,
+            },
+          ]
+        : [],
+    ),
     activeTabId,
   };
 }

@@ -7,7 +7,7 @@ owns the concept.
 
 ## Entry point and composition root
 
-`mods/agent-chat/main.js` is the Herdr mod entry. It default-exports
+`mods/agent-chat/main.ts` is the Herdr mod entry. It default-exports
 `AgentChat extends View` and composes the core: it binds the active pane to a
 conversation, drives one poll timer, dispatches prompts and actions, and builds
 the render tree. Reading the terminal and the transcript lives in `core/`.
@@ -16,13 +16,13 @@ The View deliberately stays in one file. Its render and action methods share a
 large amount of instance state (`this`), and splitting them across modules
 would require passing the View through every call or building mixins, which
 makes behavior harder to follow than the current composition root. Keep pure
-logic out of `main.js`:
+logic out of `main.ts`:
 
 - `core/` — conversation state and the IO that keeps it current (no GPUI).
-- `chat/chat-helpers.js` — UI-free formatting, caches, and classification helpers
+- `chat/chat-helpers.ts` — UI-free formatting, caches, and classification helpers
   used only by the View.
-- `ui.js` — shared GPUI primitives (`icon`, `programIcon`, `actionButton`,
-  `chatButton`); `ui/format.js` — pure display formatting (model names,
+- `ui.ts` — shared GPUI primitives (`icon`, `programIcon`, `actionButton`,
+  `chatButton`); `ui/format.ts` — pure display formatting (model names,
   elapsed time, turn durations).
 
 ## Naming rules
@@ -35,11 +35,11 @@ logic out of `main.js`:
 - `controls-<harness>.js` — harness-specific screen controls (Claude Code,
   Codex, Grok, Pi, ...).
 - Keep feature folders aligned with those roles: `core/`, `agents/`, `chat/`,
-  `screen/`, `ui/`. Only `main.js`,
-  `ui.js`, `mod.json`, and `icons/` live at the mod root.
+  `screen/`, `ui/`. Only `main.ts`,
+  `ui.ts`, `mod.json`, and `icons/` live at the mod root.
 - Avoid generic `util.js` / `helpers.js`. If a helper is UI-free but only the
-  View uses it, `chat/chat-helpers.js` is the owner. If it renders GPUI nodes,
-  `ui.js` is the owner.
+  View uses it, `chat/chat-helpers.ts` is the owner. If it renders GPUI nodes,
+  `ui.ts` is the owner.
 
 One concept has one owner. Do not add a second picker parser, icon
 helper, or Markdown cache in a neighboring module.
@@ -47,8 +47,8 @@ helper, or Markdown cache in a neighboring module.
 ## Conversations own their state
 
 A conversation is one harness process in one pane: the terminal address plus
-the harness identity (`core/target.js` `harnessIdentity`: app, process, launch
-time). `core/conversation.js` keeps one `Conversation` object per address in a
+the harness identity (`core/target.ts` `harnessIdentity`: app, process, launch
+time). `core/conversation.ts` keeps one `Conversation` object per address in a
 `ConversationStore`. When another harness or process takes the pane, the store
 retires the old object and creates a new one, so everything scoped to the
 conversation (transcript, screen, receipts, errors, view trust, reading
@@ -69,63 +69,63 @@ the last screen, the last transcript read and the optimistic receipts.
 
 | File | Responsibility |
 | --- | --- |
-| `main.js` | `AgentChat` View: conversation binding, poll timer, prompt dispatch, render tree |
-| `chat/chat-helpers.js` | UI-free View helpers (status labels, activity summary, Markdown/copy caches) |
-| `ui.js` | Shared icon and button constructors |
-| `ui/format.js` | Model labels, elapsed time and turn durations |
-| `ui/command-drawer.js` | The harness's own editor in a dialog for slash commands, skills and menus |
-| `ui/live-part-view.js` | Retained child view for the parts that change while an agent works (status pill, working line, recent output) |
+| `main.ts` | `AgentChat` View: conversation binding, poll timer, prompt dispatch, render tree |
+| `chat/chat-helpers.ts` | UI-free View helpers (status labels, activity summary, Markdown/copy caches) |
+| `ui.ts` | Shared icon and button constructors |
+| `ui/format.ts` | Model labels, elapsed time and turn durations |
+| `ui/command-drawer.ts` | The harness's own editor in a dialog for slash commands, skills and menus |
+| `ui/live-part-view.ts` | Retained child view for the parts that change while an agent works (status pill, working line, recent output) |
 
 ### Core
 
 | File | Responsibility |
 | --- | --- |
-| `core/target.js` | Live target records, active-pane resolution, harness identity, conversation filter |
-| `core/conversation.js` | `Conversation`, `ConversationStore`, `composeEntry`, delta merge |
-| `core/screen.js` | Screen text from the attached view (`terminalRows()`) or `hc read`, and `ViewTrust` |
-| `core/sync.js` | `ConversationSync`: screen polling and the transcript lane (feed, long-poll watch) |
-| `core/transcript-cache.js` | Last transcript per conversation in `localStorage`, shown before the first read |
-| `chat/transcript-state.js` | Session-vs-live transcript selection, scroll anchoring, user Markdown |
+| `core/target.ts` | Live target records, active-pane resolution, harness identity, conversation filter |
+| `core/conversation.ts` | `Conversation`, `ConversationStore`, `composeEntry`, delta merge |
+| `core/screen.ts` | Screen text from the attached view (`terminalRows()`) or `hc read`, and `ViewTrust` |
+| `core/sync.ts` | `ConversationSync`: screen polling and the transcript lane (feed, long-poll watch) |
+| `core/transcript-cache.ts` | Last transcript per conversation in `localStorage`, shown before the first read |
+| `chat/transcript-state.ts` | Session-vs-live transcript selection, scroll anchoring, user Markdown |
 
 ### Sessions and the target machine
 
 | File | Responsibility |
 | --- | --- |
-| `agents/session.js` | Session API: Python extraction call, Pi screen samples, agent re-export |
+| `agents/session.ts` | Session API: Python extraction call, Pi screen samples, agent re-export |
 | `agents/session_extractor.py` | Bundled Python that reads harness transcripts |
-| `agents/agent-detect.js` | Program/argv to first-class agent detection |
-| `agents/python-helper.js` | Uploads and runs the standard-library Python helpers on the target machine |
+| `agents/agent-detect.ts` | Program/argv to first-class agent detection |
+| `agents/python-helper.ts` | Uploads and runs the standard-library Python helpers on the target machine |
 
 ### Terminal screen
 
 | File | Responsibility |
 | --- | --- |
-| `screen/terminal-parser.js` | Pure terminal-text to chat/prompt parser and live-control reconciliation |
-| `screen/model-picker.js` | Model, thinking, provider, and picker detection on the screen |
-| `screen/terminal-request.js` | Plain-text request, approval, and question-card detection |
-| `screen/terminal-action.js` | Verified picker/approval actions (in-process checks, `hc keys` / `hc send` writes) |
-| `screen/controls-claude-codex.js` | Claude Code / Codex native control panels |
-| `screen/controls-grok.js` | Grok CLI framed menus and footer state |
-| `screen/controls-pi.js` | Pi command dialog |
+| `screen/terminal-parser.ts` | Pure terminal-text to chat/prompt parser and live-control reconciliation |
+| `screen/model-picker.ts` | Model, thinking, provider, and picker detection on the screen |
+| `screen/terminal-request.ts` | Plain-text request, approval, and question-card detection |
+| `screen/terminal-action.ts` | Verified picker/approval actions (in-process checks, `hc keys` / `hc send` writes) |
+| `screen/controls-claude-codex.ts` | Claude Code / Codex native control panels |
+| `screen/controls-grok.ts` | Grok CLI framed menus and footer state |
+| `screen/controls-pi.ts` | Pi command dialog |
 
 ### Composer and attachments
 
 | File | Responsibility |
 | --- | --- |
-| `chat/composer-state.js` | Draft persistence (`ComposerState`) |
-| `chat/prompt-receipts.js` | Optimistic prompt receipts before the transcript catches up |
-| `chat/files.js` | Attachment validation and `@file` completion |
+| `chat/composer-state.ts` | Draft persistence (`ComposerState`) |
+| `chat/prompt-receipts.ts` | Optimistic prompt receipts before the transcript catches up |
+| `chat/files.ts` | Attachment validation and `@file` completion |
 
 ### Session options and progress
 
 | File | Responsibility |
 | --- | --- |
-| `agents/launch-options.js` | Agent argv to session options |
-| `chat/conversation-progress.js` | Conversation progress indicator state |
+| `agents/launch-options.ts` | Agent argv to session options |
+| `chat/conversation-progress.ts` | Conversation progress indicator state |
 
 ## Data flow
 
-1. Each frame resolves the active pane (`core/target.js`) and binds it to its
+1. Each frame resolves the active pane (`core/target.ts`) and binds it to its
    `Conversation` (`ConversationStore.sync`).
 2. One View timer calls `ConversationSync.pollScreen` every 100 ms while the
    agent works or waits for input (and briefly after a send), else every
@@ -139,7 +139,7 @@ the last screen, the last transcript read and the optimistic receipts.
    `terminals()` record; key and text writes still go through `hc keys` /
    `hc send`, which report failure, unlike `terminal.send_key`.
 3. The transcript lane reads the harness transcript through
-   `agents/session.js`. Every process the app starts costs 150–250 ms, so
+   `agents/session.ts`. Every process the app starts costs 150–250 ms, so
    after the first read a shown conversation follows a feed instead: one
    long-lived Python helper (`feed` in `SESSION_EXTRACTOR_PY`) blocks on
    inotify (a stat-signature poll where inotify is unavailable), extracts
@@ -159,7 +159,7 @@ the last screen, the last transcript read and the optimistic receipts.
    readers skip a partly written last line. A status change or a forced read
    runs beside a waiting read; a result older than an applied read is
    discarded.
-   `core/transcript-cache.js` keeps the last transcript of the twelve most
+   `core/transcript-cache.ts` keeps the last transcript of the twelve most
    recent conversations in `localStorage`, so a reload or restart renders it
    in the first frame; the first read replaces it.
    The other agents' conversations are loaded in the background, one at a
@@ -167,17 +167,17 @@ the last screen, the last transcript read and the optimistic receipts.
    (`ConversationSync.prefetch`), so switching to one shows its transcript in
    the first frame and its lane only reads the delta.
 4. `composeEntry` merges the screen (live controls, pickers, requests), the
-   transcript and the optimistic prompts from `chat/prompt-receipts.js` into
+   transcript and the optimistic prompts from `chat/prompt-receipts.ts` into
    `conv.entry`.
-5. The composer owns drafts (`chat/composer-state.js`). A prompt shows as a
+5. The composer owns drafts (`chat/composer-state.ts`). A prompt shows as a
    receipt and clears the composer before the write; a failed write withdraws
    the receipt and restores the text. A message sent while the agent works
    goes straight to the harness, which queues or steers it itself.
-6. `main.js` renders the entry under a header with the model, the status and
+6. `main.ts` renders the entry under a header with the model, the status and
    the terminal switch.
 7. Slash commands, skills and settings menus belong to the harness. Typing `/`
    into an empty composer, the command button and the palette command open
-   `ui/command-drawer.js`: a dialog holding the live terminal, whose own editor
+   `ui/command-drawer.ts`: a dialog holding the live terminal, whose own editor
    receives the keys. The drawer closes when the command starts a turn, asks
    for approval or the process changes. A `/command` sent from the composer is
    typed into the harness as text; `/clear`, `/new` and `/reset` also reset
@@ -186,7 +186,7 @@ the last screen, the last transcript read and the optimistic receipts.
 ## The Files panel handoff
 
 The companion layout's Files panel is the separate `files-plus` mod. It and
-the chat talk through two shared keys owned by `chat/files.js`. The layout's
+the chat talk through two shared keys owned by `chat/files.ts`. The layout's
 chat (not a dialog or the toggle) publishes the conversation it shows as
 `agent-chat.chat`, and clears it when the chat hides or closes. The panel's @
 button posts `agent-chat.mention` with an absolute path. The chat inserts it
@@ -196,11 +196,11 @@ five seconds.
 
 ## Embedded Python
 
-tsdown bundles two standalone Python programs as text in `main.js`:
+tsdown bundles two standalone Python programs as text in `main.ts`:
 
 - `agents/session_extractor.py` — `SESSION_EXTRACTOR_PY`, read by
   `tests/test_sessions.py`.
-- `agents/helper_cache.py` — `HELPER_PY` in `agents/python-helper.js`, read by
+- `agents/helper_cache.py` — `HELPER_PY` in `agents/python-helper.ts`, read by
   `tests/test_python_helper.py`. The action selects upload or verified execution.
 
 Both programs use only the standard library. Keep them self-contained because
@@ -214,7 +214,7 @@ the composer.
 
 Tests live flat in `src/mods/agent-chat/tests/` and are named after the module they
 cover. `native-view.mjs` fakes `gpui-kit`, `gpui-base`, and `herdr` with data
-URLs and imports the real `main.js`, so View-level behavior is testable in
+URLs and imports the real `main.ts`, so View-level behavior is testable in
 plain Node. `seed(view, target, entry)` binds a conversation for a test;
 `sync.test.mjs` drives `ConversationSync` against a scripted Python helper.
 Prefer testing parsers, `core/` and ownership invariants over render wiring.
@@ -225,9 +225,9 @@ Run both suites with `mise run test`, and validate the deployed mod with
 
 ## Adding a harness
 
-1. Add detection in `agents/agent-detect.js`.
+1. Add detection in `agents/agent-detect.ts`.
 2. Add screen controls in `controls-<harness>.js` and wire them from
-   `screen/model-picker.js` / `screen/terminal-request.js`.
+   `screen/model-picker.ts` / `screen/terminal-request.ts`.
 3. If the harness has a transcript, extend `agents/session_extractor.py` and its
    Python test.
 4. Cover the new screen shapes with a `tests/*.test.mjs` fixture.

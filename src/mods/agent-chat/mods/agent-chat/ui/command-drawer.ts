@@ -1,7 +1,10 @@
+import type { Context } from "gpui-kit";
+import type { Theme } from "../ui.ts";
+import { isTerminal } from "../core/target.ts";
 import { checking, closeOverlay, hc, openOverlay, run, terminals } from "herdr";
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { actionButton, icon, programIcon } from "../ui.js";
+import { actionButton, icon, programIcon } from "../ui.ts";
 import { RADIUS, TEXT } from "../../../../../shared/look.ts";
 
 // Slash commands, skills, model and settings menus belong to the harness: each
@@ -14,7 +17,7 @@ const WATCH_MS = 150;
 const PLAIN_KEY = /^[a-z0-9/.-]$/;
 
 /** The keys.json name for typing `ch` into a terminal, or null. */
-export function keyFor(ch) {
+export function keyFor(ch: string) {
   if (ch === " ") return "space";
   return PLAIN_KEY.test(ch) ? ch : null;
 }
@@ -23,7 +26,7 @@ export function keyFor(ch) {
  * Opens the harness editor for `address` over the chat. `width` keeps the
  * terminal's columns, so the harness does not reflow its transcript.
  */
-export function openCommandDrawer({ address, width, typed = "" }) {
+export function openCommandDrawer({ address, width, typed = "" }: { address: string; width?: number | undefined; typed?: string }) {
   return openOverlay({
     kind: "dialog",
     width: width ? Math.round(width) : 0.8,
@@ -50,7 +53,12 @@ export function openCommandDrawer({ address, width, typed = "" }) {
  * command starts a turn or asks for approval, where the chat takes over.
  */
 export class DrawerBar {
-  constructor(p, cx) {
+  closed = false;
+  address: string;
+  overlay: string;
+  identity: string | null;
+  startStatus: string | null;
+  constructor(p: { terminal: string; overlay: string; typed: string }, cx: Context) {
     this.address = p.terminal;
     this.overlay = p.overlay;
     const term = this.term();
@@ -59,16 +67,20 @@ export class DrawerBar {
     if (checking() || !term) return;
     // Herdr-core writes these: the dialog's own input channel attaches some
     // time after its view, and terminal.send_key drops keys until then.
-    const keys = [...String(p.typed ?? "")].map(keyFor).filter(Boolean);
+    const keys = [...String(p.typed ?? "")].map(keyFor).filter((k) => k !== null);
     if (keys.length) cx.spawn(() => hc(["keys", this.address, ...keys]));
     this.watch(cx);
   }
 
   term() {
-    return terminals().find((t) => t.address === this.address) ?? null;
+    return (
+      terminals()
+        .filter(isTerminal)
+        .find((t) => t.address === this.address) ?? null
+    );
   }
 
-  watch(cx) {
+  watch(cx: Context) {
     cx.timer.after(WATCH_MS, (cx) => {
       if (this.closed) return;
       const term = this.term();
@@ -87,7 +99,7 @@ export class DrawerBar {
     run("agent-chat.focus", {});
   }
 
-  render(t) {
+  render(t: Theme) {
     const term = this.term();
     return h_flex()
       .id("agent-chat-drawer-bar")

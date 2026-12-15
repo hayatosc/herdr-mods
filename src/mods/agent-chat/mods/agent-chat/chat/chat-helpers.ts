@@ -36,7 +36,7 @@ export const STATUS_LABEL: Record<string, string> = {
   idle: "Idle",
 };
 
-export function hasAnswerField(prompt: { approvalKind?: string | null } | null | undefined) {
+export function hasAnswerField(prompt: { approvalKind?: string | null | undefined } | null | undefined) {
   return prompt?.approvalKind === "codex-answer" || prompt?.approvalKind === "pi-answer";
 }
 

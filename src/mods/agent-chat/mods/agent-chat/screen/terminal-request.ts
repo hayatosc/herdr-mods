@@ -59,7 +59,7 @@ function nativeKey(label: string) {
   return /^(?:[a-z0-9]|f(?:[1-9]|1[0-9]|2[0-4])|enter|tab|escape)$/.test(key) ? key : null;
 }
 
-export function requestIdentity(prompt: Prompt) {
+export function requestIdentity(prompt: Prompt | null | undefined) {
   if (!prompt?.approvalKind || !prompt.approvalLines?.some((line) => line.trim())) return null;
   const lines = prompt.approvalLines.map((line, i) =>
     i === 0 && ["codex-question", "codex-answer"].includes(prompt.approvalKind ?? "")
@@ -72,7 +72,10 @@ export function requestIdentity(prompt: Prompt) {
 // Codex's PTY exposes the current page instead of a request ID. Its prompt
 // text and page survive option selection, countdown and footer changes.
 // Keep unseen sibling pages only when the process and turn are identified.
-export function questionDraftScope(target: { app?: string; processId?: string | number | null; turn?: number | null }, prompt: Prompt) {
+export function questionDraftScope(
+  target: { app?: string; processId?: string | number | null; turn?: number | null } | null,
+  prompt: Prompt | null,
+) {
   if (
     target &&
     (prompt?.approvalKind === "pi-answer" ||
@@ -80,7 +83,7 @@ export function questionDraftScope(target: { app?: string; processId?: string | 
   ) {
     return { key: JSON.stringify([target.app, target.processId, target.turn, requestIdentity(prompt)]), page: 1, group: null };
   }
-  if (!target || !["codex-answer", "codex-question"].includes(prompt?.approvalKind ?? "")) return null;
+  if (!target || !prompt || !["codex-answer", "codex-question"].includes(prompt?.approvalKind ?? "")) return null;
   const lines = prompt.approvalLines;
   const header = lines?.[0]?.trim().match(/^Question (\d+)\/(\d+)\b/);
   if (!header) return null;

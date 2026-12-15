@@ -31,7 +31,7 @@ const Chat = await loadNativeView(`
   export const closeOverlay = id => globalThis.fixture?.closed?.push(id);
   export const hc = args => globalThis.fixture.hc(args), exec = async () => ({ code: 1, stdout: "", stderr: "no exec" });
 `);
-const { DrawerBar } = await import("../mods/agent-chat/ui/command-drawer.js");
+const { DrawerBar } = await import("../mods/agent-chat/ui/command-drawer.ts");
 
 const memory = () => {
   const items = new Map();

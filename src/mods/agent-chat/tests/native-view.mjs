@@ -25,7 +25,7 @@ export async function loadNativeView(host) {
     }
   `),
   );
-  return (await import("../mods/agent-chat/main.js")).default;
+  return (await import("../mods/agent-chat/main.ts")).default;
 }
 
 /** Binds `target` to a conversation in `view` and gives it `entry` as its current state. */

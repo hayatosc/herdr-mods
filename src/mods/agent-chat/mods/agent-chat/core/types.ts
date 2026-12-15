@@ -8,7 +8,7 @@ export type Storage = {
 };
 export type Step = { label: string; status: string };
 export type Output = { status: string; text?: string; ref?: string; length?: number };
-export type Page = { offset: number; length: number; size: number; text: string };
+export type Page = { ref: string; offset: number; length: number; size: number; text: string };
 export type Activity = {
   kind: string;
   title: string;
@@ -23,6 +23,7 @@ export type Block =
   | { kind: "activities"; items: Activity[] }
   | { kind: "plan"; steps: Step[] };
 export type Message = {
+  model?: string;
   id: string;
   role: string;
   text?: string;
