@@ -66,7 +66,7 @@ Icons are full-color `image()` SVGs from [Material Icon
 Theme](https://github.com/material-extensions/vscode-material-icon-theme)
 (MIT, `mods/files-plus/material/LICENSE`). They are not in the repository:
 `mise run deploy` runs `scripts/material-icons.py`, which writes them into
-the Git-ignored `material/` (see "Update the icons"). `icons.js` matches file names
+the Git-ignored `material/` (see "Update the icons"). `icons.ts` matches file names
 first, then the longest extension (`test.ts` before `ts`), and swaps light
 variants on light themes. The action icons are from Lucide (ISC).
 
@@ -79,16 +79,16 @@ absolute path and a time). See `src/mods/agent-chat/ARCHITECTURE.md`.
 
 `previewKind` (`preview.js`) chooses the view by extension. The code view is
 Herdr's `Editor`, which highlights with syntect's default syntaxes: it has no
-TypeScript, TOML, Kotlin or Dockerfile, so `languages.js` maps those to the
+TypeScript, TOML, Kotlin or Dockerfile, so `languages.ts` maps those to the
 closest syntax it has (TOML to YAML, Kotlin to Java, ...).
 
 That mapping is only a stand-in, and two gaps can't be mapped away:
 syntect's JavaScript has no TypeScript or JSX and colors the rest of the file
 wrongly after either, and no `syntax` key colors HTML or XML tag and attribute
 names. A mod can't add syntaxes to Herdr, so for those files (`wantsBat` in
-`languages.js`) the panel runs [bat](https://github.com/sharkdp/bat), whose
+`languages.ts`) the panel runs [bat](https://github.com/sharkdp/bat), whose
 syntect build carries the missing syntaxes, on the machine that holds the
-file. `BAT_SH` (`bat.js`) looks for bat on `PATH`, where mise, cargo, Nix and
+file. `BAT_SH` (`bat.ts`) looks for bat on `PATH`, where mise, cargo, Nix and
 Homebrew install it, then asks a login shell, since Herdr runs commands
 without the person's shell setup. bat's `base16` theme writes the 16 terminal
 colors; `parseAnsi` turns them into `theme()` keys, and the rows are drawn in

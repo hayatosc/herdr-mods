@@ -51,7 +51,7 @@ import { checksSummary, commitRange, templateArgv } from "./parse.js";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.ts";
 import { ago, contentRows } from "./content.ts";
 import { Repo } from "./git.js";
-import { iconFor } from "./icons.js";
+import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 
 const ASSET = "mods/review";

@@ -5,7 +5,7 @@
 // knows (js, py, rs, go, c, cpp, cs, java, php, rb, lua, sh, sql, html, css,
 // xml, yaml, json, md, tex, hs, ml, clj, erl, scala, pl, r, m, bat, diff, d,
 // pas, tcl, dot, lisp, groovy, rst, properties, makefile, ...) pass through.
-const EXTENSIONS = {
+const EXTENSIONS: Record<string, string> = {
   ts: "js",
   tsx: "js",
   mts: "js",
@@ -210,7 +210,7 @@ const EXTENSIONS = {
   tsv: "txt",
 };
 
-const NAMES = {
+const NAMES: Record<string, string> = {
   dockerfile: "sh",
   containerfile: "sh",
   makefile: "makefile",
@@ -264,7 +264,7 @@ const NAMES = {
 const BAT_TOO = new Set(["js", "html", "htm", "xml"]);
 
 /** Whether bat should color this file: Herdr's syntax for it is a stand-in or wrong. */
-export function wantsBat(name) {
+export function wantsBat(name: string): boolean {
   const lower = name.slice(name.lastIndexOf("/") + 1).toLowerCase();
   const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".") + 1) : "";
   const language = languageFor(name);
@@ -273,12 +273,12 @@ export function wantsBat(name) {
 }
 
 /** The syntect token for a file name: its mapped or own extension, or "txt". */
-export function languageFor(name) {
+export function languageFor(name: string): string {
   const lower = name.slice(name.lastIndexOf("/") + 1).toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(NAMES, lower)) return NAMES[lower];
+  if (Object.prototype.hasOwnProperty.call(NAMES, lower)) return NAMES[lower] ?? "txt";
   if (/^\.env(\.|$)/.test(lower)) return "properties";
   if (/^(dockerfile|containerfile)\./.test(lower)) return "sh";
   const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".") + 1) : "";
   if (!ext) return "txt";
-  return Object.prototype.hasOwnProperty.call(EXTENSIONS, ext) ? EXTENSIONS[ext] : ext;
+  return Object.prototype.hasOwnProperty.call(EXTENSIONS, ext) ? (EXTENSIONS[ext] ?? ext) : ext;
 }

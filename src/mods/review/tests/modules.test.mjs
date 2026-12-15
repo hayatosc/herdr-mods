@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { iconFor } from "../mods/review/icons.js";
+import { iconFor } from "../mods/review/icons.ts";
 import { wrapPoints } from "../mods/review/diff.js";
 import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.js";
 import { checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv } from "../mods/review/parse.js";

@@ -218,7 +218,7 @@ palette:
 - `tree.ts`: the file tree and fuzzy scores.
 - `highlight.js`: the line highlighter.
 - `parse.js`: git/gh output parsers, commit ranges and editor templates.
-- `icons.js`, `material-icons.js` and `material/`: the same Material Icon
+- `icons.ts`, `material-icons.js` and `material/`: the same Material Icon
   Theme subset as Files Plus (MIT, `material/LICENSE`). `material/` is not in
   the repository: `scripts/material-icons.py` writes it into both mods at
   deploy time (see the Files Plus recipe).

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { FETCH_SH, decodeBase64, fitSize, imageInfo, parseFetch, previewKind, svgInfo } from "../mods/files-plus/preview.js";
 import { inspectHint } from "../mods/files-plus/inspect.ts";
 const INSPECT_PY = readFileSync(new URL("../mods/files-plus/file_preview.py", import.meta.url), "utf8");
-import { languageFor } from "../mods/files-plus/languages.js";
+import { languageFor } from "../mods/files-plus/languages.ts";
 
 const FIXTURES = String.raw`
 import gzip, io, json, sqlite3, struct, sys, tarfile, wave, zipfile, zlib

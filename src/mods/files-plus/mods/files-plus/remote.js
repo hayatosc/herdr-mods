@@ -2,7 +2,7 @@
 import { exec, settings, window } from "herdr";
 import { FETCH_SH, fetchPowerShell, hashKey, parseFetch } from "./preview.js";
 import INSPECT_PY from "./file_preview.py";
-import { BAT_ARGS, BAT_SH } from "./bat.js";
+import { BAT_ARGS, BAT_SH } from "./bat.ts";
 
 const nativeWindows = (on) => !on && window()?.platform === "windows" && !settings()?.wsl;
 

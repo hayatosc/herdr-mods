@@ -22,10 +22,10 @@ import {
 import * as fs from "fs/promises";
 import { LIST_SH, PER_FOLDER, folderMarks, parseListing, parentOf, sortEntries } from "./listing.ts";
 import { paneFolder } from "../../../../shared/pane.ts";
-import { iconFor } from "./icons.js";
+import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
-import { languageFor, wantsBat } from "./languages.js";
-import { longestLine, parseAnsi } from "./bat.js";
+import { languageFor, wantsBat } from "./languages.ts";
+import { longestLine, parseAnsi } from "./bat.ts";
 import { decodeBase64, extensionOf, fitSize, formatBytes, hashKey, imageInfo, previewKind, svgInfo } from "./preview.js";
 import { fetchImage, highlightFile, inspectFile, readHead } from "./remote.js";
 

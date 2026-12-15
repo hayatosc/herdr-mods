@@ -4,8 +4,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BAT_SH, longestLine, parseAnsi } from "../mods/files-plus/bat.js";
-import { wantsBat } from "../mods/files-plus/languages.js";
+import { BAT_SH, longestLine, parseAnsi } from "../mods/files-plus/bat.ts";
+import { wantsBat } from "../mods/files-plus/languages.ts";
 
 const E = "\x1b[";
 

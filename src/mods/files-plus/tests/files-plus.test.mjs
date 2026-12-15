@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LIST_SH, folderMarks, parseListing, parentOf, sortEntries } from "../mods/files-plus/listing.ts";
-import { iconFor } from "../mods/files-plus/icons.js";
+import { iconFor } from "../mods/files-plus/icons.ts";
 
 const MOD = new URL("../mods/files-plus/", import.meta.url).pathname;
 
