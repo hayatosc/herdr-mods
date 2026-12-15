@@ -26,8 +26,8 @@ import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 import { languageFor, wantsBat } from "./languages.ts";
 import { longestLine, parseAnsi } from "./bat.ts";
-import { decodeBase64, extensionOf, fitSize, formatBytes, hashKey, imageInfo, previewKind, svgInfo } from "./preview.js";
-import { fetchImage, highlightFile, inspectFile, readHead } from "./remote.js";
+import { decodeBase64, extensionOf, fitSize, formatBytes, hashKey, imageInfo, previewKind, svgInfo } from "./preview.ts";
+import { fetchImage, highlightFile, inspectFile, readHead } from "./remote.ts";
 
 // Optional handoff to the Agent Chat mod, which owns these keys (agent-chat chat/files.js).
 const CHAT_KEY = "agent-chat.chat";

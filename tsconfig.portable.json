@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "include": ["src/shared", "src/mods/*/mods/**/*.ts"],
-  "exclude": ["**/node_modules", "src/**/gpui-kit.d.ts", "src/mods/*/mods/*/main.ts"]
+  "exclude": ["**/node_modules", "src/**/gpui-kit.d.ts", "src/mods/*/mods/*/main.ts", "src/mods/files-plus/mods/files-plus/remote.ts"]
 }

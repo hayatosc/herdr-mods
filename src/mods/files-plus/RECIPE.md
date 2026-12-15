@@ -76,7 +76,7 @@ absolute path and a time). See `src/mods/agent-chat/ARCHITECTURE.md`.
 
 ## Previews
 
-`previewKind` (`preview.js`) chooses the view by extension. The code view is
+`previewKind` (`preview.ts`) chooses the view by extension. The code view is
 Herdr's `Editor`, which highlights with syntect's default syntaxes: it has no
 TypeScript, TOML, Kotlin or Dockerfile, so `languages.ts` maps those to the
 closest syntax it has (TOML to YAML, Kotlin to Java, ...).

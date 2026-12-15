@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FETCH_SH, decodeBase64, fitSize, imageInfo, parseFetch, previewKind, svgInfo } from "../mods/files-plus/preview.js";
+import { FETCH_SH, decodeBase64, fitSize, imageInfo, parseFetch, previewKind, svgInfo } from "../mods/files-plus/preview.ts";
 import { inspectHint } from "../mods/files-plus/inspect.ts";
 const INSPECT_PY = readFileSync(new URL("../mods/files-plus/file_preview.py", import.meta.url), "utf8");
 import { languageFor } from "../mods/files-plus/languages.ts";
