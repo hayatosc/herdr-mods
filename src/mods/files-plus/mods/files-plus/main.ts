@@ -1,15 +1,17 @@
 // A lazy file browser for the focused pane's folder, with a read-only preview beside the tree.
 // Started from Herdr's shipped `files` mod.
+import type { Machine, Visit, Watch } from "../../../../shared/repository.ts";
+import { repoStatus, palette } from "../../../../shared/repository.ts";
+import { under, listFolders } from "./directory.ts";
+import type { Context, Size, Color } from "gpui-kit";
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, Scrollbar, v_virtual_list } from "gpui-base";
 import {
   spaces,
   panes,
   focused,
-  exec,
   readTextFile,
   watchFolder,
-  theme,
   settings,
   window,
   props,
@@ -20,7 +22,7 @@ import {
   checking,
 } from "herdr";
 import * as fs from "fs/promises";
-import { LIST_SH, PER_FOLDER, folderMarks, parseListing, parentOf, sortEntries } from "./listing.ts";
+import { PER_FOLDER, folderMarks, parentOf, sortEntries } from "./listing.ts";
 import { paneFolder } from "../../../../shared/pane.ts";
 import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
@@ -37,77 +39,16 @@ const PANE_FOLDERS = "pane.folders";
 const HIDE_KEY = "files-plus.hideIgnored";
 const ASSET = "mods/files-plus";
 
-// The panels share data in one VM, but their host tasks belong to separate copies.
-// Same key and arguments as the shipped Files and Changes panels, so the three share one scan.
-const scans = (globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map());
-
-async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
-  const repo = JSON.stringify([on, root]),
-    now = Date.now();
-  for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
-  }
-  while (current()) {
-    let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task.is_done();
-    const reusable =
-      scan?.status?.code === 0 && Date.now() < scan.pollAt && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
-      if (!allowInactive && window()?.active === false) return null;
-      const next = {};
-      next.task = cx.spawn(async (cx) => {
-        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
-        if (!allowInactive && window()?.active === false) return;
-        next.started = Date.now();
-        try {
-          next.status = await exec(
-            "git",
-            [
-              "--no-optional-locks",
-              "-c",
-              "core.fsmonitor=false",
-              "status",
-              "--porcelain=v1",
-              "-z",
-              "--no-renames",
-              "--untracked-files=all",
-            ],
-            { cwd: root, on },
-          );
-        } catch (error) {
-          next.error = error;
-        } finally {
-          const finished = Date.now(),
-            duration = finished - next.started;
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          next.watchAt = finished + delay;
-          next.pollAt = finished + Math.max(10000, delay);
-          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
-        }
-      });
-      scans.set(repo, next);
-      scan = next;
-    }
-    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
-    if (!current()) return null;
-    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
-    return scan;
-  }
-  return null;
-}
-
 function location() {
   const space = spaces().find((s) => s.active),
     f = focused();
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
   const shown = pane?.mod ? paneFolder(shared(PANE_FOLDERS), pane.pane) : null;
   if (shown?.cwd) return { cwd: shown.cwd, on: shown.on ?? null, space: space?.id };
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : (space?.machine ?? null);
+  const on = f?.pane === null ? (f.terminal?.includes("/") ? (f.terminal.split("/")[0] ?? null) : null) : (space?.machine ?? null);
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }
 const key = () => JSON.stringify(location());
-const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
 const TEXT_LIMIT = 400000;
 const HEAD_BYTES = 512 * 1024;
 const LONG_LINE = 2000;
@@ -117,73 +58,76 @@ const CACHE_DAYS = 1;
 const TOTAL = 5000;
 const SPLIT_ROW_MIN = 640;
 
-async function windowsDirectory(path, on) {
-  // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
-  // Links keep directory attributes even when dangling; check their target.
-  // Other reparse points (OneDrive's folders) have no LinkType and are folders.
-  // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-  const r = await exec(
-    "powershell",
-    [
-      "-NoProfile",
-      "-Command",
-      "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" +
-        path.replace(/['‘’‚‛]/g, "$&$&") +
-        "'",
-    ],
-    { on },
-  );
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-  const result = JSON.parse(r.stdout || "[]");
-  return Array.isArray(result) ? result : [result];
+type Chat = { address: string; on: Machine };
+function chatTarget(): Chat | null {
+  const chat: unknown = shared(CHAT_KEY);
+  if (
+    !chat ||
+    typeof chat !== "object" ||
+    !("address" in chat) ||
+    typeof chat.address !== "string" ||
+    !terminals().some((t) => t.address === chat.address)
+  )
+    return null;
+  return { address: chat.address, on: "on" in chat && typeof chat.on === "string" ? chat.on : null };
 }
-
-async function windowsListing(root, rels, on) {
-  const folders = new Map(),
-    missing = [];
-  for (const rel of rels) {
-    try {
-      folders.set(rel, await windowsDirectory(rel ? under(root, rel) : root, on));
-    } catch (e) {
-      if (!rel) throw e;
-      missing.push(rel);
-    }
-  }
-  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: root, on }).catch(() => null);
-  return { top: top?.code === 0 ? top.stdout.trim() : null, folders, missing, ignored: [] };
+type FolderVisit = Visit & { cwd: string };
+type Listing = Awaited<ReturnType<typeof listFolders>>;
+type Palette = ReturnType<typeof palette>;
+type CachedImage = Awaited<ReturnType<Files["cacheImage"]>>;
+type Preview = {
+  path: string;
+  kind: ReturnType<typeof previewKind>["kind"];
+  view: "source" | "rendered";
+  hint?: string;
+  source: boolean;
+  image?: CachedImage;
+  markdown?: string;
+  bat?: string | null;
+  plain?: boolean;
+  text?: string;
+  truncated?: boolean;
+};
+function preferences() {
+  const { zoom, font_size, font_family } = settings();
+  return {
+    zoom: typeof zoom === "number" && zoom > 0 ? zoom : 1,
+    font_size: typeof font_size === "number" ? font_size : 13,
+    font_family: typeof font_family === "string" ? font_family : "JetBrains Mono",
+  };
 }
-
-/** Lists `rels` (folders relative to `root`, "" for the root) in one process. */
-async function listFolders(root, rels, on) {
-  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsListing(root, rels, on);
-  let r;
-  try {
-    r = await exec("sh", ["-c", LIST_SH, "files", root, ...rels], { on });
-  } catch (e) {
-    if (on && String(e).includes("cannot start sh: program not found")) return windowsListing(root, rels, on);
-    throw e;
-  }
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-  const listing = parseListing(r.stdout, rels);
-  if (listing.missing.includes("")) throw new Error("Cannot list this folder");
-  return listing;
-}
-
-function chatTarget() {
-  const chat = shared(CHAT_KEY);
-  if (!chat?.address || !terminals().some((t) => t.address === chat.address)) return null;
-  return chat;
-}
+type Font = ReturnType<typeof preferences>;
 
 export default class Files extends View {
-  init(_props, cx) {
-    this.saved = new Map();
-    this.entries = new Map();
-    this.folders = new Set();
-    this.pending = new Set();
-    this.marks = {};
-    this.inside = {};
-    this.ignored = new Set();
+  saved = new Map<string, { folders: Set<string>; file: string | null }>();
+  entries: Listing["folders"] = new Map();
+  folders = new Set<string>();
+  pending = new Set<string>();
+  marks: Record<string, string> = {};
+  inside: Record<string, string> = {};
+  ignored = new Set<string>();
+  hideIgnored = false;
+  size: Size | null = null;
+  hovered: string | null = null;
+  copied: { path: string } | null = null;
+  box: Size | null = null;
+  instance = "";
+  windowActive?: boolean;
+  context?: FolderVisit;
+  root = "";
+  on: Machine = null;
+  top: string | null = null;
+  file: string | null = null;
+  error: string | null = null;
+  limited = false;
+  loading = false;
+  previewing: Preview | null = null;
+  fileError: string | null = null;
+  code: EditorState | null = null;
+  lines: ReturnType<typeof parseAnsi>["lines"] | null = null;
+  longest = 0;
+  codeWidth?: number;
+  init(_props: unknown, cx: Context) {
     this.hideIgnored = localStorage.getItem(HIDE_KEY) === "1";
     this.size = null;
     this.hovered = null;
@@ -196,7 +140,7 @@ export default class Files extends View {
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
   }
 
-  refreshIfDue(cx) {
+  refreshIfDue(cx: Context) {
     const active = window()?.active !== false,
       context = this.context;
     const refocused = active && this.windowActive === false;
@@ -208,10 +152,10 @@ export default class Files extends View {
     if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
   }
 
-  watch(root, context, cx) {
+  watch(root: string, context: FolderVisit, cx: Context) {
     if (context.on || context.watch?.root === root) return;
     context.watch?.pending?.cancel();
-    const watch = { root };
+    const watch: Watch = { root };
     context.watch = watch;
     cx.spawn(async (cx) => {
       try {
@@ -229,12 +173,12 @@ export default class Files extends View {
     });
   }
 
-  current(context) {
-    return this.context === context && key() === context.key;
+  current(context: FolderVisit | undefined) {
+    return !!context && this.context === context && key() === context.key;
   }
 
   /** Applies a listing of `rels`, keeping folders listed elsewhere (a concurrent expand). */
-  apply(listing, rels) {
+  apply(listing: Listing, rels: string[]) {
     for (const rel of listing.missing) {
       for (const folder of [...this.folders])
         if (folder === rel || folder.startsWith(rel + "/")) {
@@ -253,7 +197,7 @@ export default class Files extends View {
     }
   }
 
-  refresh(cx) {
+  refresh(cx: Context) {
     const { cwd, on } = location(),
       next = key();
     const visiting = next !== this.context?.key;
@@ -263,8 +207,8 @@ export default class Files extends View {
         this.context.watch?.pending?.cancel();
       }
       const saved = this.saved.get(next);
-      this.context = { key: next, cwd, on, dirtyAt: 0 };
-      this.root = cwd;
+      this.context = { key: next, cwd: cwd ?? "", on, dirtyAt: 0, watchAt: 0, pollAt: 0, catchUp: false };
+      this.root = cwd ?? "";
       this.on = on;
       this.entries = new Map();
       this.folders = new Set(saved?.folders);
@@ -280,6 +224,7 @@ export default class Files extends View {
       if (saved?.file) this.show(saved.file, cx);
     }
     const context = this.context;
+    if (!context) return;
     const now = Date.now();
     if (!cwd) {
       context.catchUp = false;
@@ -308,7 +253,7 @@ export default class Files extends View {
         if (!this.current(context)) return;
         this.apply(listing, rels);
         this.top = listing.top;
-        const marks = {};
+        const marks: Record<string, string> = {};
         let covered = dirtyAtListing;
         if (listing.top) {
           const root = listing.top;
@@ -343,7 +288,7 @@ export default class Files extends View {
     });
   }
 
-  toggle(path, cx) {
+  toggle(path: string, cx: Context) {
     if (this.folders.has(path)) {
       for (const folder of [...this.folders])
         if (folder === path || folder.startsWith(path + "/")) {
@@ -354,6 +299,7 @@ export default class Files extends View {
       this.folders.add(path);
       if (!this.entries.has(path) && !this.pending.has(path)) {
         const context = this.context;
+        if (!context) return;
         this.pending.add(path);
         cx.spawn(async (cx) => {
           try {
@@ -391,7 +337,7 @@ export default class Files extends View {
   }
 
   /** Writes image bytes under the app home and returns what image() and the layout need. */
-  async cacheImage(bytes, ext, key, vector) {
+  async cacheImage(bytes: Uint8Array, ext: string, key: string, vector: boolean) {
     const dir = `${appHome()}/${CACHE}`;
     const name = `${Date.now()}-${this.instance}-${hashKey(key)}.${ext}`;
     await fs.mkdir(dir, { recursive: true });
@@ -405,7 +351,7 @@ export default class Files extends View {
     };
   }
 
-  show(path, cx) {
+  show(path: string | null, cx?: Context) {
     this.code?.release();
     this.code = null;
     this.lines = null;
@@ -413,8 +359,8 @@ export default class Files extends View {
     this.fileError = null;
     this.dropImage();
     const how = path ? previewKind(path) : null;
-    this.previewing = how && { path, ...how, view: how.kind === "html" ? "source" : "rendered" };
-    if (!path || !cx) return;
+    this.previewing = how && path ? { path, ...how, view: how.kind === "html" ? "source" : "rendered" } : null;
+    if (!path || !cx || !this.previewing || !this.context) return;
     const preview = this.previewing,
       context = this.context,
       on = this.on,
@@ -426,14 +372,14 @@ export default class Files extends View {
         else if (preview.kind === "rich") await this.loadRich(preview, abs, on, live);
         else await this.loadText(preview, abs, on, live);
       } catch (e) {
-        if (live()) this.fileError = String(e?.message ?? e).replace(/^Error: /, "");
+        if (live()) this.fileError = String(e instanceof Error ? e.message : e).replace(/^Error: /, "");
       } finally {
         cx.notify();
       }
     });
   }
 
-  async loadText(preview, abs, on, live) {
+  async loadText(preview: Preview, abs: string, on: Machine, live: () => boolean) {
     let text,
       truncated = false;
     try {
@@ -465,22 +411,22 @@ export default class Files extends View {
     if (preview.kind === "text" || preview.view === "source") this.makeCode(preview);
   }
 
-  async loadColors(preview, abs, on) {
+  async loadColors(preview: Preview, abs: string, on: Machine) {
     if (wantsBat(preview.path)) preview.bat = await highlightFile(abs, on, preview.truncated ? HEAD_BYTES : 1 << 20);
   }
 
-  async loadImage(preview, abs, on, live) {
+  async loadImage(preview: Preview, abs: string, on: Machine, live: () => boolean) {
     const fetched = await fetchImage(abs, on);
     if (!live()) return;
-    if (fetched.tooLarge) throw new Error(`Image too large to preview (${formatBytes(fetched.size)})`);
+    if ("tooLarge" in fetched) throw new Error(`Image too large to preview (${formatBytes(fetched.size)})`);
     const bytes = decodeBase64(fetched.base64);
     const image = await this.cacheImage(bytes, extensionOf(preview.path), `${on}\0${abs}\0${fetched.stamp}`, preview.kind === "svg");
     if (live()) preview.image = image;
     else fs.unlink(image.file).catch(() => {});
   }
 
-  async loadRich(preview, abs, on, live) {
-    const result = await inspectFile(abs, preview.hint, on);
+  async loadRich(preview: Preview, abs: string, on: Machine, live: () => boolean) {
+    const result = await inspectFile(abs, preview.hint ?? "auto", on);
     if (!live()) return;
     preview.markdown = result.markdown ?? "";
     if (result.image?.base64) {
@@ -495,9 +441,10 @@ export default class Files extends View {
     }
   }
 
-  makeCode(preview) {
-    const t = theme(),
-      parsed = preview.bat && parseAnsi(preview.bat);
+  makeCode(preview: Preview) {
+    const t = palette(),
+      parsed = preview.bat ? parseAnsi(preview.bat) : null;
+    if (preview.text == null) return;
     this.code?.release();
     this.code = null;
     this.lines = null;
@@ -522,7 +469,7 @@ export default class Files extends View {
     });
   }
 
-  toggleSource(cx) {
+  toggleSource(cx: Context) {
     const preview = this.previewing;
     if (!preview?.source) return;
     preview.view = preview.view === "source" ? "rendered" : "source";
@@ -552,7 +499,7 @@ export default class Files extends View {
     cx.notify();
   }
 
-  togglePlain(cx) {
+  togglePlain(cx: Context) {
     const preview = this.previewing;
     if (!preview || preview.text === undefined) return;
     preview.plain = !preview.plain;
@@ -560,13 +507,13 @@ export default class Files extends View {
     cx.notify();
   }
 
-  codeLines(t, font) {
+  codeLines(t: Palette, font: Font) {
     const size = font.font_size || 13,
       height = Math.ceil(size * 1.6),
       char = size * 0.62;
-    const lines = this.lines,
+    const lines = this.lines ?? [],
       gutter = Math.ceil(String(lines.length).length * char) + 2;
-    const row = (i) =>
+    const row = (i: number) =>
       h_flex()
         .h(height)
         .flex_none()
@@ -584,11 +531,11 @@ export default class Files extends View {
           h_flex()
             .flex_none()
             .children(
-              lines[i].map(([color, text]) =>
+              (lines[i] ?? []).map(([color, text]) =>
                 div()
                   .flex_none()
                   .whitespace_nowrap()
-                  .text_color(t[color] ?? t.foreground)
+                  .text_color(color ? t[color] : t.foreground)
                   .child(text),
               ),
             ),
@@ -619,7 +566,7 @@ export default class Files extends View {
       .font_family(font.font_family ?? "JetBrains Mono")
       .text_size(size)
       .on_size_change((size, cx) => {
-        const w = size.width / (settings().zoom || 1);
+        const w = size.width / preferences().zoom;
         if (w !== this.codeWidth) {
           this.codeWidth = w;
           cx.notify();
@@ -638,7 +585,7 @@ export default class Files extends View {
       );
   }
 
-  copyPath(path, cx) {
+  copyPath(path: string, cx: Context) {
     cx.write_to_clipboard(path ? under(this.root, path) : this.root);
     const copied = (this.copied = { path });
     cx.timer.after(1200, (cx) => {
@@ -650,7 +597,7 @@ export default class Files extends View {
     cx.notify();
   }
 
-  mention(path, chat) {
+  mention(path: string, chat: Chat) {
     setShared(MENTION_KEY, {
       id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       at: Date.now(),
@@ -661,9 +608,9 @@ export default class Files extends View {
   }
 
   /** Icon buttons for a file or folder: add it to the chat draft, copy its path. */
-  actions(path, t, chat, idPrefix) {
+  actions(path: string, t: Palette, chat: Chat | null, idPrefix: string) {
     const copied = this.copied?.path === path;
-    const button = (id, tip, glyph, color, onClick) =>
+    const button = (id: string, tip: string, glyph: string, color: Color, onClick: (cx: Context) => void) =>
       div()
         .id(`${idPrefix}-${id}-${path}`)
         .size(22)
@@ -684,7 +631,9 @@ export default class Files extends View {
     return h_flex()
       .gap(2)
       .flex_none()
-      .when(Boolean(chat), (el) => el.child(button("mention", "Add to chat draft", "at-sign", t.accent, () => this.mention(path, chat))))
+      .when(Boolean(chat), (el) =>
+        el.child(button("mention", "Add to chat draft", "at-sign", t.accent, () => chat && this.mention(path, chat))),
+      )
       .child(
         button("copy", copied ? "Copied" : "Copy path", copied ? "check" : "copy", copied ? t.foreground : t.muted, (cx) =>
           this.copyPath(path, cx),
@@ -692,7 +641,7 @@ export default class Files extends View {
       );
   }
 
-  rows(prefix, depth, out, t, chat) {
+  rows(prefix: string, depth: number, out: ReturnType<typeof div>[], t: Palette, chat: Chat | null) {
     if (out.length >= TOTAL || depth > 40) return out;
     const dark = settings()?.dark !== false;
     for (const entry of this.entries.get(prefix) ?? []) {
@@ -701,7 +650,7 @@ export default class Files extends View {
       const ignored = this.ignored.has(path);
       if (ignored && this.hideIgnored) continue;
       const open = this.folders.has(path),
-        mark = this.marks[under(this.root, path)];
+        mark = this.marks[under(this.root, path)] ?? "";
       // An open folder lists its changes itself.
       const inside = entry.dir && !open && !mark ? this.inside[under(this.root, path)] : null;
       const selected = !entry.dir && this.file === path,
@@ -760,7 +709,12 @@ export default class Files extends View {
                 .items_center()
                 .justify_center()
                 .tooltip("Has changes inside")
-                .child(div().size(6).rounded_full().bg(changeColor(t, inside))),
+                .child(
+                  div()
+                    .size(6)
+                    .rounded_full()
+                    .bg(changeColor(t, inside ?? "")),
+                ),
             ),
           ),
       );
@@ -769,7 +723,7 @@ export default class Files extends View {
     return out;
   }
 
-  tree(t, chat) {
+  tree(t: Palette, chat: Chat | null) {
     return v_flex()
       .id("files-tree")
       .flex_1()
@@ -793,15 +747,15 @@ export default class Files extends View {
       );
   }
 
-  trackBox(size, cx) {
-    const zoom = settings()?.zoom || 1;
+  trackBox(size: Size, cx: Context) {
+    const zoom = preferences().zoom;
     const box = { width: Math.floor(size.width / zoom), height: Math.floor(size.height / zoom) };
     if (box.width === this.box?.width && box.height === this.box?.height) return;
     this.box = box;
     cx.notify();
   }
 
-  imageInfoLine(t, img) {
+  imageInfoLine(t: Palette, img: CachedImage) {
     const parts = [
       img.info?.width ? `${Math.round(img.info.width)} × ${Math.round(img.info.height)}` : null,
       img.info?.format,
@@ -818,10 +772,11 @@ export default class Files extends View {
       .child(parts.filter(Boolean).join(" · "));
   }
 
-  previewBody(t) {
+  previewBody(t: Palette) {
     const preview = this.previewing,
-      font = settings();
-    const message = (text) => div().p(12).text_color(t.dim).child(text);
+      font = preferences();
+    if (!preview) return div();
+    const message = (text: string) => div().p(12).text_color(t.dim).child(text);
     if (this.fileError) return message(this.fileError);
     if (preview.view === "source" || preview.kind === "text") {
       if (this.lines) return this.codeLines(t, font);
@@ -847,7 +802,7 @@ export default class Files extends View {
             .overflow_hidden()
             .bg(t.canvas)
             .on_size_change((size, cx) => this.trackBox(size, cx))
-            .when(Boolean(fit), (el) => el.child(image(img.src).w(fit.width).h(fit.height))),
+            .when(Boolean(fit), (el) => (fit ? el.child(image(img.src).w(fit.width).h(fit.height)) : el)),
         )
         .child(this.imageInfoLine(t, img));
     }
@@ -869,17 +824,18 @@ export default class Files extends View {
       .py(12)
       .gap(12)
       .on_size_change((size, cx) => this.trackBox(size, cx))
-      .when(Boolean(fit), (el) => el.child(image(img.src).w(fit.width).h(fit.height).flex_none().rounded(RADIUS.badge)))
+      .when(Boolean(fit), (el) => (fit && img ? el.child(image(img.src).w(fit.width).h(fit.height).flex_none().rounded(RADIUS.badge)) : el))
       .child(text.selectable(true).text_size(TEXT.body))
       .when(Boolean(preview.truncated), (el) => el.child(div().text_size(TEXT.meta).text_color(t.dim).child("… file truncated")));
   }
 
-  preview(t, chat) {
-    const name = this.file.split("/").pop(),
+  preview(t: Palette, chat: Chat | null) {
+    if (!this.file || !this.previewing) return div();
+    const name = this.file.split("/").pop() ?? this.file,
       folder = parentOf(this.file);
     const preview = this.previewing,
       source = preview?.view === "source";
-    const button = (id, tip, glyph, onClick) =>
+    const button = (id: string, tip: string, glyph: string, onClick: (cx: Context) => void) =>
       div()
         .id(id)
         .size(22)
@@ -947,13 +903,13 @@ export default class Files extends View {
       .child(this.previewBody(t));
   }
 
-  render(cx) {
+  render(cx: Context) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
-    const t = theme();
+    const t = palette();
     const bare = props()?.bare === true;
     const chat = chatTarget();
-    const zoom = settings()?.zoom || 1;
+    const zoom = preferences().zoom;
     const width = (this.size?.width ?? 0) / zoom,
       height = (this.size?.height ?? 0) / zoom;
     const row = width >= SPLIT_ROW_MIN;

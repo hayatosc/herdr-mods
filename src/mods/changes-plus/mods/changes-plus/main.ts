@@ -3,104 +3,19 @@
 import { paneFolder } from "../../../../shared/pane.ts";
 import { changes } from "./status.ts";
 import type { FileChange } from "./status.ts";
-import type { Context, Task } from "gpui-kit";
-import type { ExecResult } from "herdr";
+import type { Context } from "gpui-kit";
+import type { Machine, Visit, Watch } from "../../../../shared/repository.ts";
+import { repoStatus, palette } from "../../../../shared/repository.ts";
+
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { checking, spaces, panes, focused, exec, watchFolder, theme, window, props, run, shared, setShared } from "herdr";
+import { checking, spaces, panes, focused, exec, watchFolder, window, props, run, shared, setShared } from "herdr";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 
 // The review mod owns these keys (review main.js): the folder each review pane shows, by pane
 // id ({ [pane]: { cwd, on } }), and a request for a pane to open a file.
 const PANE_FOLDERS = "pane.folders";
 const OPEN_KEY = "review.open";
-
-// The panels share data in one VM, but their host tasks belong to separate copies.
-type Machine = string | null;
-type Scan = { task?: Task; started?: number; pollAt?: number; watchAt?: number; status?: ExecResult; error?: unknown };
-type Request = { after: number; visiting: boolean; urgent: boolean; allowInactive: boolean };
-type Watch = { root: string; pending?: ReturnType<typeof watchFolder> };
-type Visit = {
-  key: string;
-  on: Machine;
-  dirtyAt: number;
-  pollAt: number;
-  watchAt: number;
-  lastStatus?: number;
-  catchUp: boolean;
-  watch?: Watch | null;
-};
-const slot = Symbol.for("herdr.repoStatus.v2");
-const registry: typeof globalThis & { [slot]?: Map<string, Scan> } = globalThis;
-const scans = (registry[slot] ??= new Map<string, Scan>());
-
-async function repoStatus(
-  root: string,
-  on: Machine,
-  { after, visiting, urgent, allowInactive }: Request,
-  cx: Context,
-  current: () => boolean,
-) {
-  const repo = JSON.stringify([on, root]),
-    now = Date.now();
-  for (const [key, scan] of scans) {
-    if (scan.pollAt ? scan.pollAt <= now : scan.task?.is_done()) scans.delete(key);
-  }
-  while (current()) {
-    let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task?.is_done();
-    const reusable =
-      scan?.status?.code === 0 &&
-      scan.started !== undefined &&
-      scan.pollAt &&
-      scan.watchAt &&
-      Date.now() < scan.pollAt &&
-      (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!scan || (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after)))) {
-      if (!allowInactive && window()?.active === false) return null;
-      const next: Scan = {};
-      next.task = cx.spawn(async (cx) => {
-        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
-        if (!allowInactive && window()?.active === false) return;
-        next.started = Date.now();
-        try {
-          next.status = await exec(
-            "git",
-            [
-              "--no-optional-locks",
-              "-c",
-              "core.fsmonitor=false",
-              "status",
-              "--porcelain=v1",
-              "-z",
-              "--no-renames",
-              "--untracked-files=all",
-            ],
-            { cwd: root, on },
-          );
-        } catch (error) {
-          next.error = error;
-        } finally {
-          const finished = Date.now(),
-            duration = finished - next.started;
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          next.watchAt = finished + delay;
-          next.pollAt = finished + Math.max(10000, delay);
-          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
-        }
-      });
-      scans.set(repo, next);
-      scan = next;
-    }
-    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
-    while (current() && !scan.pollAt && !scan.task?.is_done()) await cx.sleep(50);
-    if (!current()) return null;
-    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
-    if (scan.started === undefined || scan.watchAt === undefined) return null;
-    return { ...scan, started: scan.started, watchAt: scan.watchAt, pollAt: scan.pollAt };
-  }
-  return null;
-}
 
 function location() {
   const space = spaces().find((s) => s.active),
@@ -115,30 +30,6 @@ const key = () => JSON.stringify(location());
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
 // the folder watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-
-function palette() {
-  const t = theme();
-  function color(name: string): `#${string}` {
-    const value = t[name];
-    if (!value?.startsWith("#")) throw new Error(`Missing theme color: ${name}`);
-    return `#${value.slice(1)}`;
-  }
-  return {
-    foreground: color("foreground"),
-    background: color("background"),
-    border: color("border"),
-    dim: color("dim"),
-    raised: color("raised"),
-    selected: color("selected"),
-    hover: color("hover"),
-    accent: color("accent"),
-    solid: color("solid"),
-    solid_foreground: color("solid_foreground"),
-    ansi1: color("ansi1"),
-    ansi2: color("ansi2"),
-    ansi4: color("ansi4"),
-  };
-}
 
 export default class Changes extends View {
   files: FileChange[] = [];

@@ -18,10 +18,25 @@ head -c "$2" -- "$1" | "$found" ${BAT_ARGS.join(" ")} --file-name "$1" -`;
 
 // base16 meanings: 8 comments, 9 numbers and attributes, 10-13 and 15 are
 // shades of the background and foreground, 14 embedded code.
-type Color = `ansi${number}` | "dim" | "muted" | null;
+type Color = `ansi${1 | 2 | 3 | 4 | 5 | 6}` | "dim" | "muted" | null;
 type Run = [Color, string];
-const EXTENDED: Record<number, Color> = { 8: "dim", 9: "ansi6", 10: "dim", 11: "dim", 12: "muted", 13: null, 14: "ansi1", 15: null };
-const color = (n: number): Color => (n >= 1 && n <= 6 ? `ansi${n}` : (EXTENDED[n] ?? null));
+const EXTENDED: Record<number, Color> = {
+  1: "ansi1",
+  2: "ansi2",
+  3: "ansi3",
+  4: "ansi4",
+  5: "ansi5",
+  6: "ansi6",
+  8: "dim",
+  9: "ansi6",
+  10: "dim",
+  11: "dim",
+  12: "muted",
+  13: null,
+  14: "ansi1",
+  15: null,
+};
+const color = (n: number): Color => EXTENDED[n] ?? null;
 
 /**
  * Splits bat's output into lines of `[color, text]` runs, where color is a
