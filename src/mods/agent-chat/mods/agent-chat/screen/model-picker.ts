@@ -63,7 +63,7 @@ export function activeTerminalContext(lines: string[], agent: string) {
 // The JSONL/SQLite reader can report cost or cumulative tokens. These are
 // fallbacks only, and a metric from a previous model must not reappear after
 // a live switch while we are still reading the old transcript revision.
-export function sessionTelemetry(meta: Telemetry, session: SessionInfo | null, previous: Telemetry | null) {
+export function sessionTelemetry(meta: Telemetry, session: SessionInfo | null, previous: Telemetry | null = null) {
   const sourceModel = session ? session.model : previous?.model;
   const sourceProvider = session ? session.provider : previous?.modelProvider;
   const model = meta.activeModel || sourceModel || meta.model || null;

@@ -1,3 +1,5 @@
+import type { terminalRows as readRows, hc as coreCommand } from "herdr";
+import { field } from "../../../../../shared/decode.ts";
 // Every hc or exec call crosses into herdr-core (about 140 ms on WSL), while
 // terminalRows() reads the attached view in-process (a few ms). The view is
 // the primary screen; hc read only revalidates it and covers terminals
@@ -12,9 +14,9 @@ const REVALIDATE_MS = 3000;
 const DISTRUST_AFTER = 2;
 const DISTRUST_MS = 30000;
 
-function hcReadText(stdout) {
+function hcReadText(stdout: string) {
   try {
-    const text = JSON.parse(stdout)?.text;
+    const text = field(JSON.parse(stdout), "text");
     if (typeof text === "string") return text;
   } catch {
     // Older cores print plain text.
@@ -23,7 +25,7 @@ function hcReadText(stdout) {
 }
 
 /** Both sources compare equal once trailing blanks are gone. */
-function normalizeScreen(text) {
+function normalizeScreen(text: string) {
   const lines = String(text ?? "")
     .split("\n")
     .map((line) => line.replace(/\s+$/u, ""));
@@ -35,7 +37,7 @@ function normalizeScreen(text) {
  * The last `rows + history` view rows as normalized text, or null without an
  * attached view. A logical line cut by the first row read starts mid-line.
  */
-export function readView(terminalRows, address, rows, history = 0) {
+export function readView(terminalRows: typeof readRows, address: string, rows: number | null, history = 0) {
   if (!terminalRows || !rows) return null;
   try {
     const probe = terminalRows(address, 0, 0);
@@ -62,18 +64,22 @@ export function readView(terminalRows, address, rows, history = 0) {
 }
 
 /** Resolves to { text } or { error }. */
-export async function readScreen(hc, address, history = 0) {
+export async function readScreen(hc: typeof coreCommand, address: string, history = 0) {
   try {
     const res = await hc(["read", "--json", "--lines", String(history), address]);
     if (res.code === 0) return { text: normalizeScreen(hcReadText(res.stdout)) };
     return { error: (res.stderr || res.stdout || "hc read failed").trim() };
   } catch (e) {
-    return { error: String(e?.message ?? e) };
+    return { error: String(e instanceof Error ? e.message : e) };
   }
 }
 
 /** Per-conversation trust in the view, kept current by comparing it with hc read. */
 export class ViewTrust {
+  mismatches: number;
+  distrustUntil: number;
+  checkedAt: number;
+  checking: boolean;
   constructor() {
     this.mismatches = 0;
     this.distrustUntil = 0;
@@ -90,7 +96,7 @@ export class ViewTrust {
   }
 
   /** Records one comparison; returns whether the view still serves as the screen. */
-  record(matches, now = Date.now()) {
+  record(matches: boolean, now = Date.now()) {
     this.checkedAt = now;
     if (matches) {
       this.mismatches = 0;

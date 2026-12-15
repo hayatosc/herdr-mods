@@ -12,7 +12,7 @@ import {
   panelMention,
   parseFileMention,
   projectFiles,
-} from "../mods/agent-chat/chat/files.js";
+} from "../mods/agent-chat/chat/files.ts";
 
 test("native and guest paths stay literal, and malformed source and destination paths are rejected", async () => {
   const noProcess = () => assert.fail("an already usable path started a converter");

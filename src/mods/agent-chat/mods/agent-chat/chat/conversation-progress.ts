@@ -1,4 +1,6 @@
-const states = {
+import type { Terminal } from "../core/target.ts";
+import type { Entry } from "../core/types.ts";
+const states: Record<string, string> = {
   working: "Running",
   running: "Running",
   active: "Active",
@@ -21,14 +23,20 @@ const states = {
   open: "Open",
 };
 
-function stateLabel(state) {
-  return states[state] || (typeof state === "string" && state.trim()) || "Unknown";
+function stateLabel(state: string | undefined) {
+  return states[state ?? ""] || (typeof state === "string" && state.trim()) || "Unknown";
 }
 
-export function conversationProgress(active, entry, terminals) {
+export function conversationProgress(active: { address: string } | null, entry: Entry | null, terminals: Terminal[]) {
   if (!active || entry?.termParsed?.meta?.sideChat) return [];
   const goal = entry?.progress?.goal ?? entry?.legacyGoal;
-  const groups = [];
+  const groups: {
+    id: string;
+    title: string;
+    summary: string;
+    detail: string;
+    rows: { name: string; status: string; depth?: number | undefined; detail?: string | undefined }[];
+  }[] = [];
   if (goal?.objective) {
     const count = goal.total ? goal.done + "/" + goal.total + " done" : "";
     const status = [stateLabel(goal.status), count, goal.skipped ? goal.skipped + " skipped" : "", goal.usage].filter(Boolean).join(" · ");
@@ -53,14 +61,14 @@ export function conversationProgress(active, entry, terminals) {
     })),
   ];
   if (members.length) {
-    const counts = new Map();
+    const counts = new Map<string, number>();
     const rows = members.map((m) => {
       const status = stateLabel(m.status);
       counts.set(status, (counts.get(status) ?? 0) + 1);
       return { name: m.name, status, detail: m.detail };
     });
     const order = ["Running", "Active", "Blocked", "Failed", "Queued", "Paused"];
-    const rank = (state) => (order.includes(state) ? order.indexOf(state) : order.length);
+    const rank = (state: string) => (order.includes(state) ? order.indexOf(state) : order.length);
     rows.sort((a, b) => rank(a.status) - rank(b.status));
     const summary = [...counts]
       .sort(([a], [b]) => rank(a) - rank(b))

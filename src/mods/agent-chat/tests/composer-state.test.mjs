@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ComposerState } from "../mods/agent-chat/chat/composer-state.js";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.ts";
 
 function storage() {
   const entries = new Map();

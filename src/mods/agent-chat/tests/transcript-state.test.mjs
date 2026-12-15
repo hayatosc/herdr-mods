@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { recentOutput, terminalView, userMarkdown, visibleMessageAt } from "../mods/agent-chat/chat/transcript-state.js";
+import { recentOutput, terminalView, userMarkdown, visibleMessageAt } from "../mods/agent-chat/chat/transcript-state.ts";
 
 test("a multiline user prompt keeps visible line breaks, code indentation and UTF-16 search offsets", () => {
   const text = ["文字😀", "second line", "", "> ~~~sh", "> echo hi", "> ~~~", "", "needle"].join("\n");

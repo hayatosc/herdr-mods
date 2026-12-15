@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadNativeView, seed } from "./native-view.mjs";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 
 const Chat = await loadNativeView(`
   export class View {}
@@ -16,9 +16,9 @@ const Chat = await loadNativeView(`
   export const InputState = { new: () => ({ on() {}, value: () => "" }) };
   export const ScrollHandle = { new: () => ({ offset: () => ({ y: 0 }), viewport_size: () => ({ height: 400 }), content_size: () => ({ height: 400 }), scroll_to_item() {} }) };
 `);
-const { ConversationSync } = await import("../mods/agent-chat/core/sync.js");
+const { ConversationSync } = await import("../mods/agent-chat/core/sync.ts");
 const { Conversation, liveLineChanged, mergeSessionMessages, visibleControlsChanged } =
-  await import("../mods/agent-chat/core/conversation.js");
+  await import("../mods/agent-chat/core/conversation.ts");
 
 // Speaks the helper's upload protocol and answers each `run` with `respond(payload)`.
 function python(respond) {

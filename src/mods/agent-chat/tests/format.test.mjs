@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { elapsedLabel, modelLabel, turnDurations } from "../mods/agent-chat/ui/format.js";
+import { elapsedLabel, modelLabel, turnDurations } from "../mods/agent-chat/ui/format.ts";
 
 test("model ids read as family and version, and unknown models stay verbatim", () => {
   assert.equal(modelLabel("claude-opus-5-5"), "Opus 5.5");

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TranscriptCache } from "../mods/agent-chat/core/transcript-cache.js";
+import { TranscriptCache } from "../mods/agent-chat/core/transcript-cache.ts";
 
 function storage() {
   const items = new Map();

@@ -1,8 +1,23 @@
-import { readScreen, readView, HISTORY_LINES } from "./screen.js";
-import { composeEntry, liveLineChanged, mergeSessionMessages, visibleControlsChanged } from "./conversation.js";
-import { parseTerminalOutput, reconcileLiveControls, terminalResetBaseline } from "../screen/terminal-parser.js";
-import { fetchAgentSession } from "../agents/session.js";
-import { machineOf } from "./target.js";
+import type { Context } from "gpui-kit";
+import type { terminalRows, hc, readTextFile } from "herdr";
+import type { Target } from "./target.ts";
+import type { Conversation } from "./conversation.ts";
+import type { Parsed } from "../screen/types.ts";
+import { isResult } from "./types.ts";
+import { isRecord, records } from "../../../../../shared/decode.ts";
+type Read = { text?: string | null; error?: string };
+type Host = { hc: typeof hc; terminalRows: typeof terminalRows; readTextFile: typeof readTextFile };
+type Hooks = {
+  target: (c: Conversation) => Target | null;
+  visible: (c: Conversation) => boolean;
+  changed: (c: Conversation, cx: Context, kind: string) => void;
+};
+import type { Result, Entry, Lookup, Session } from "../core/types.ts";
+import { readScreen, readView, HISTORY_LINES } from "./screen.ts";
+import { composeEntry, liveLineChanged, mergeSessionMessages, visibleControlsChanged } from "./conversation.ts";
+import { parseTerminalOutput, reconcileLiveControls, terminalResetBaseline } from "../screen/terminal-parser.ts";
+import { fetchAgentSession } from "../agents/session.ts";
+import { machineOf } from "./target.ts";
 
 const WATCH_MS = 20000;
 const NO_SESSION_RETRY_MS = 1500;
@@ -18,27 +33,34 @@ const FEED_IDLE_MS = 150;
 let feedSerial = 0;
 
 // Each view keeps its own feeds, so two chats showing one terminal never take turns owning one.
-function feedKey(scope, conv) {
+function feedKey(scope: string, conv: Conversation) {
   let hash = 2166136261;
   const text = scope + "\n" + conv.address + "\n" + conv.identity;
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-function parseFeed(text) {
+function parseFeed(text: string | null) {
   try {
-    return text ? JSON.parse(text) : null;
+    const data: unknown = text ? JSON.parse(text) : null;
+    if (!isRecord(data) || typeof data.id !== "string") return null;
+    const entries = Array.isArray(data.entries)
+      ? records(data.entries).flatMap((e) =>
+          typeof e.seq === "number" && isResult(e.result) ? [{ seq: e.seq, result: e.result, prevRev: e.prevRev }] : [],
+        )
+      : null;
+    return { id: data.id, seq: typeof data.seq === "number" ? data.seq : 0, entries };
   } catch {
     return null;
   }
 }
 
-export function controlEpoch(target) {
+export function controlEpoch(target: Target) {
   return JSON.stringify([target.app || target.program?.key, target.processId, target.status, target.reportedAt ?? target.seq, target.turn]);
 }
 
 /** A blocked terminal whose request this view has not yet read from its current screen. */
-export function pendingBlockedRequest(target, entry) {
+export function pendingBlockedRequest(target: Target | null, entry: Entry | null) {
   if (target?.status !== "blocked") return false;
   const parsed = entry?.termParsed;
   return (
@@ -49,7 +71,7 @@ export function pendingBlockedRequest(target, entry) {
   );
 }
 
-function messagesSignature(parsed) {
+function messagesSignature(parsed: Parsed | undefined) {
   return JSON.stringify(parsed?.messages ?? []);
 }
 
@@ -63,19 +85,22 @@ export class ConversationSync {
   /**
    * host: { terminalRows, hc, readTextFile }; hooks: { target(conv), visible(conv), changed(conv, cx, kind) }
    */
-  constructor(host, hooks) {
+  host: Host;
+  hooks: Hooks;
+  feedScope: string;
+  constructor(host: Host, hooks: Hooks) {
     this.host = host;
     this.hooks = hooks;
     this.feedScope = Date.now().toString(36) + Math.random().toString(36).slice(2);
   }
 
-  needsHistory(conv) {
+  needsHistory(conv: Conversation) {
     // Without a transcript the screen's scrollback is the conversation.
     return !conv.session || Boolean(conv.lookup?.noSession);
   }
 
   /** Restarts the transcript lane after the chat was hidden. */
-  resume(conv, cx) {
+  resume(conv: Conversation, cx: Context) {
     if (conv.agentKey && conv.session && !conv.lane.running && !conv.entry?.sideChat) this.requestRead(conv, cx);
   }
 
@@ -84,7 +109,7 @@ export class ConversationSync {
    * so this normally applies synchronously; hc read covers a missing or
    * distrusted view.
    */
-  pollScreen(conv, target, cx, force = false) {
+  pollScreen(conv: Conversation, target: Target, cx: Context, force = false) {
     if (!conv.alive) return;
     const history = this.needsHistory(conv) ? HISTORY_LINES : 0;
     const key = JSON.stringify([controlEpoch(target), history]);
@@ -104,12 +129,12 @@ export class ConversationSync {
    * Reads a hidden conversation's screen and transcript once, so showing it
    * needs no round trip. The visible conversation belongs to its lane.
    */
-  async prefetch(conv, target, cx) {
+  async prefetch(conv: Conversation, target: Target, cx: Context) {
     if (!conv.alive || !conv.agentKey || conv.screenRead.busy || this.hooks.visible(conv)) return;
     const token = conv.capture();
     const history = this.needsHistory(conv) ? HISTORY_LINES : 0;
     const view = conv.viewTrust.usable() ? readView(this.host.terminalRows, target.address, target.rows, history) : null;
-    let read = { text: view };
+    let read: Read = { text: view };
     if (view == null) {
       conv.screenRead.busy = true;
       try {
@@ -126,7 +151,7 @@ export class ConversationSync {
     await this.fetchAndApply(conv, cx, false);
   }
 
-  pollCore(conv, target, cx, history, key) {
+  pollCore(conv: Conversation, target: Target, cx: Context, history: number, key: string) {
     if (conv.screenRead.busy) return;
     conv.screenRead.busy = true;
     const token = conv.capture();
@@ -148,7 +173,7 @@ export class ConversationSync {
   }
 
   /** Compares the view with the core grid now and then; a view that keeps disagreeing is set aside. */
-  revalidate(conv, target, cx) {
+  revalidate(conv: Conversation, target: Target, cx: Context) {
     const trust = conv.viewTrust;
     if (!trust.due()) return;
     trust.checking = true;
@@ -173,7 +198,7 @@ export class ConversationSync {
     });
   }
 
-  applyScreen(conv, target, read, controlRead, cx) {
+  applyScreen(conv: Conversation, target: Target, read: Read, controlRead: Read | null, cx: Context) {
     const prev = conv.screen;
     const status = target.status;
     const epoch = controlEpoch(target);
@@ -236,7 +261,7 @@ export class ConversationSync {
     }
   }
 
-  lookupFor(conv, target, force) {
+  lookupFor(conv: Conversation, target: Target, force: boolean): Lookup {
     const session = conv.session;
     const meta = conv.screen?.parsed?.meta;
     const status = target.status;
@@ -267,7 +292,7 @@ export class ConversationSync {
   }
 
   /** Reads the transcript as soon as possible, beside any watch already waiting. */
-  requestRead(conv, cx, force = false) {
+  requestRead(conv: Conversation, cx: Context, force = false) {
     if (!conv.agentKey || !conv.alive) return;
     conv.lane.force ||= force;
     conv.lane.started = true;
@@ -276,7 +301,7 @@ export class ConversationSync {
     else conv.lane.again = true;
   }
 
-  readOnce(conv, cx) {
+  readOnce(conv: Conversation, cx: Context) {
     conv.lane.immediate = true;
     cx.spawn(async (cx) => {
       try {
@@ -287,7 +312,7 @@ export class ConversationSync {
     });
   }
 
-  runLane(conv, cx) {
+  runLane(conv: Conversation, cx: Context) {
     conv.lane.running = true;
     cx.spawn(async (cx) => {
       try {
@@ -296,9 +321,7 @@ export class ConversationSync {
           const canWatch = Boolean(conv.session && conv.watch.sig && conv.watch.paths?.length) && !conv.lane.force && !conv.lane.again;
           conv.lane.again = false;
           const outcome =
-            canWatch && conv.stateDir && this.host.readTextFile && !conv.lane.noFeed
-              ? await this.followFeed(conv, cx)
-              : await this.fetchAndApply(conv, cx, canWatch);
+            canWatch && conv.stateDir && !conv.lane.noFeed ? await this.followFeed(conv, cx) : await this.fetchAndApply(conv, cx, canWatch);
           if (outcome === "gone") break;
           if (outcome === "failed") {
             await cx.sleep(FAILURE_RETRY_MS);
@@ -321,7 +344,7 @@ export class ConversationSync {
    * publishes, in order. Returns when the lane must read directly: a forced or
    * repeated read, a gap or broken delta chain, a failure, or the feed's end.
    */
-  async followFeed(conv, cx) {
+  async followFeed(conv: Conversation, cx: Context) {
     const target = this.hooks.target(conv);
     if (!target) return "gone";
     const token = conv.capture();
@@ -357,8 +380,8 @@ export class ConversationSync {
         if (head?.id === id && head.seq > applied) {
           // The helper inlines a small log into the head, saving a read.
           const log = head.entries ? head : parseFeed(await this.host.readTextFile(base + ".log", { on }));
-          const entries = log?.id === id ? log.entries.filter((entry) => entry.seq > applied) : [];
-          if (!entries.length || entries[0].seq !== applied + 1) return "again";
+          const entries = log?.id === id ? (log.entries ?? []).filter((entry) => entry.seq > applied) : [];
+          if (!entries.length || entries[0]?.seq !== applied + 1) return "again";
           for (const entry of entries) {
             const current = this.hooks.target(conv);
             if (!conv.owns(token) || !current) return conv.alive ? "again" : "gone";
@@ -377,7 +400,7 @@ export class ConversationSync {
           if (!applied && Date.now() - started < 5000) conv.lane.noFeed = true;
           return "again";
         }
-        const live = ["working", "blocked"].includes(this.hooks.target(conv)?.status);
+        const live = ["working", "blocked"].includes(this.hooks.target(conv)?.status ?? "");
         await cx.sleep(live ? FEED_LIVE_MS : FEED_IDLE_MS);
       }
     } catch {
@@ -387,7 +410,7 @@ export class ConversationSync {
     }
   }
 
-  async fetchAndApply(conv, cx, watching) {
+  async fetchAndApply(conv: Conversation, cx: Context, watching: boolean) {
     const target = this.hooks.target(conv);
     if (!target) return "gone";
     const token = conv.capture();
@@ -404,7 +427,7 @@ export class ConversationSync {
     try {
       result = await fetchAgentSession(target, request);
     } catch (e) {
-      result = { ok: false, error: String(e?.message ?? e) };
+      result = { ok: false, error: String(e instanceof Error ? e.message : e) };
     } finally {
       if (watching) conv.lane.watching = false;
     }
@@ -415,7 +438,7 @@ export class ConversationSync {
     return this.applySession(conv, target, lookup, result, cx);
   }
 
-  applySession(conv, target, lookup, result, cx) {
+  applySession(conv: Conversation, target: Target, lookup: Lookup, result: Result, cx: Context) {
     if (result?.watchPaths) conv.watch = { paths: result.watchPaths, sig: result.watchSig ?? null };
     if (result?.stateDir) conv.stateDir = result.stateDir;
     if (result?.idle) return "idle";
@@ -514,8 +537,8 @@ export class ConversationSync {
     return error ? "failed" : "ok";
   }
 
-  trackWatchPaths(conv, session) {
-    const paths = [session.path, session.dir].filter(Boolean);
+  trackWatchPaths(conv: Conversation, session: Session) {
+    const paths = [session.path, session.dir].filter((path): path is string => !!path);
     if (JSON.stringify(paths) !== JSON.stringify(conv.watch.paths)) conv.watch = { paths, sig: null };
   }
 }

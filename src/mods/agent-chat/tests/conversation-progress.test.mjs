@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { conversationProgress } from "../mods/agent-chat/chat/conversation-progress.js";
-import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.js";
+import { conversationProgress } from "../mods/agent-chat/chat/conversation-progress.ts";
+import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 
 test("direct Herdr children and extension members are grouped by reported state and machine", () => {
   const active = { address: "remote/t1" };

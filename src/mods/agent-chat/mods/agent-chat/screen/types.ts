@@ -30,11 +30,11 @@ export type Dialog = { start: number; picker: Picker; privateFields?: boolean; s
 import type { modelMenu } from "./model-picker.ts";
 export type MenuBuilder = typeof modelMenu;
 export type Prompt = {
-  sideChat?: boolean;
-  approvalKind?: string | null;
+  sideChat?: boolean | undefined;
+  approvalKind?: string | null | undefined;
   approvalLines: string[];
   approvalContext?: string | null | undefined;
-  picker?: Picker | null;
+  picker?: Picker | null | undefined;
 };
 export type RequestOption = { label: string; lineIndex: number; endLineIndex?: number; ordinal: number | null; key: string | null };
 export type Control = { key?: string; label: string; lineIndex?: number | undefined; endLineIndex?: number; index?: number };
@@ -60,7 +60,7 @@ export type Metadata = Prompt &
     statusKind: string | null;
     rawClean: string;
     fresh?: boolean;
-    sideChat?: boolean;
+    sideChat?: boolean | undefined;
     outputPreview?: string;
   };
 export type ParseOptions = {
@@ -74,4 +74,10 @@ export type ParseOptions = {
 };
 export type Activity = { kind: string; title: string; detail: string | null };
 export type Assistant = { id: string; role: "assistant"; markdown: string; activities: Activity[]; duration: string | null };
-export type Parsed = { messages: (Assistant | { id: string; role: "user"; text: string })[]; meta: Metadata };
+export type Parsed = {
+  controlEpoch?: string;
+  controlScreen?: string | null;
+  retryControls?: boolean;
+  messages: (Assistant | { id: string; role: "user"; text: string })[];
+  meta: Metadata;
+};

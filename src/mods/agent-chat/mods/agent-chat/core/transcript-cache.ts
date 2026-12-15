@@ -1,3 +1,10 @@
+import type { Conversation } from "./conversation.ts";
+import { isRecord } from "../../../../../shared/decode.ts";
+import { validMessages } from "./types.ts";
+function isSession(s: unknown): s is Session {
+  return isRecord(s) && validMessages(s.messages) && (s.id == null || typeof s.id === "string") && isRecord(s.raw);
+}
+import type { Storage, Session } from "../core/types.ts";
 // Keeps the last transcript this chat drew for each running harness, so a
 // reload or an app restart draws it in the first frame. Herdr keeps terminals
 // alive across both, and the identity includes the process, so a restored
@@ -8,7 +15,7 @@ const INDEX = PREFIX + "index";
 const LIMIT = 12;
 const BUDGET = 400000;
 
-function keyOf(conv) {
+function keyOf(conv: Conversation) {
   let hash = 2166136261;
   const text = conv.address + "\n" + conv.identity;
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
@@ -16,23 +23,24 @@ function keyOf(conv) {
 }
 
 export class TranscriptCache {
-  constructor(storage) {
+  storage: Storage | null;
+  constructor(storage: Storage | null) {
     this.storage = storage;
   }
 
   /** The saved session for this conversation, without a revision so the next read is complete. */
-  restore(conv) {
+  restore(conv: Conversation) {
     if (!this.storage) return null;
     try {
-      const saved = JSON.parse(this.storage.getItem(keyOf(conv)) ?? "null");
-      if (saved?.address !== conv.address || saved.identity !== conv.identity || !Array.isArray(saved.session?.messages)) return null;
+      const saved: unknown = JSON.parse(this.storage.getItem(keyOf(conv)) ?? "null");
+      if (!isRecord(saved) || saved.address !== conv.address || saved.identity !== conv.identity || !isSession(saved.session)) return null;
       return { ...saved.session, rev: null, historyRev: null, progressRev: undefined, restored: true };
     } catch {
       return null;
     }
   }
 
-  save(conv) {
+  save(conv: Conversation) {
     const session = conv.session;
     if (!this.storage || !session || session.restored || !conv.alive) return;
     const raw = session.raw ?? {};
@@ -73,8 +81,8 @@ export class TranscriptCache {
 
   index() {
     try {
-      const index = JSON.parse(this.storage.getItem(INDEX) ?? "[]");
-      return Array.isArray(index) ? index.filter((item) => typeof item === "string" && item.startsWith(PREFIX)) : [];
+      const index: unknown = JSON.parse(this.storage?.getItem(INDEX) ?? "[]");
+      return Array.isArray(index) ? index.filter((item): item is string => typeof item === "string" && item.startsWith(PREFIX)) : [];
     } catch {
       return [];
     }

@@ -1,6 +1,9 @@
-import { detectFirstClassAgent } from "./agent-detect.js";
-import { launchSessionOptions } from "./launch-options.js";
-import { pythonHelper } from "./python-helper.js";
+import { isResult } from "../core/types.ts";
+import type { Target } from "../core/target.ts";
+import type { Lookup, Result } from "../core/types.ts";
+import { detectFirstClassAgent } from "./agent-detect.ts";
+import { launchSessionOptions } from "./launch-options.ts";
+import { pythonHelper } from "./python-helper.ts";
 import SESSION_EXTRACTOR_PY from "./session_extractor.py";
 
 export { detectFirstClassAgent };
@@ -10,14 +13,14 @@ const runPython = pythonHelper("sessions", SESSION_EXTRACTOR_PY, 8000);
 // Herdr transports the request as a single command-line argument. Never pass
 // the full screen: 32 normalized fragments of at most 80 UTF-16 units leave
 // room for metadata even after JSON quoting on Windows.
-function piScreenSamples(text, opts = {}) {
-  const normalize = (line) =>
+function piScreenSamples(text: string | undefined, opts: { spread?: boolean } = {}) {
+  const normalize = (line: string) =>
     line
       .toLowerCase()
       .replace(/[^\p{L}\p{N}]/gu, "")
       .slice(0, 80)
       .replace(/[\uD800-\uDBFF]$/, "");
-  const unique = new Set();
+  const unique = new Set<string>();
   let source = text || "";
   if (opts.spread) {
     let bannerIdx = -1;
@@ -33,26 +36,27 @@ function piScreenSamples(text, opts = {}) {
   const bottomLimit = opts.spread ? 16 : 32;
   let i = lines.length - 1;
   for (; i >= 0 && unique.size < bottomLimit; i--) {
-    const sample = normalize(lines[i]);
+    const sample = normalize(lines[i] ?? "");
     if (sample.length >= 18) unique.add(sample);
   }
   if (opts.spread && i >= 0) {
     const above = [];
     for (; i >= 0; i--) {
-      const sample = normalize(lines[i]);
+      const sample = normalize(lines[i] ?? "");
       if (sample.length >= 18 && !unique.has(sample)) above.push(sample);
     }
     const want = Math.min(32 - unique.size, above.length);
     for (let k = 0; k < want; k++) {
       const idx = want === 1 ? 0 : Math.floor((k * (above.length - 1)) / (want - 1));
-      unique.add(above[idx]);
+      const sample = above[idx];
+      if (sample) unique.add(sample);
     }
   }
   return [...unique];
 }
 
 /** Fetches structured session history on the terminal's own machine. */
-export async function fetchAgentSession(target, opts = {}) {
+export async function fetchAgentSession(target: Target, opts: Lookup = {}): Promise<Result> {
   const agent = opts.agent ?? detectFirstClassAgent(target, opts.termMeta);
   if (!agent) return { ok: false, error: "not a first-class agent" };
 
@@ -96,8 +100,10 @@ export async function fetchAgentSession(target, opts = {}) {
     if (res.code !== 0) {
       return { ok: false, error: (res.stderr || res.stdout || `python exited ${res.code}`).trim() };
     }
-    return JSON.parse(res.stdout);
+    const result: unknown = JSON.parse(res.stdout);
+    if (!isResult(result)) throw new Error("Invalid session response");
+    return result;
   } catch (e) {
-    return { ok: false, error: String(e?.message ?? e) };
+    return { ok: false, error: String(e instanceof Error ? e.message : e) };
   }
 }

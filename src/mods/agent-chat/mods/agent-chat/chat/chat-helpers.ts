@@ -1,10 +1,11 @@
-import { userMarkdown } from "./transcript-state.js";
+import type { Message, Activity, Range, Block } from "../core/types.ts";
+import { userMarkdown } from "./transcript-state.ts";
 
-const activitySummaryCache = new WeakMap();
-const userMarkdownCache = new WeakMap();
-const assistantCopyCache = new WeakMap();
+const activitySummaryCache = new WeakMap<Activity[], string>();
+const userMarkdownCache = new WeakMap<Message, { text: string; value: ReturnType<typeof userMarkdown> }>();
+const assistantCopyCache = new WeakMap<Message, { blocks: Block[]; text: string }>();
 
-export function cachedUserMarkdown(msg, range = null) {
+export function cachedUserMarkdown(msg: Message, range: Range | null = null) {
   const text = msg?.text ?? "";
   if (range) return userMarkdown(text, range);
   const hit = msg && typeof msg === "object" ? userMarkdownCache.get(msg) : null;
@@ -14,13 +15,13 @@ export function cachedUserMarkdown(msg, range = null) {
   return value;
 }
 
-export function assistantCopyText(msg) {
+export function assistantCopyText(msg: Message) {
   const blocks = msg?.blocks ?? [];
   const hit = msg && typeof msg === "object" ? assistantCopyCache.get(msg) : null;
   if (hit && hit.blocks === blocks) return hit.text;
   const text = blocks
     .filter((b) => b.kind === "markdown")
-    .map((b) => b.text)
+    .map((b) => ("text" in b ? b.text : ""))
     .join("\n\n");
   if (msg && typeof msg === "object") assistantCopyCache.set(msg, { blocks, text });
   return text;
@@ -28,23 +29,23 @@ export function assistantCopyText(msg) {
 
 export const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-export const STATUS_LABEL = {
+export const STATUS_LABEL: Record<string, string> = {
   working: "Working",
   blocked: "Needs input",
   done: "Done",
   idle: "Idle",
 };
 
-export function hasAnswerField(prompt) {
+export function hasAnswerField(prompt: { approvalKind?: string | null } | null | undefined) {
   return prompt?.approvalKind === "codex-answer" || prompt?.approvalKind === "pi-answer";
 }
 
-export function summarizeActivities(items) {
+export function summarizeActivities(items: Activity[]) {
   const cached = Array.isArray(items) ? activitySummaryCache.get(items) : null;
   if (cached !== undefined) return cached;
   const thought = items.filter((a) => a.kind === "thinking").length;
   const notices = items.filter((a) => a.kind === "notice").length;
-  const kinds = new Map();
+  const kinds = new Map<string, number>();
   for (const item of items) {
     if (item.kind === "thinking" || item.kind === "notice") continue;
     const kind = item.category || "action";
@@ -64,5 +65,5 @@ export function summarizeActivities(items) {
   return summary;
 }
 
-export const messageViewKey = (addr, session, id) => `tv-${addr}-${session ?? "live"}-${id}`;
-export const planStartsOpen = (steps) => steps.length > 0 && steps.length <= 5;
+export const messageViewKey = (addr: string, session: string | null | undefined, id: string) => `tv-${addr}-${session ?? "live"}-${id}`;
+export const planStartsOpen = (steps: unknown[]) => steps.length > 0 && steps.length <= 5;

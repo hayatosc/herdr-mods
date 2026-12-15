@@ -1,19 +1,52 @@
-import { detectFirstClassAgent } from "../agents/agent-detect.js";
+import { isRecord } from "../../../../../shared/decode.ts";
+import type { Program, spaces, panes, agents, focused } from "herdr";
+export type Terminal = {
+  address: string;
+  foreground?: { name?: string; pid?: number; cwd?: string; argv?: string[] };
+  pid?: number;
+  status?: string;
+  labels?: Record<string, string>;
+  program?: Program;
+  title?: string;
+  name?: string;
+  cwd?: string;
+  turn?: number;
+  created_ms?: number;
+  identity?: string;
+  report?: { kind?: string; app?: string };
+  status_ms?: number;
+  rows?: number;
+  parent?: string;
+};
+type Host = { spaces: typeof spaces; panes: typeof panes; agents: typeof agents; focused: typeof focused; terminals: () => unknown[] };
+export function isTerminal(t: unknown): t is Terminal {
+  return isRecord(t) && typeof t.address === "string" && (!t.foreground || isRecord(t.foreground));
+}
+export type Live = ReturnType<typeof liveSnapshot>;
+export type Target = NonNullable<ReturnType<typeof targetRecord>>;
+export type Stack = { id: string; active?: string };
+import { detectFirstClassAgent } from "../agents/agent-detect.ts";
 
 const NATIVE_PROGRAM = /^(?:sh|bash|dash|ash|zsh|fish|ksh|tcsh|csh|pwsh|powershell|cmd|nu|nushell|vi|vim|nvim)$/i;
 
-export function machineOf(address) {
+export function machineOf(address: string | null | undefined) {
   if (!address || !address.includes("/")) return null;
-  return address.split("/")[0];
+  return address.split("/")[0] ?? null;
 }
 
 /** One frame's view of Herdr's live data, so a render reads a consistent world. */
-export function liveSnapshot(host) {
-  return { spaces: host.spaces(), panes: host.panes(), terminals: host.terminals(), agents: host.agents(), focused: host.focused() };
+export function liveSnapshot(host: Host) {
+  return {
+    spaces: host.spaces(),
+    panes: host.panes(),
+    terminals: host.terminals().filter(isTerminal),
+    agents: host.agents(),
+    focused: host.focused(),
+  };
 }
 
 /** Joins agents(), panes(), terminals() and spaces() into one record for a terminal address. */
-export function targetRecord(live, address) {
+export function targetRecord(live: Live, address: string | null | undefined) {
   if (!address) return null;
   const agent = live.agents.find((a) => a.address === address);
   const pane = live.panes.find((p) => p.terminal === address);
@@ -22,7 +55,7 @@ export function targetRecord(live, address) {
 
   const machine = machineOf(address);
   // Core labels hold ids local to the terminal's machine.
-  const qualify = (id) => {
+  const qualify = (id: string | null | undefined) => {
     if (!id || !id.includes("/")) return id && machine ? machine + "/" + id : id;
     return machineOf(id) === machine ? id : null;
   };
@@ -66,7 +99,7 @@ export function targetRecord(live, address) {
 }
 
 /** The terminal the chat follows: an explicit prop, else the focused split of the shown tab. */
-export function resolveActive(live, explicitTerminal = null) {
+export function resolveActive(live: Live, explicitTerminal: string | null = null) {
   if (explicitTerminal) return { active: targetRecord(live, explicitTerminal), tabPanes: [], activeTabId: null };
   const space = live.spaces.find((s) => s.active) ?? live.spaces[0] ?? null;
   const tab = space?.tabs?.find((tb) => tb.active) ?? space?.tabs?.[0] ?? null;
@@ -76,7 +109,7 @@ export function resolveActive(live, explicitTerminal = null) {
   let chosen = null;
   if (tabPanes.length) {
     if (f?.terminal && tabPanes.some((p) => p.terminal === f.terminal)) chosen = f.terminal;
-    else chosen = (live.panes.find((p) => p.tab === activeTabId && p.focused) ?? tabPanes[0]).terminal;
+    else chosen = (live.panes.find((p) => p.tab === activeTabId && p.focused) ?? tabPanes[0])?.terminal;
   } else if (activeTabId && f?.tab === activeTabId) {
     // focused().tab is the shown tab, but its terminal can still be the last one focused
     // in another tab (a tab of mod panes only, such as Review, has none to take focus).
@@ -97,7 +130,7 @@ export function resolveActive(live, explicitTerminal = null) {
 }
 
 /** Everything that makes a pane's conversation a different one when it changes. */
-export function harnessIdentity(target) {
+export function harnessIdentity(target: Target | null) {
   if (!target) return null;
   return JSON.stringify([
     target.address,
@@ -108,7 +141,7 @@ export function harnessIdentity(target) {
   ]);
 }
 
-export function agentKeyOf(target) {
+export function agentKeyOf(target: Target) {
   return detectFirstClassAgent(target, { fgName: target?.foregroundName, fgArgv: target?.foregroundArgv });
 }
 
@@ -119,17 +152,18 @@ export function agentKeyOf(target) {
  * first showed it.
  */
 export class ConversationFilter {
+  owners: Map<string, { stamp: string; pid: number | null }>;
   constructor() {
-    this.owners = new Map();
+    this.owners = new Map<string, { stamp: string; pid: number | null }>();
   }
 
-  accepts(target) {
+  accepts(target: Target | null): target is Target {
     if (!target) return false;
     const foreground =
       target.foregroundName
         ?.split(/[\\/]/u)
         .pop()
-        .replace(/^-|\.exe$/gi, "") ?? "";
+        ?.replace(/^-|\.exe$/gi, "") ?? "";
     const native = Boolean(target.program?.shell) || NATIVE_PROGRAM.test(foreground);
     const reported = target.program?.agent || (!target.program && target.isAgent);
     if (reported && target.address && target.processId != null) {
@@ -137,7 +171,7 @@ export class ConversationFilter {
       const previous = this.owners.get(target.address);
       if (native || previous?.stamp !== stamp) this.owners.set(target.address, { stamp, pid: native ? null : target.processId });
       if (native) return false;
-      if (this.owners.get(target.address).pid === target.processId) return true;
+      if (this.owners.get(target.address)?.pid === target.processId) return true;
       return Boolean(detectFirstClassAgent(null, { fgName: target.foregroundName, fgArgv: target.foregroundArgv }));
     }
     if (native) return false;
@@ -151,24 +185,24 @@ export class ConversationFilter {
   }
 }
 
-export function findNode(node, id) {
-  if (!node || typeof node !== "object") return null;
-  if (node.id === id) return node;
-  for (const child of node.children ?? []) {
+export function findNode(node: unknown, id: string): Stack | null {
+  if (!isRecord(node)) return null;
+  if (node.id === id) return { id, ...(typeof node.active === "string" ? { active: node.active } : {}) };
+  for (const child of Array.isArray(node.children) ? node.children : []) {
     const found = findNode(child, id);
     if (found) return found;
   }
   return null;
 }
 
-function cleanTitle(raw) {
+function cleanTitle(raw: string | null) {
   return (raw ?? "")
     .replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "")
     .replace(/^\[ [!.] \] /, "")
     .trim();
 }
 
-export function targetDisplayName(target) {
+export function targetDisplayName(target: Target | null) {
   if (!target) return "Terminal";
   if (target.pane_name) return target.pane_name;
   if (target.name) return target.name;
