@@ -11,7 +11,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      - uses: jdx/mise-action@v3
+      - uses: jdx/mise-action@v4
       - uses: pnpm/action-setup@v5
       - run: mise exec -- pnpm install --frozen-lockfile
       - run: mise run ci
