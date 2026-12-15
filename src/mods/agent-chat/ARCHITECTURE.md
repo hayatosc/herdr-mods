@@ -28,16 +28,16 @@ logic out of `main.ts`:
 ## Naming rules
 
 - Use kebab-case file names and name the concept, not the layer.
-- `*-view.js` — a GPUI `View` subclass.
-- `*-state.js` — UI-free state (no `gpui-kit` / `gpui-base` imports).
-- `*-data.js` — pure parsing and formatting of external data.
-- `terminal-*.js` — live terminal-screen parsing and action verification.
-- `controls-<harness>.js` — harness-specific screen controls (Claude Code,
+- `*-view.ts` — a GPUI `View` subclass.
+- `*-state.ts` — UI-free state (no `gpui-kit` / `gpui-base` imports).
+- `*-data.ts` — pure parsing and formatting of external data.
+- `terminal-*.ts` — live terminal-screen parsing and action verification.
+- `controls-<harness>.ts` — harness-specific screen controls (Claude Code,
   Codex, Grok, Pi, ...).
 - Keep feature folders aligned with those roles: `core/`, `agents/`, `chat/`,
   `screen/`, `ui/`. Only `main.ts`,
   `ui.ts`, `mod.json`, and `icons/` live at the mod root.
-- Avoid generic `util.js` / `helpers.js`. If a helper is UI-free but only the
+- Avoid generic `util.ts` / `helpers.ts`. If a helper is UI-free but only the
   View uses it, `chat/chat-helpers.ts` is the owner. If it renders GPUI nodes,
   `ui.ts` is the owner.
 
@@ -196,7 +196,7 @@ five seconds.
 
 ## Embedded Python
 
-tsdown bundles two standalone Python programs as text in `main.ts`:
+tsdown embeds two standalone Python programs as text in the generated `main.js`:
 
 - `agents/session_extractor.py` — `SESSION_EXTRACTOR_PY`, read by
   `tests/test_sessions.py`.
@@ -213,10 +213,10 @@ the composer.
 ## Tests
 
 Tests live flat in `src/mods/agent-chat/tests/` and are named after the module they
-cover. `native-view.mjs` fakes `gpui-kit`, `gpui-base`, and `herdr` with data
+cover. `native-view.ts` fakes `gpui-kit`, `gpui-base`, and `herdr` with data
 URLs and imports the real `main.ts`, so View-level behavior is testable in
 plain Node. `seed(view, target, entry)` binds a conversation for a test;
-`sync.test.mjs` drives `ConversationSync` against a scripted Python helper.
+`sync.test.ts` drives `ConversationSync` against a scripted Python helper.
 Prefer testing parsers, `core/` and ownership invariants over render wiring.
 
 Run both suites with `mise run test`, and validate the deployed mod with
@@ -226,8 +226,8 @@ Run both suites with `mise run test`, and validate the deployed mod with
 ## Adding a harness
 
 1. Add detection in `agents/agent-detect.ts`.
-2. Add screen controls in `controls-<harness>.js` and wire them from
+2. Add screen controls in `controls-<harness>.ts` and wire them from
    `screen/model-picker.ts` / `screen/terminal-request.ts`.
 3. If the harness has a transcript, extend `agents/session_extractor.py` and its
    Python test.
-4. Cover the new screen shapes with a `tests/*.test.mjs` fixture.
+4. Cover the new screen shapes with a `tests/*.test.ts` fixture.

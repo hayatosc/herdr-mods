@@ -40,7 +40,7 @@ mise run test
 mise run check agent-chat files-plus
 ```
 
-`mise run test` runs the Node tests (`node --test src/mods/*/tests/*.test.mjs`) and the
+`mise run test` runs the Node tests (`node --test src/mods/*/tests/*.test.ts`) and the
 Python tests (`uv run python -B -m unittest discover -s src/mods/agent-chat/tests`) with the tool
 versions pinned in `mise.toml`. The Python suite uses the project `.venv`, which uv creates
 on demand from the mise-managed interpreter.

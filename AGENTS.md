@@ -18,11 +18,11 @@ The installed files in `<app home>` match the running app version; upstream `mas
 ```
 src/mods/<name>/
   mods/<name>/
-    main.ts       View (legacy main.js also supported): entry point (default export extending View)
+    main.ts       View: entry point (default export extending View)
     link.ts       Optional terminal link handler (exports handleLink)
     mod.json      Placement, size, focusable, link_handlers
   layouts/        Optional companion layout (<name>.json)
-  tests/          The mod's Node (*.test.ts, legacy *.test.mjs) and Python tests
+  tests/          The mod's Node (*.test.ts) and Python tests
   RECIPE.md       Brief to rebuild the mod from scratch (for sharing)
   preview.png     Screenshot captured with `herdr-app shot`
   keys.json       Optional keybindings to merge manually
@@ -36,10 +36,10 @@ src/mods/<name>/
 
 ## Standard Workflow
 
-Write new logic in TypeScript. Move legacy logic into typed modules incrementally, with focused tests. Run `mise run format` and `mise run verify` before pushing. CI runs the portable subset via `mise run ci`; it does not replace the installed runtime check.
+Write mod logic, tooling and Node tests in strict TypeScript. Only generated icon tables use JavaScript. Run `mise run format` and `mise run verify` before pushing. CI runs the portable subset via `mise run ci`; it does not replace the installed runtime check.
 
 1. **Scaffold**: `mise run new <name>` creates `src/mods/<name>/mods/<name>/` from `templates/` and deploys it.
-2. **Develop**: Edit `main.ts` (or existing `main.js`) and `mod.json`. Run `mise run typecheck` to refresh local API declarations and check TS with tsrs. Run `mise run dev` in a terminal to auto-deploy on every save.
+2. **Develop**: Edit `main.ts` and `mod.json`. Run `mise run typecheck` to refresh local API declarations and check TS with tsrs. Run `mise run dev` in a terminal to auto-deploy on every save.
 3. **Test**: `mise run test` runs the Node and Python test suites with the versions pinned in `mise.toml`; the Python suite uses `uv run` in the project `.venv`.
 4. **Check**: `mise run check <name>` deploys and runs `herdr-app check` (automatically uses `herdr-app.exe` on WSL with Windows interop). Never consider a mod done without a passing check.
 5. **Visual check**: When UI layout or styling matters, capture the window with `herdr-app shot`.

@@ -15,6 +15,6 @@
     "erasableSyntaxOnly": true,
     "noEmit": true
   },
-  "include": ["src/shared", "src/mods/*/mods/**/*.ts", "templates/main.ts", ".herdr-types/*.ts"],
+  "include": ["src/shared", "src/mods/*/mods/**/*.ts", "templates/main.ts", ".herdr-types/*.d.ts"],
   "exclude": ["**/node_modules", "src/**/gpui-kit.d.ts"]
 }

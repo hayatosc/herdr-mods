@@ -66,5 +66,5 @@ Re-verify an entry against the installed guide when the app version changes.
 ## Testing Outside Herdr
 
 - Keep logic that needs no UI (parsing, diffing, formatting) in plain modules such as `src/mods/review/mods/review/diff.js`, and test them with `node --test`.
-- To load a whole `main.js` in Node, resolve `"gpui-kit"`, `"gpui-base"` and `"herdr"` to a stub module with `node:module` `register`. See `src/mods/agent-chat/tests/native-view.mjs`.
+- To load a whole `main.ts` in Node, resolve `"gpui-kit"`, `"gpui-base"` and `"herdr"` to a stub module with `node:module` `register`. See `src/mods/agent-chat/tests/native-view.ts`.
 - Node tests do not replace `herdr-app check`, which runs the real runtime, or `herdr-app shot`, which shows the real frame.

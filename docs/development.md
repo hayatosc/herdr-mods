@@ -8,7 +8,7 @@ Each mod keeps its sources alongside its recipe and tests. Share the built `dist
 
 ```
 src/mods/my-panel/
-  mods/my-panel/   main.ts or main.js, mod.json, assets
+  mods/my-panel/   main.ts, mod.json, assets
   layouts/           optional companion layout (my-panel.json)
   tests/             the mod's tests (mise run test)
   RECIPE.md          brief to rebuild it from scratch
@@ -16,7 +16,7 @@ src/mods/my-panel/
   keys.json          optional keys it expects; merge into your own by hand
 ```
 
-`mise run build` uses tsdown to bundle each mod separately, including shared helpers from `src/shared/`. Existing JS modules can migrate to TS incrementally. Import standalone `.py` helpers as default exports. Ruff and ty check the Python files directly, and tsdown embeds their source as text in `main.js` without shipping separate `.py` files. `mise run deploy` builds and installs each `dist/mods/<name>/` into `<app home>/mods/<name>`.
+`mise run build` uses tsdown to bundle each mod separately, including shared helpers from `src/shared/`. Mod sources and Node tests use strict TypeScript. The generated `material-icons.js` tables have a shared declaration in `src/shared/material-icons.d.ts`. Import standalone `.py` helpers as default exports. Ruff and ty check the Python files directly, and tsdown embeds their source as text in `main.js` without shipping separate `.py` files. `mise run deploy` builds and installs each `dist/mods/<name>/` into `<app home>/mods/<name>`.
 
 ### Local configuration
 
