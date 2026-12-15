@@ -13,7 +13,7 @@ Read in this order and stop once the question is answered. Sources lower in the 
 | 7 | `mise run docs` cache: `gpui-shell/` | gpui-kit.com, runtime-generic | Why the runtime behaves as it does: render, `cx`, performance, elements |
 | 8 | `mise run docs` cache: `devhints/` | Community cheat sheets, dated | Quick orientation and minimal examples |
 
-Under WSL, run `herdr-app.exe` instead of `herdr-app`. `<app home>` is the path printed by `mise run status`.
+`<app home>` is the path printed by `mise run status`.
 
 ## Installed Guide: `<app home>/AGENTS.md`
 

@@ -7,7 +7,7 @@ description: Scaffold, implement, check, and document a Herdr app mod in this re
 
 ## 1. Load Live App Documentation
 
-Run `mise run status` to get the active `app home` path (`~/.config/herdr-app` on Linux/macOS, `/mnt/c/Users/<user>/.config/herdr-app` under WSL).
+Run `mise run status` to get the active `app home` path and deployment mode.
 
 Before writing mod code:
 - Read `<app home>/AGENTS.md` (mod lifecycle, `herdr` module, UI builders, overlays, link handlers).
@@ -37,12 +37,12 @@ Follow these invariants from `<app home>/AGENTS.md`:
 
 ## 4. Verify
 
-Run the check task (which deploys and executes `herdr-app check` / `herdr-app.exe check`):
+Run the check task (which deploys and executes `herdr-app check`):
 
 ```sh
 mise run check <name>
 ```
 
 - Fix any load, render, or manifest errors before finishing.
-- For UI mods, start `mise run dev` during active editing (required under WSL for hot reload), and inspect the live window or capture a screenshot with `herdr-app shot` / `herdr-app.exe shot`.
+- For UI mods, start `mise run dev` during active editing, and inspect the live window or capture a screenshot with `herdr-app shot`.
 - If preparing the mod for sharing on herdr.dev, fill in `src/mods/<name>/RECIPE.md` and save `src/mods/<name>/preview.png`.

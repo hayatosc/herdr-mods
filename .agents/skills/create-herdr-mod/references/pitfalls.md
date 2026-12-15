@@ -58,11 +58,10 @@ Re-verify an entry against the installed guide when the app version changes.
 - **`writeTextFile(path, text, expected)`** writes locally only. `fs/promises` can read under home and write only under the app home. (guide)
 - **`watchFolder` limits**: at most 64 folders with pending watches. On Linux it skips Git-ignored directories and rejects trees over 4,096 directories. A returned root path means "refresh everything". Keep the promise and `cancel()` it when the folder is no longer shown. (guide)
 
-## WSL (This Machine)
+## File Watching
 
-- The app runs on Windows. `<app home>` is `/mnt/c/Users/<user>/.config/herdr-app`, and the CLI is `herdr-app.exe`, which needs Windows paths (`wslpath -w`). `mise run check` handles both. (repo)
+- If the app cannot watch symlinks, use `HERDR_MODS_MODE=copy` and keep `mise run dev` running while editing. (repo)
 - **Folder watches do not fire for WSL paths seen from Windows.** For repositories inside WSL, poll on a timer (faster while an agent works) instead of relying on `watchFolder`. (repo: `review`)
-- Mods are copied, not symlinked, so Windows notices saves. Keep `mise run dev` running while editing. (repo)
 
 ## Testing Outside Herdr
 

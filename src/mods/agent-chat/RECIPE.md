@@ -33,7 +33,7 @@ Each pane's harness process is one conversation (`core/conversation.js`); a new 
 
 ## Verify
 
-Run from the repository root in Linux or WSL:
+Run from the repository root:
 
 ```sh
 mise run test

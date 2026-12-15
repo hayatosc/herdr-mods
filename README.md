@@ -50,9 +50,16 @@ src/mods/my-panel/
   keys.json          optional keys it expects; merge into your own by hand
 ```
 
-`mise run build` uses tsdown to bundle each mod separately, including shared helpers from `src/shared/`. Existing JS modules can migrate to TS incrementally. Import standalone `.py` helpers as default exports. Ruff and ty check the Python files directly, and tsdown embeds their source as text in `main.js` without shipping separate `.py` files. `mise run deploy` builds and installs each `dist/mods/<name>/` into `$HERDR_APP_HOME/mods/<name>`:
-- On Linux/macOS, it creates symlinks into this repo.
-- Under WSL, it copies files into the Windows user's `.config/herdr-app/mods/<name>` with a `.herdr-mods` marker so Windows file watching triggers hot reload.
+`mise run build` uses tsdown to bundle each mod separately, including shared helpers from `src/shared/`. Existing JS modules can migrate to TS incrementally. Import standalone `.py` helpers as default exports. Ruff and ty check the Python files directly, and tsdown embeds their source as text in `main.js` without shipping separate `.py` files. `mise run deploy` builds and installs each `dist/mods/<name>/` into `<app home>/mods/<name>`.
+
+### Local configuration
+
+Run `mise run status` to see the automatically selected destination:
+
+- By default, tasks use `$XDG_CONFIG_HOME/herdr-app` or `~/.config/herdr-app`, symlink the built folders and run `herdr-app`.
+- On WSL with Windows interop (`cmd.exe` and `wslpath`), tasks use the Windows profile's `.config/herdr-app`, copy with `rsync` for file watching and run `herdr-app.exe` with Windows paths.
+
+Override the destination with `HERDR_APP_HOME` or the install method with `HERDR_MODS_MODE=link` or `copy`. Neither override changes which CLI runs.
 
 Only individual mod folders are managed: Herdr writes its shipped mods into the same `mods/` folder on every start.
 
@@ -69,7 +76,7 @@ Only individual mod folders are managed: Herdr writes its shipped mods into the 
 | `mise run test` | build and run bundle, Node and Python tests |
 | `mise run undeploy` | remove every mod installed by this repo |
 | `mise run status` | show target app home, mode, and each mod's state |
-| `mise run check [name...]` | type-check, deploy, then run `herdr-app check` (or `herdr-app.exe check` under WSL) |
+| `mise run check [name...]` | type-check, deploy, then run `herdr-app check` |
 | `mise run sync` | `git pull --ff-only`, then deploy |
 | `mise run lint` | type-check, then run Ruff, ShellCheck and type-aware Oxlint |
 | `mise run docs` | cache upstream Herdr docs and shipped mods, gpui-shell docs and devhints sheets in `~/.cache/herdr-mods/docs/` for agents |

@@ -5,17 +5,15 @@ set -euo pipefail
 # shellcheck source=../scripts/lib.sh
 source "$(dirname "$0")/../scripts/lib.sh"
 
-# The check must run where the app runs: under WSL that is herdr-app.exe on Windows.
-herdr=() to_arg=(printf '%s')
-if [[ $DEPLOY_MODE == copy ]] && is_wsl; then
-  exe="$(command -v herdr-app.exe || true)"
-  [[ -n $exe ]] || exe="$(windows_profile)/AppData/Local/Programs/herdr-app/herdr-app.exe"
-  [[ -x $exe ]] && herdr=("$exe") && to_arg=(wslpath -w)
-elif command -v herdr-app >/dev/null 2>&1; then
-  herdr=(herdr-app)
+herdr="herdr-app"
+if is_wsl; then
+  herdr="herdr-app.exe"
+  if ! command -v "$herdr" >/dev/null; then
+    herdr="$(windows_profile)/AppData/Local/Programs/herdr-app/herdr-app.exe"
+  fi
 fi
-if [[ ${#herdr[@]} -eq 0 ]]; then
-  echo "error: herdr-app not found; install the Herdr app first" >&2
+if ! command -v "$herdr" >/dev/null; then
+  echo "error: $herdr not found; install Herdr first" >&2
   exit 127
 fi
 
@@ -35,6 +33,8 @@ failed=0
 for name in "${MOD_NAMES[@]}"; do
   if [[ ${#wanted[@]} -gt 0 && ! " ${wanted[*]} " =~ \ $name\  ]]; then continue; fi
   echo "== $name"
-  "${herdr[@]}" check "$("${to_arg[@]}" "$MODS_DIR/$name")" || failed=1
+  path="$MODS_DIR/$name"
+  if is_wsl; then path="$(wslpath -w "$path")"; fi
+  "$herdr" check "$path" || failed=1
 done
 exit "$failed"

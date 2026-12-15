@@ -9,28 +9,22 @@ MARKER=".herdr-mods"
 GENERATED=(jsconfig.json gpui-kit.d.ts node_modules)
 
 is_wsl() {
-  [[ -n ${WSL_DISTRO_NAME:-} || -e /proc/sys/fs/binfmt_misc/WSLInterop ]] && command -v cmd.exe >/dev/null 2>&1
+  [[ -n ${WSL_DISTRO_NAME:-} || -n ${WSL_INTEROP:-} || -e /proc/sys/fs/binfmt_misc/WSLInterop ]] &&
+    command -v cmd.exe >/dev/null && command -v wslpath >/dev/null
 }
 
 windows_profile() {
   local win
-  # cmd.exe complains when started from a WSL (UNC) folder, so leave it first.
-  win="$(cd /mnt/c && cmd.exe /d /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')"
-  [[ -n $win && $win != "%USERPROFILE%" ]] || { echo "error: cannot read %USERPROFILE% from Windows" >&2; return 1; }
+  win="$(cmd.exe /d /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')"
+  [[ -n $win && $win != '%USERPROFILE%' ]] || { echo 'error: cannot read Windows user profile' >&2; return 1; }
   wslpath -u "$win"
 }
 
-# Under WSL the Herdr app runs on Windows, so its home is the Windows profile's.
-# Windows can't watch changes behind a link into WSL, hence copies there.
-if [[ -n ${HERDR_APP_HOME:-} ]]; then
-  APP_HOME="$HERDR_APP_HOME"
-  DEPLOY_MODE="${HERDR_MODS_MODE:-link}"
-elif is_wsl; then
-  APP_HOME="$(windows_profile)/.config/herdr-app"
+if is_wsl; then
+  APP_HOME="${HERDR_APP_HOME:-$(windows_profile)/.config/herdr-app}"
   DEPLOY_MODE="${HERDR_MODS_MODE:-copy}"
 else
-  # Same lookup as herdr-app (src/mods.rs: app_dir).
-  APP_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app"
+  APP_HOME="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
   DEPLOY_MODE="${HERDR_MODS_MODE:-link}"
 fi
 MODS_DIR="$APP_HOME/mods"

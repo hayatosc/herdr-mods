@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Install repository mods into the Herdr app (symlinks; copies under WSL)"
+#MISE description="Install repository mods into the Herdr app (symlinks or copies)"
 #USAGE arg "[name]" help="Install only this mod (default: all)"
 set -euo pipefail
 # shellcheck source=../scripts/lib.sh

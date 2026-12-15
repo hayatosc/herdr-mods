@@ -220,8 +220,8 @@ plain Node. `seed(view, target, entry)` binds a conversation for a test;
 Prefer testing parsers, `core/` and ownership invariants over render wiring.
 
 Run both suites with `mise run test`, and validate the deployed mod with
-`mise run check agent-chat`. On WSL, `check` deploys the mod by copying it into
-the Windows app home before running `herdr-app.exe check`.
+`mise run check agent-chat`. `check` deploys to the app home shown by
+`mise run status` before running `herdr-app check`.
 
 ## Adding a harness
 
