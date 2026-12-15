@@ -1,26 +1,28 @@
-import { exec, readTextFile } from "herdr";
+import { exec, readTextFile, type ExecResult } from "herdr";
 import { EMPTY_TREE, SNAPSHOT_SH, parseNameStatus, parseNumstat } from "./diff.ts";
-import { LOG_FORMAT, PR_FIELDS, THREADS_QUERY, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl } from "./parse.js";
+import { LOG_FORMAT, PR_FIELDS, THREADS_QUERY, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl } from "./parse.ts";
 
 // Reads write nothing under .git but objects: no index refresh, lock or fsmonitor cookie.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
-function ok(result, what) {
+function ok(result: ExecResult, what: string) {
   if (result.code !== 0) throw new Error(`${what}: ${(result.stderr || result.stdout).trim() || `exit ${result.code}`}`);
   return result.stdout;
 }
 
 export class Repo {
-  constructor(root, on) {
+  readonly root: string;
+  readonly on: string | null;
+  constructor(root: string, on: string | null) {
     this.root = root;
     this.on = on;
   }
 
-  git(args, timeout = 60000) {
+  git(args: string[], timeout = 60000) {
     return exec("git", [...READ, ...args], { cwd: this.root, on: this.on, timeout });
   }
 
-  static async open(cwd, on) {
+  static async open(cwd: string, on: string | null) {
     const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
     if (top.code !== 0) return null;
     return new Repo(top.stdout.trim(), on);
@@ -54,18 +56,18 @@ export class Repo {
     return null;
   }
 
-  async mergeBase(ref) {
+  async mergeBase(ref: string) {
     const r = await this.git(["merge-base", ref, "HEAD"]);
     return ok(r, `merge-base ${ref}`).trim();
   }
 
-  async resolve(ref) {
+  async resolve(ref: string) {
     const r = await this.git(["rev-parse", "--verify", "--quiet", `${ref}^{tree}`]);
     return r.code === 0 ? r.stdout.trim() : null;
   }
 
   /** Changed files between two trees, with line counts. */
-  async files(base, tree) {
+  async files(base: string, tree: string) {
     const [names, nums] = await Promise.all([
       this.git(["diff", "--name-status", "-z", "--no-renames", base, tree]),
       this.git(["diff", "--numstat", "-z", "--no-renames", base, tree]),
@@ -74,7 +76,7 @@ export class Repo {
     return parseNameStatus(ok(names, "diff --name-status")).map((f) => ({ ...f, ...(stats[f.path] ?? { add: 0, del: 0, binary: false }) }));
   }
 
-  async fileDiff(base, tree, path, full) {
+  async fileDiff(base: string, tree: string, path: string, full: boolean) {
     const r = await this.git([
       "diff",
       "--no-color",
@@ -96,7 +98,7 @@ export class Repo {
   }
 
   /** The tree a commit's diff starts from: its first parent, or the empty tree for a root. */
-  async parentOf(hash) {
+  async parentOf(hash: string) {
     const r = await this.git(["rev-parse", "--verify", "--quiet", `${hash}^^{commit}`]);
     return r.code === 0 ? r.stdout.trim() : EMPTY_TREE;
   }
@@ -118,20 +120,20 @@ export class Repo {
     return { files: files.slice(0, limit), truncated: files.length > limit };
   }
 
-  readFile(path) {
+  readFile(path: string) {
     return readTextFile(`${this.root}/${path}`, { on: this.on });
   }
 
-  async grep(query) {
+  async grep(query: string) {
     const r = await this.git(["grep", "-n", "-z", "-I", "-i", "-F", "--untracked", "--max-count=20", "-e", query], 15000);
     return r.code === 0 ? parseGrep(r.stdout) : [];
   }
 
   /** Commits HEAD is ahead and behind `oid`, or null when `oid` isn't here. */
-  async aheadBehind(oid) {
+  async aheadBehind(oid: string) {
     const r = await this.git(["rev-list", "--left-right", "--count", `HEAD...${oid}`]);
     if (r.code !== 0) return null;
-    const [ahead, behind] = r.stdout.trim().split(/\s+/).map(Number);
+    const [ahead = 0, behind = 0] = r.stdout.trim().split(/\s+/).map(Number);
     return { ahead, behind };
   }
 
@@ -141,7 +143,7 @@ export class Repo {
     try {
       view = await exec("gh", ["pr", "view", "--json", PR_FIELDS], { cwd: this.root, on: this.on, timeout: 30000 });
     } catch (e) {
-      return { error: `gh is not available: ${e?.message ?? e}` };
+      return { error: `gh is not available: ${e instanceof Error ? e.message : e}` };
     }
     if (view.code !== 0) {
       const msg = (view.stderr || view.stdout).trim();
@@ -150,9 +152,10 @@ export class Repo {
       if (/gh auth login|not logged/i.test(msg)) return { error: "gh is not logged in: run `gh auth login`." };
       return { error: msg || `gh exited ${view.code}` };
     }
-    const data = JSON.parse(view.stdout),
-      repo = repoOfUrl(data.url);
-    let threads = null;
+    const data: unknown = JSON.parse(view.stdout);
+    const parsed = parsePr(data),
+      repo = repoOfUrl(parsed.url);
+    let threads: unknown = null;
     if (repo) {
       const t = await exec(
         "gh",
@@ -166,14 +169,14 @@ export class Repo {
           "-f",
           `name=${repo.name}`,
           "-F",
-          `number=${data.number}`,
+          `number=${parsed.number}`,
         ],
         { cwd: this.root, on: this.on, timeout: 30000 },
       ).catch(() => null);
       if (t?.code === 0) threads = JSON.parse(t.stdout);
     }
-    const pr = parsePr(data, threads);
-    pr.sync = pr.headOid ? await this.aheadBehind(pr.headOid) : null;
-    return { pr };
+    const pr = threads ? parsePr(data, threads) : parsed;
+    const sync = pr.headOid ? await this.aheadBehind(pr.headOid) : null;
+    return { pr: { ...pr, sync } };
   }
 }

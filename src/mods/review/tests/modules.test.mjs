@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { iconFor } from "../mods/review/icons.ts";
 import { wrapPoints } from "../mods/review/diff.ts";
 import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.ts";
-import { checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv } from "../mods/review/parse.js";
+import { checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv } from "../mods/review/parse.ts";
 import { fuzzyScore, parentsOf, treeRows } from "../mods/review/tree.ts";
 
 test("treeRows groups files, joins single-child chains and sums changes", () => {
@@ -201,6 +201,8 @@ test("parsePr builds cards from reviews, comments and threads", () => {
       },
     },
   };
+  assert.throws(() => parsePr({ number: "9" }), /Invalid GitHub/);
+  assert.deepEqual(parsePr({ number: 9, reviews: [null, 42], comments: {} }, { data: null }).cards, []);
   const pr = parsePr(view, threads);
   assert.deepEqual([pr.state, pr.draft, pr.merge, pr.head, pr.base], ["open", true, "conflicting", "feat", "main"]);
   assert.deepEqual(

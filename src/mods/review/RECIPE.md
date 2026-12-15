@@ -205,7 +205,7 @@ palette:
     `on_item_click`. A `mouse_down` on the area records the press, and
     `mouse_move` with the left button held drags a selection. Markdown uses
     `TextView.markdown`.
-- `git.js`: `git` and `gh` through `exec` (with `on` for remote spaces).
+- `git.ts`: `git` and `gh` through `exec` (with `on` for remote spaces).
   - Reads use `--no-optional-locks`, `core.fsmonitor=false` and
     `diff.autoRefreshIndex=false`.
   - The snapshot runs `sh -c` with `GIT_INDEX_FILE` on a temp copy of the
@@ -216,7 +216,7 @@ palette:
   status folding.
 - `tree.ts`: the file tree and fuzzy scores.
 - `highlight.ts`: the line highlighter.
-- `parse.js`: git/gh output parsers, commit ranges and editor templates.
+- `parse.ts`: git/gh output parsers, commit ranges and editor templates.
 - `icons.ts`, `material-icons.js` and `material/`: the same Material Icon
   Theme subset as Files Plus (MIT, `material/LICENSE`). `material/` is not in
   the repository: `scripts/material-icons.py` writes it into both mods at

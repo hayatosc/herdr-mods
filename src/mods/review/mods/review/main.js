@@ -47,10 +47,10 @@ import {
   wrapPoints,
 } from "./diff.ts";
 import { languageOf, sliceSpans, tokenize } from "./highlight.ts";
-import { checksSummary, commitRange, templateArgv } from "./parse.js";
+import { checksSummary, commitRange, templateArgv } from "./parse.ts";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.ts";
 import { ago, contentRows } from "./content.ts";
-import { Repo } from "./git.js";
+import { Repo } from "./git.ts";
 import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 
