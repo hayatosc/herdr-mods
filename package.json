@@ -5,7 +5,7 @@
   "packageManager": "pnpm@12.16.1",
   "devDependencies": {
     "@informalsystems/quint": "0.35.0",
-    "@types/node": "^24.19.5",
+    "@types/node": "^26.6.12",
     "oxc-parser": "^0.162.0",
     "oxfmt": "^0.82.0",
     "oxlint": "^1.97.0",
