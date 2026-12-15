@@ -53,6 +53,6 @@ run = [
 description = "Run the mod tests (Node + Python)"
 run = [
   "mise-tasks/build",
-  "node --test src/mods/*/tests/*.test.mjs scripts/*.test.mjs",
+  "node --test 'src/mods/*/tests/*.test.{mjs,ts}' 'scripts/*.test.ts'",
   "uv run --locked -- python -B -m unittest discover -s src/mods/agent-chat/tests",
 ]

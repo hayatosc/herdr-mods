@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -16,22 +16,23 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-function fixture(t) {
+function fixture(t: TestContext) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "herdr test ")));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const file of ["scripts/lib.sh", "mise-tasks/status", "mise-tasks/deploy", "mise-tasks/check", "mise-tasks/undeploy"])
     cpSync(file, join(cwd, file));
-  const bin = (name, body) => writeFileSync(join(cwd, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
+  const bin = (name: string, body: string) => writeFileSync(join(cwd, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
   bin("mise-tasks/build", "mkdir -p dist/mods/demo; echo built >dist/mods/demo/main.js");
   bin("mise-tasks/typecheck", ":");
   bin("herdr-app", 'echo native "$@"');
   mkdirSync(join(cwd, "src/mods/demo/mods/demo"), { recursive: true });
   writeFileSync(join(cwd, "src/mods/demo/mods/demo/main.js"), "");
-  const env = { HOME: cwd, PATH: `${cwd}:/usr/bin:/bin` };
-  const run = (task, ...args) => execFileSync(`./mise-tasks/${task}`, args, { cwd, env, encoding: "utf8", stdio: "pipe" });
+  const env: NodeJS.ProcessEnv = { HOME: cwd, PATH: `${cwd}:/usr/bin:/bin` };
+  const run = (task: string, ...args: string[]) =>
+    execFileSync(`./mise-tasks/${task}`, args, { cwd, env, encoding: "utf8", stdio: "pipe" });
   return { cwd, env, bin, run, mods: join(cwd, ".config/herdr-app/mods") };
 }
-test("native and WSL select CLI independently of install mode", (t) => {
+await test("native and WSL select CLI independently of install mode", (t) => {
   const { cwd, env, bin, run } = fixture(t);
   assert.match(run("status"), /\.config\/herdr-app \(link\)/);
   env.XDG_CONFIG_HOME = join(cwd, "xdg");
@@ -48,7 +49,7 @@ test("native and WSL select CLI independently of install mode", (t) => {
   env.HERDR_APP_HOME = join(cwd, "custom");
   assert.match(run("check"), /windows check win:.*custom\/mods\/demo/);
 });
-test("deploy and undeploy are repeatable and only prune owned installs", (t) => {
+await test("deploy and undeploy are repeatable and only prune owned installs", (t) => {
   const { cwd, env, run, mods } = fixture(t);
   const dest = join(mods, "demo");
   for (const mode of ["link", "copy", "link"]) {

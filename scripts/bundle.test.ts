@@ -4,7 +4,7 @@ import { test } from "node:test";
 
 const budgets = { "agent-chat": 560000, "changes-plus": 20000, "files-plus": 110000, review: 155000 };
 for (const [name, limit] of Object.entries(budgets)) {
-  test(`${name} ships an independent panel and its assets`, async () => {
+  await test(`${name} ships an independent panel and its assets`, async () => {
     const output = `dist/mods/${name}`;
     const source = `src/mods/${name}/mods/${name}`;
     const files = await readdir(output);

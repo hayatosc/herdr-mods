@@ -33,7 +33,7 @@ Only individual mod folders are managed: Herdr writes its shipped mods into the 
 
 Run `mise run format` to apply Oxfmt and Ruff, then `mise run verify` before pushing. Verification checks formatting, lint, module boundaries, manifests, installed API declarations, bundle sizes and tests. It rebuilds `dist/` but does not install mods. After a Herdr update also run `mise run check` to deploy and exercise the actual runtime.
 
-GitHub Actions runs `mise run ci` on Linux and macOS without Herdr. Its TypeScript checks cover the build tools and portable modules, not host-dependent entry points. Keep new logic in typed modules and test boundary cases directly. Review size increases in `scripts/bundle.test.mjs` before changing a budget. Dependabot checks JS, Python and Actions dependencies weekly.
+GitHub Actions runs `mise run ci` on Linux and macOS without Herdr. Its TypeScript checks cover the build tools and portable modules, not host-dependent entry points. Keep new logic in typed modules and test boundary cases directly. Review size increases in `scripts/bundle.test.ts` before changing a budget. Dependabot checks JS, Python and Actions dependencies weekly.
 
 ## Tasks
 

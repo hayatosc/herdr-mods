@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { inspect, manifest } from "./contracts.ts";
 
-test("mod boundaries apply to nested files, reexports and dynamic imports", () => {
-  const check = (code) => inspect("src/mods/a/mods/a/core/file.ts", code);
+await test("mod boundaries apply to nested files, reexports and dynamic imports", () => {
+  const check = (code: string) => inspect("src/mods/a/mods/a/core/file.ts", code);
   assert.deepEqual(check(`import '../local.ts'; import '../../../../../shared/look.ts'; cx.timer.after(0, fn); // setInterval()`), []);
   for (const code of [
     `export * from '../../../../b/mods/b/main.ts'`,
@@ -16,7 +16,7 @@ test("mod boundaries apply to nested files, reexports and dynamic imports", () =
   ])
     assert.ok(check(code).length, code);
 });
-test("manifest agrees with available entry points", () => {
+await test("manifest agrees with available entry points", () => {
   assert.equal(manifest({ place: "right", size: 200 }, true, false), null);
   const links = { place: "none", link_handlers: [{ kind: "file" }] };
   assert.equal(manifest(links, false, true), null);
