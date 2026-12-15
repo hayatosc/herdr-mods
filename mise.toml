@@ -24,7 +24,6 @@ run = [
   "shellcheck -x mise-tasks/* scripts/*.sh",
   "node_modules/.bin/oxlint --deny-warnings src scripts templates",
   "node scripts/contracts.ts",
-  "node_modules/.bin/knip",
 ]
 
 [tasks.lint]

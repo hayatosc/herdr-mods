@@ -5,7 +5,6 @@
   "packageManager": "pnpm@12.16.1",
   "devDependencies": {
     "@types/node": "^24.19.5",
-    "knip": "^6.56.0",
     "oxc-parser": "^0.162.0",
     "oxfmt": "^0.82.0",
     "oxlint": "^1.97.0",

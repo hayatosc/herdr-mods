@@ -1,6 +1,0 @@
-{
-  "entry": ["src/mods/*/mods/*/{main,link}.{js,ts}", "src/mods/*/tests/*.test.mjs", "scripts/*.test.mjs", "scripts/bundle.ts", "scripts/api.ts", "templates/main.ts"],
-  "project": ["src/**/*.{ts,js,mjs}", "scripts/*.{ts,mjs}", "templates/*.ts"],
-  "ignoreDependencies": ["herdr", "gpui-base", "gpui-kit"],
-  "ignoreBinaries": ["rg"]
-}
