@@ -679,7 +679,7 @@ await test("a feed entry that arrives while a forced read is in flight cannot di
       },
     ],
   });
-  files.set(`${conv.stateDir}/feed-${key}.head`, staleHead);
+  files.set(`/home/u/.state/feed-${key}.head`, staleHead);
   holdHead = false;
   releaseHead(staleHead);
   await settle();
