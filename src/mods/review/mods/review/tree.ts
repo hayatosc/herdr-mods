@@ -11,8 +11,8 @@ type Entry = { path: string; change?: Change | null };
 type Folder = { dirs: Map<string, Folder>; files: { name: string; entry: Entry }[] };
 type Totals = { add: number; del: number; changed: boolean };
 type Row = Totals & { key: string; depth: number; name: string } & (
-    | { dir: string; open: boolean }
-    | { path: string; change: Change | null }
+    | { dir: string; open: boolean; path?: never; change?: never }
+    | { path: string; change: Change | null; dir?: never; open?: never }
   );
 
 export function treeRows(entries: Entry[], open: (path: string, changed: boolean) => boolean): Row[] {

@@ -188,11 +188,11 @@ palette:
   - Other: `o` opens the PR, `r` refresh, `,` settings, Esc clears or closes.
 
   The same names work as `review.<command>` in `keys.json` (see `KEYS` in
-  `main.js`).
+  `main.ts`).
 
 ## Built from
 
-- `main.js`: the view.
+- `main.ts`: the view.
   - Its own pane (see "Its own pane") gives its tab and space; a dialog uses
     `focused()` at `init`. `panes()`, `spaces()` and `agents()` find the repo
     and the agents.

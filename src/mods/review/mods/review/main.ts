@@ -1,3 +1,10 @@
+import { KEYS, HELP, type Section } from "./commands.ts";
+import { options, store, state, comment } from "./state.ts";
+import { palette } from "../../../../shared/repository.ts";
+import type { Context, KeyEvent, MouseMoveEvent, Color } from "gpui-kit";
+import type { AgentInfo, PaneInfo } from "herdr";
+import type { Anchor, Side, DiffRow } from "./diff.ts";
+import { isRecord, field } from "../../../../shared/decode.ts";
 import { View, div, image, svg } from "gpui-kit";
 import {
   v_flex,
@@ -20,13 +27,12 @@ import {
   hc,
   nextCommand,
   panes,
-  props,
   run,
   setShared,
   settings,
+  theme,
   shared,
   spaces,
-  theme,
   watchFolder,
   window,
 } from "herdr";
@@ -54,6 +60,87 @@ import { Repo } from "./git.ts";
 import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 
+function preferences() {
+  const { zoom, font_size, font_family, ui_font_family } = settings();
+  return {
+    zoom: typeof zoom === "number" && zoom > 0 ? zoom : 1,
+    font_size: typeof font_size === "number" ? font_size : 14,
+    font_family: typeof font_family === "string" ? font_family : "JetBrains Mono",
+    ui_font_family: typeof ui_font_family === "string" ? ui_font_family : "Geist",
+  };
+}
+function reviewTheme() {
+  const base = palette(),
+    colors = theme();
+  function get(k: string, fallback: Color): Color {
+    const c = colors[k];
+    return c?.startsWith("#") ? `#${c.slice(1)}` : fallback;
+  }
+  return {
+    ...base,
+    accent_foreground: get("accent_foreground", base.solid_foreground),
+    ansi12: get("ansi12", base.ansi4),
+    chrome: get("chrome", base.background),
+    popover: get("popover", base.raised),
+    selection: get("selection", base.selected),
+    surface: get("surface", base.canvas),
+    status: (k: string) => get(k, get("unknown", base.dim)),
+  };
+}
+type Theme = ReturnType<typeof reviewTheme>;
+type El = ReturnType<typeof div>;
+type Action = (cx: Context) => void;
+export type Comment = Anchor & { text: string; id: number };
+type Row = DiffRow & { index: number };
+export type Nav = { position: string; hidden: boolean; width: number };
+type Watch = { root: string; seen?: boolean; pending?: ReturnType<typeof watchFolder> };
+type Log = Awaited<ReturnType<Repo["log"]>>;
+type Pr = NonNullable<Awaited<ReturnType<Repo["pullRequest"]>>["pr"]>;
+type PickItem = {
+  key: string;
+  label: string;
+  detail?: string;
+  current?: boolean;
+  mark?: boolean;
+  status?: string;
+  line?: number;
+  path?: string;
+  code?: boolean;
+};
+type PickOptions = { shift: boolean; query: string };
+type Spec = { kind: string; title: string; hint?: string; load: (repo: Repo) => Promise<PickItem[]> } & (
+  | { free: true; pick: (item: PickItem | null, opts: PickOptions, cx: Context) => Promise<void> }
+  | { free?: false; pick: (item: PickItem, opts: PickOptions, cx: Context) => void }
+);
+type Picker = Spec & {
+  items: PickItem[];
+  shown: PickItem[];
+  selected: number;
+  loading: boolean;
+  error?: string;
+  files: PickItem[];
+  query?: string;
+  hits?: { query: string; items: PickItem[] };
+};
+type Metrics = ReturnType<Review["metrics"]>;
+type Built = ReturnType<Review["items"]>;
+type Item = { key: string } & (
+  | { row: number; pair?: never; comment?: never }
+  | { pair: number; row?: never; comment?: never }
+  | { comment: Comment; stale: boolean; row?: never; pair?: never }
+);
+type Paint = {
+  m: Metrics;
+  t: Theme;
+  lo: number;
+  hi: number;
+  marked: Set<string>;
+  found: Set<number>;
+  lang: string | null;
+  cols: number;
+  mode: string;
+};
+
 const ASSET = "mods/review";
 const TABS = [
   { id: "changes", label: "Changes", key: "1" },
@@ -70,159 +157,103 @@ const POLL_MS = 10000;
 const BUSY_POLL_MS = 2000;
 const NAV_ROW = HEIGHT.row;
 
-// Keystrokes (or, without modifiers, the typed character) → command names. The same names
-// arrive as `review.<command>` from keys.json and the palette.
-const KEYS = {
-  j: "down",
-  down: "down",
-  k: "up",
-  up: "up",
-  "shift-j": "extend-down",
-  "shift-down": "extend-down",
-  "shift-k": "extend-up",
-  "shift-up": "extend-up",
-  pagedown: "page-down",
-  pageup: "page-up",
-  "ctrl-d": "half-down",
-  "ctrl-u": "half-up",
-  left: "left",
-  right: "right",
-  h: "left",
-  l: "comments",
-  "]": "next-hunk",
-  "[": "prev-hunk",
-  f: "next-file",
-  "shift-f": "prev-file",
-  tab: "switch-pane",
-  u: "scope-uncommitted",
-  b: "scope-branch",
-  t: "scope-turn",
-  g: "scope-commits",
-  "shift-b": "pick-base",
-  "shift-g": "pick-commits",
-  "shift-w": "pick-worktree",
-  1: "tab-changes",
-  2: "tab-files",
-  3: "tab-pr",
-  w: "wrap",
-  m: "rendered",
-  "|": "split",
-  x: "full",
-  p: "nav-position",
-  z: "nav-hide",
-  "<": "nav-grow",
-  ">": "nav-shrink",
-  v: "select",
-  c: "comment",
-  enter: "comment",
-  e: "edit",
-  d: "delete",
-  n: "next-comment",
-  "shift-n": "prev-comment",
-  "/": "search",
-  "ctrl-f": "find",
-  ":": "goto",
-  "?": "keys",
-  ",": "settings",
-  s: "send",
-  "shift-s": "send-to",
-  y: "copy",
-  "shift-y": "copy",
-  o: "open-pr",
-  r: "refresh",
-  escape: "escape",
-};
-
-const HELP = [
-  [
-    "Getting around",
-    [
-      ["1 2 3", "Tab: Changes / All files / PR"],
-      ["u b t g", "Scope: uncommitted / branch / last turn / commits"],
-      ["B", "Pick the base branch"],
-      ["G", "Pick commits (shift-click for a range)"],
-      ["W", "Switch worktree"],
-      ["j k ↑ ↓", "Move"],
-      ["] [", "Next / previous change"],
-      ["f F", "Next / previous file"],
-      ["PageUp PageDown", "Page"],
-      ["Ctrl+U Ctrl+D", "Half page"],
-      ["Tab", "Switch between files and diff"],
-      ["← →", "Collapse / expand in the file list; old / new side in split view"],
-      ["/", "Search files and code"],
-      ["Ctrl+F", "Find in file"],
-      [":", "Go to line (:0 first, :$ last)"],
-      ["w", "Wrap lines"],
-      ["m", "Rendered / source markdown"],
-      ["|", "Unified / split diff"],
-      ["x", "Whole file / hunks"],
-      ["p", "Move the file list"],
-      ["z", "Hide / show the file list"],
-      ["< >", "Widen / narrow the file list"],
-      ["r", "Refresh"],
-      [",", "Settings: review prefix, editor"],
-      ["?", "All keys"],
-    ],
-  ],
-  [
-    "Reviewing",
-    [
-      ["click, drag", "Select lines (shift-click extends)"],
-      ["v", "Select lines with j / k"],
-      ["c Enter", "Comment"],
-      ["e", "Edit the comment, or open the file in your editor"],
-      ["d", "Delete comment"],
-      ["n N", "Next / previous comment"],
-      ["l", "List comments"],
-      ["s", "Send comments to the agent"],
-      ["S", "Pick the agent, then send"],
-      ["y Y", "Copy comments"],
-      ["Esc", "Clear selection, close"],
-    ],
-  ],
-  [
-    "Comment box",
-    [
-      ["Ctrl+Enter", "Save"],
-      ["Esc", "Cancel"],
-    ],
-  ],
-  [
-    "PR tab",
-    [
-      ["o", "Open in browser"],
-      ["r", "Refresh"],
-    ],
-  ],
-];
-
 // A mod pane has no folder of its own, so Files panels (files-plus) read the one it shows
 // here, by pane id: { [pane]: { cwd, on } }.
 const PANE_FOLDERS = "pane.folders";
 // A request for one review pane to show a file ({ id, pane, root, on, path }), e.g. from changes-plus.
 const OPEN_KEY = "review.open";
 
-// Shared state, not localStorage: localStorage is per props, and a dialog's props change each time.
-const STATE = "review.state";
-const store = {
-  get(key, fallback) {
-    return shared(STATE)?.[key] ?? fallback;
-  },
-  set(key, value) {
-    const next = { ...(shared(STATE) ?? {}) };
-    if (value === null || value === "" || (Array.isArray(value) && !value.length)) delete next[key];
-    else next[key] = value;
-    setShared(STATE, next);
-  },
-};
-
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const agentLabel = (a) => a.pane_name || a.program?.name || a.title || a.address;
-const isMarkdown = (path) => /\.(md|markdown|mdx)$/i.test(path ?? "");
-const byPlace = (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start);
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const agentLabel = (a: AgentInfo) => a.pane_name || a.program?.name || a.title || a.address;
+const isMarkdown = (path: string | null) => /\.(md|markdown|mdx)$/i.test(path ?? "");
+const byPlace = (a: Comment, b: Comment) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start);
 
 export default class Review extends View {
-  init(_props, cx) {
+  tab0: string | null = null;
+  space: string | null = null;
+  handle!: ReturnType<Context["focus_handle"]>;
+  list!: VirtualListScrollHandle;
+  listX!: ScrollHandle;
+  navList!: VirtualListScrollHandle;
+  composer!: TextareaState;
+  findInput!: InputState;
+  gotoInput!: InputState;
+  pickerInput!: InputState;
+  prefixInput!: TextareaState;
+  editorInput!: InputState;
+  typing: string | null = null;
+  watch: Watch | null = null;
+  nextId = 1;
+  again = false;
+  loading = false;
+  againForce = false;
+  whereKey = "";
+  numberChars = 3;
+  longest = 0;
+  pendingLine: number | null = null;
+  pendingJump: Comment | null = null;
+  pickerLog: Log = [];
+  searchSerial = 0;
+  press: { x: number; y: number; offset: number; shift: boolean } | null = null;
+  dragMoved = false;
+  scrollWidth = 0;
+  tab = "changes";
+  scope = store.get("review.scope", "uncommitted") ?? "uncommitted";
+  split = store.flag("review.split");
+  wrap = store.flag("review.wrap");
+  nav = store.nav();
+  full = false;
+  rendered = store.flag("review.rendered");
+  override: { cwd: string; on: string | null } | null = null;
+  commitPick: { log: Log; from: string; to: string } | null = null;
+  repo: Repo | null = null;
+  branch = "";
+  baseLabel = "";
+  files: Awaited<ReturnType<Repo["files"]>> = [];
+  all: Awaited<ReturnType<Repo["listFiles"]>> | null = null;
+  dirs: Record<"files" | "changes", Map<string, boolean>> = { changes: new Map<string, boolean>(), files: new Map<string, boolean>() };
+  open: string | null = null;
+  rows: Row[] = [];
+  pairs: ReturnType<typeof splitRows<Row>> = [];
+  pairOf: number[] = [];
+  markdown: string | null = null;
+  cursor = -1;
+  anchor = -1;
+  selecting = false;
+  side: Side = "new";
+  area = "diff";
+  navCursor = 0;
+  comments: Comment[] = [];
+  composing: { anchor: Anchor; id: number | null } | null = null;
+  showComments = false;
+  find: { matches: number[]; at: number } | null = null;
+  goto = false;
+  picker: Picker | null = null;
+  overlay: string | null = null;
+  openMenu: string | null = null;
+  target: string | null = null;
+  sending = false;
+  pane: string | null = null;
+  pendingOpen: string | null = options().file ?? null;
+  openHandled: unknown = null;
+  pr: { pr?: Pr; error?: string; loading?: boolean; none?: boolean; reason?: string } | null = null;
+  note: { text: string; error?: boolean } | null = null;
+  error: string | null = null;
+  message: string | null = null;
+  fileNote: string | null = null;
+  size = { width: 0, height: 0 };
+  diffWidth = 600;
+  loaded: {
+    tree?: string | undefined | null;
+    base?: string | undefined | null;
+    worktree?: string | null;
+    file?: { open: string | null; tab: string; full: boolean; md: boolean };
+  } = {};
+  dirtyAt = 0;
+  pollAt = 0;
+  turnState: string | null = null;
+  resting: { root: string; tree: string } | null = null;
+  init(_props: unknown, cx: Context) {
     const f = focused();
     // Where a dialog was opened. A pane goes by its own pane's tab instead (home()): a
     // reload restarts it while any tab shows.
@@ -243,7 +274,7 @@ export default class Review extends View {
     this.gotoInput.on("submit", (_e, cx) => this.gotoLine(cx));
     this.pickerInput = this.text(InputState.new({ placeholder: "Filter" }), "picker");
     this.pickerInput.on("change", (_e, cx) => this.filterPicker(cx));
-    this.pickerInput.on("submit", (e, cx) => this.pickSelected(e.shift, cx));
+    this.pickerInput.on("submit", (e, cx) => this.pickSelected(!!e.shift, cx));
     this.prefixInput = this.text(
       TextareaState.new({ placeholder: "Text above every review, e.g. Fix each comment, then run the tests.", rows: 3 }),
       "prefix",
@@ -251,58 +282,6 @@ export default class Review extends View {
     this.prefixInput.on("blur", () => store.set("review.prefix", this.prefixInput.value().trim()));
     this.editorInput = this.text(InputState.new({ placeholder: "e.g. code -g {file}:{line} (empty: $VISUAL / $EDITOR)" }), "editor");
     this.editorInput.on("blur", () => store.set("review.editor", this.editorInput.value().trim()));
-
-    this.tab = "changes";
-    this.scope = store.get("review.scope", "uncommitted");
-    this.split = store.get("review.split", false);
-    this.wrap = store.get("review.wrap", false);
-    this.nav = { hidden: false, width: 280, position: "left", ...store.get("review.nav", {}) };
-    this.full = false;
-    this.rendered = store.get("review.rendered", false);
-    this.override = null;
-    this.commitPick = null;
-    this.repo = null;
-    this.branch = "";
-    this.baseLabel = "";
-    this.files = [];
-    this.all = null;
-    this.dirs = { changes: new Map(), files: new Map() };
-    this.open = null;
-    this.rows = [];
-    this.pairs = [];
-    this.pairOf = [];
-    this.markdown = null;
-    this.cursor = -1;
-    this.anchor = -1;
-    this.selecting = false;
-    this.side = "new";
-    this.area = "diff";
-    this.navCursor = 0;
-    this.comments = [];
-    this.composing = null;
-    this.showComments = false;
-    this.find = null;
-    this.goto = false;
-    this.picker = null;
-    this.overlay = null;
-    this.openMenu = null;
-    this.target = null;
-    this.sending = false;
-    this.pane = null;
-    this.pendingOpen = props()?.file ?? null;
-    this.openHandled = null;
-    this.pr = null;
-    this.note = null;
-    this.error = null;
-    this.message = null;
-    this.fileNote = null;
-    this.size = { width: 0, height: 0 };
-    this.diffWidth = 600;
-    this.loaded = {};
-    this.dirtyAt = 0;
-    this.pollAt = 0;
-    this.turnState = null;
-    this.resting = null;
 
     if (checking()) return;
     cx.timer.every(1000, (cx) => this.tick(cx));
@@ -318,7 +297,7 @@ export default class Review extends View {
   }
 
   // Every text field reports focus, so keys typed into one never reach the review's own keys.
-  text(state, name) {
+  text<T extends InputState | TextareaState>(state: T, name: string) {
     state.on("focus", (_e, cx) => {
       this.typing = name;
       cx.notify();
@@ -338,31 +317,32 @@ export default class Review extends View {
 
   // A mod pane isn't told its pane id: it is the only review pane, or the focused one
   // while this copy has the keyboard.
-  claimPane(cx) {
-    if (props()?.overlay) return;
+  claimPane(cx: Context) {
+    if (options().overlay) return;
     const mine = panes().filter((p) => p.mod === "review");
     const f = focused();
     const focusedMine = this.handle.is_focused() || this.typing ? mine.find((p) => p.pane === f?.pane) : null;
-    const pane = focusedMine?.pane ?? (!this.pane && mine.length === 1 ? mine[0].pane : null);
+    const pane = focusedMine?.pane ?? (!this.pane && mine.length === 1 ? mine[0]?.pane : null);
     if (!pane || pane === this.pane) return;
     this.pane = pane;
     cx.timer.after(0, () => this.publishFolder(this.repo));
   }
 
-  takeOpen(cx) {
+  takeOpen(cx: Context) {
     const request = shared(OPEN_KEY);
+    if (!isRecord(request) || typeof request.path !== "string") return;
     if (!request?.id || request.id === this.openHandled || !this.pane || request.pane !== this.pane) return;
     this.openHandled = request.id;
     if (request.root !== this.repo?.root || (request.on ?? null) !== (this.repo?.on ?? null)) return;
     this.pendingOpen = request.path;
     cx.timer.after(0, (cx) => {
-      if (shared(OPEN_KEY)?.id === request.id) setShared(OPEN_KEY, null);
+      if (field(shared(OPEN_KEY), "id") === request.id) setShared(OPEN_KEY, null);
       this.flushOpen(cx);
     });
   }
 
   // Waits for a loaded repository, so the path opens in Changes when it changed.
-  flushOpen(cx) {
+  flushOpen(cx: Context) {
     if (!this.pendingOpen || this.loading || !this.repo) return;
     const path = this.pendingOpen;
     this.pendingOpen = null;
@@ -370,7 +350,7 @@ export default class Review extends View {
     this.handle.focus();
   }
 
-  publishFolder(repo) {
+  publishFolder(repo: Repo | null) {
     if (!this.pane) return;
     const live = new Set(panes().map((p) => p.pane));
     const all = Object.fromEntries(Object.entries(shared(PANE_FOLDERS) ?? {}).filter(([id]) => live.has(id) && id !== this.pane));
@@ -382,30 +362,35 @@ export default class Review extends View {
 
   where() {
     if (this.override) return this.override;
-    const p = props() ?? {};
+    const p = options();
     if (p.folder) return { cwd: p.folder, on: p.machine ?? null };
     const home = this.home();
     const space = spaces().find((s) => s.id === home.space);
     const inSpace = new Set(space?.tabs.map((t) => t.id) ?? []);
     const terminals = panes().filter((x) => x.terminal && x.cwd);
-    const pick = (list) => list.find((x) => x.status) ?? list[0];
+    const pick = (list: PaneInfo[]) => list.find((x) => x.status) ?? list[0];
     const pane = pick(terminals.filter((x) => x.tab === home.tab)) ?? pick(terminals.filter((x) => inSpace.has(x.tab)));
     return { cwd: pane?.cwd || space?.folder || null, on: space?.machine ?? null };
   }
 
   /** Its tab and space; tab is null while a pane doesn't know which pane it is. */
   home() {
-    if (props()?.overlay) return { tab: this.tab0, space: this.space };
+    if (options().overlay) return { tab: this.tab0, space: this.space };
     const own = this.pane ? panes().find((p) => p.pane === this.pane) : null;
     const space = own ? spaces().find((s) => s.tabs.some((t) => t.id === own.tab)) : spaces().find((s) => s.active);
     return { tab: own?.tab ?? null, space: space?.id ?? null };
   }
 
-  storeKey(kind) {
+  savedComments() {
+    const v = state()[this.storeKey("comments")];
+    return Array.isArray(v) ? v.filter(comment) : [];
+  }
+  storeKey(kind: string) {
+    if (!this.repo) throw new Error("Missing repository");
     return `review.${kind}:${this.repo.on ?? ""}:${this.repo.root}`;
   }
 
-  setRepo(repo, cx) {
+  setRepo(repo: Repo | null, cx: Context) {
     this.watch?.pending?.cancel();
     this.watch = null;
     this.repo = repo;
@@ -422,15 +407,15 @@ export default class Review extends View {
     this.turnState = null;
     this.resting = null;
     this.find = null;
-    this.comments = repo ? store.get(this.storeKey("comments"), []) : [];
+    this.comments = repo ? this.savedComments() : [];
     this.target = repo ? store.get(this.storeKey("target"), null) : null;
     this.nextId = Math.max(0, ...this.comments.map((c) => c.id)) + 1;
     if (repo && !repo.on) this.startWatch(repo, cx);
     this.publishFolder(repo);
   }
 
-  startWatch(repo, cx) {
-    const watch = { root: repo.root };
+  startWatch(repo: Repo, cx: Context) {
+    const watch: Watch = { root: repo.root };
     this.watch = watch;
     cx.spawn(async (cx) => {
       try {
@@ -452,14 +437,14 @@ export default class Review extends View {
 
   // --- loading ------------------------------------------------------------------------
 
-  tick(cx) {
+  tick(cx: Context) {
     this.trackTurn(cx);
     if (window()?.visible === false || this.loading) return;
     const now = Date.now();
     if (JSON.stringify(this.where()) !== this.whereKey || (this.dirtyAt && now - this.dirtyAt > 250) || now >= this.pollAt) this.load(cx);
   }
 
-  load(cx, force = false) {
+  load(cx: Context, force = false) {
     if (this.loading) {
       this.again = true;
       this.againForce ||= force;
@@ -489,6 +474,7 @@ export default class Review extends View {
         }
         if (found.root !== this.repo?.root || found.on !== this.repo?.on) this.setRepo(found, cx);
         const repo = this.repo;
+        if (!repo) return;
         this.error = null;
         const commits = this.scope === "commits";
         const resting = this.turnState === "resting";
@@ -513,7 +499,7 @@ export default class Review extends View {
         }
         this.loaded = { tree: range?.tree, base: range?.base, worktree: tree, file };
       } catch (e) {
-        this.error = String(e?.message ?? e);
+        this.error = String(e instanceof Error ? e.message : e);
       } finally {
         this.loading = false;
         cx.notify();
@@ -537,24 +523,9 @@ export default class Review extends View {
   }
 
   /** What the scope compares: { base, tree } or null with a message. */
-  async rangeFor(repo, worktree) {
+  async rangeFor(repo: Repo, worktree: string | null) {
     this.message = null;
     this.baseLabel = "";
-    if (this.scope === "uncommitted") {
-      const head = await repo.head();
-      this.baseLabel = head ? "HEAD" : "empty tree";
-      return { base: head ?? EMPTY_TREE, tree: worktree };
-    }
-    if (this.scope === "branch") {
-      const ref = props()?.base ?? store.get(this.storeKey("base"), null) ?? (await repo.defaultBase());
-      if (!ref) {
-        this.message = "No base branch found. Press B to pick one.";
-        return null;
-      }
-      this.baseLabel = ref;
-      if (!(await repo.head())) return { base: EMPTY_TREE, tree: worktree };
-      return { base: await repo.mergeBase(ref), tree: worktree };
-    }
     if (this.scope === "commits") {
       if (!this.commitPick) {
         const [last] = await repo.log(1);
@@ -572,8 +543,24 @@ export default class Review extends View {
       this.baseLabel = r.label;
       return { base: await repo.parentOf(r.older), tree: r.tip };
     }
-    const turn = store.get(this.storeKey("turn"), null);
-    if (!turn?.tree) {
+    if (!worktree) return null;
+    if (this.scope === "uncommitted") {
+      const head = await repo.head();
+      this.baseLabel = head ? "HEAD" : "empty tree";
+      return { base: head ?? EMPTY_TREE, tree: worktree };
+    }
+    if (this.scope === "branch") {
+      const ref = options().base ?? store.get(this.storeKey("base"), null) ?? (await repo.defaultBase());
+      if (!ref) {
+        this.message = "No base branch found. Press B to pick one.";
+        return null;
+      }
+      this.baseLabel = ref;
+      if (!(await repo.head())) return { base: EMPTY_TREE, tree: worktree };
+      return { base: await repo.mergeBase(ref), tree: worktree };
+    }
+    const turn = state()[this.storeKey("turn")];
+    if (!isRecord(turn) || typeof turn.tree !== "string" || typeof turn.at !== "number") {
       this.message = "No turn recorded yet. The next time an agent in this worktree starts working, what it changes shows here.";
       return null;
     }
@@ -581,7 +568,7 @@ export default class Review extends View {
     return { base: turn.tree, tree: worktree };
   }
 
-  async loadFile(repo, range) {
+  async loadFile(repo: Repo, range: { base: string; tree: string } | null) {
     this.markdown = null;
     const path = this.open;
     if (!path || this.tab === "pr") {
@@ -627,12 +614,9 @@ export default class Review extends View {
     this.fileNote = this.rows.length ? null : "No text diff";
   }
 
-  setRows(rows, keepCursor = false) {
-    rows.forEach((r, i) => {
-      r.index = i;
-    });
-    this.rows = rows;
-    this.pairs = splitRows(rows);
+  setRows(rows: DiffRow[], keepCursor = false) {
+    this.rows = rows.map((r, index) => ({ ...r, index }));
+    this.pairs = splitRows(this.rows);
     this.pairOf = [];
     this.pairs.forEach((p, i) => {
       for (const r of [p.left, p.right, p.hunk]) if (r) this.pairOf[r.index] = i;
@@ -648,7 +632,7 @@ export default class Review extends View {
     if (this.find) this.updateFind(null);
   }
 
-  async loadPr(repo) {
+  async loadPr(repo: Repo) {
     this.pr = { loading: true };
     const result = await repo.pullRequest();
     if (repo === this.repo) this.pr = result;
@@ -656,7 +640,7 @@ export default class Review extends View {
 
   // --- last turn ----------------------------------------------------------------------
 
-  trackTurn(cx) {
+  trackTurn(cx: Context) {
     const repo = this.repo;
     if (!repo) return;
     const cwd = new Map(panes().map((p) => [p.pane, p.cwd]));
@@ -682,20 +666,20 @@ export default class Review extends View {
         const tree = await repo.snapshot();
         if (repo === this.repo) this.recordTurn(repo, tree, cx);
       } catch (e) {
-        this.note = { text: `Could not record the turn: ${e?.message ?? e}`, error: true };
+        this.note = { text: `Could not record the turn: ${e instanceof Error ? e.message : e}`, error: true };
         cx.notify();
       }
     });
   }
 
-  recordTurn(repo, tree, cx) {
+  recordTurn(repo: Repo, tree: string, cx: Context) {
     store.set(this.storeKey("turn"), { tree, at: Date.now() });
     if (this.scope === "turn") this.load(cx, true);
     cx.notify();
   }
 
   // A failed snapshot here only leaves the turn to the snapshot taken when work starts.
-  snapshotResting(repo, cx) {
+  snapshotResting(repo: Repo, cx: Context) {
     cx.spawn(async () => {
       const tree = await repo.snapshot().catch(() => null);
       if (tree && repo === this.repo && this.turnState === "resting") this.resting = { root: repo.root, tree };
@@ -704,7 +688,7 @@ export default class Review extends View {
 
   // --- tabs, scopes, files ------------------------------------------------------------
 
-  setTab(tab, cx) {
+  setTab(tab: string, cx: Context) {
     if (tab === this.tab) return;
     this.tab = tab;
     this.composing = null;
@@ -718,7 +702,7 @@ export default class Review extends View {
     cx.notify();
   }
 
-  setScope(scope, cx) {
+  setScope(scope: string, cx: Context) {
     if (this.tab !== "changes") this.tab = "changes";
     if (scope === this.scope && scope !== "commits") return;
     this.scope = scope;
@@ -728,7 +712,7 @@ export default class Review extends View {
     cx.notify();
   }
 
-  pickFile(path, cx, line = null) {
+  pickFile(path: string, cx: Context, line: number | null | null = null) {
     this.pendingLine = line;
     this.area = "diff";
     if (this.open === path) {
@@ -747,7 +731,7 @@ export default class Review extends View {
   }
 
   // Opens a path from search or a PR comment: in Changes when it changed, else in All files.
-  openPath(path, line, cx) {
+  openPath(path: string, line: number | null, cx: Context) {
     const changed = this.files.some((f) => f.path === path);
     if (this.tab === "pr" || (this.tab === "changes" && !changed)) {
       this.tab = changed ? "changes" : "files";
@@ -758,7 +742,7 @@ export default class Review extends View {
     this.pickFile(path, cx, line);
   }
 
-  expandTo(path) {
+  expandTo(path: string) {
     const dirs = this.dirs[this.tab === "files" ? "files" : "changes"];
     for (const d of parentsOf(path)) dirs.set(d, true);
   }
@@ -766,7 +750,7 @@ export default class Review extends View {
   navRows() {
     if (this.tab === "files") {
       const changes = new Map(this.files.map((f) => [f.path, f]));
-      const entries = (this.all?.files ?? []).map((path) => ({ path, change: changes.get(path) }));
+      const entries = (this.all?.files ?? []).map((path) => ({ path, change: changes.get(path) ?? null }));
       for (const f of this.files) if (f.status === "D" && !changes.has(f.path)) entries.push({ path: f.path, change: f });
       const dirs = this.dirs.files;
       return treeRows(entries, (d) => dirs.get(d) ?? false);
@@ -778,32 +762,33 @@ export default class Review extends View {
     );
   }
 
-  toggleDir(path, cx, value = null) {
+  toggleDir(path: string, cx: Context, value: boolean | null = null) {
     const dirs = this.dirs[this.tab === "files" ? "files" : "changes"];
     const row = this.navRows().find((r) => r.dir === path);
     dirs.set(path, value ?? !row?.open);
     cx.notify();
   }
 
-  stepFile(delta, cx) {
+  stepFile(delta: number, cx: Context) {
     const files = this.navRows().filter((r) => r.path);
     if (!files.length) return;
     const i = files.findIndex((r) => r.path === this.open);
-    this.pickFile(files[(i + delta + files.length) % files.length].path, cx);
+    const path = files[(i + delta + files.length) % files.length]?.path;
+    if (path) this.pickFile(path, cx);
   }
 
-  navStep(delta, cx) {
+  navStep(delta: number, cx: Context) {
     const rows = this.navRows();
     if (!rows.length) return;
     this.navCursor = Math.max(0, Math.min(rows.length - 1, this.navCursor + delta));
     this.navList.scroll_to_item(this.navCursor);
     const row = rows[this.navCursor];
-    if (row.path) this.pickFile(row.path, cx);
+    if (row?.path) this.pickFile(row.path, cx);
     this.area = "files";
     cx.notify();
   }
 
-  navSide(open, cx) {
+  navSide(open: boolean, cx: Context) {
     const rows = this.navRows(),
       row = rows[this.navCursor];
     if (!row) return;
@@ -814,7 +799,7 @@ export default class Review extends View {
         .reverse()
         .find((r) => r.dir && r.depth < row.depth);
       if (parent) this.navCursor = rows.indexOf(parent);
-    } else if (row.path) {
+    } else if (row?.path) {
       this.area = "diff";
     }
     cx.notify();
@@ -829,7 +814,7 @@ export default class Review extends View {
     return this.diffWidth >= 2 * (m.gutter + 60 * m.char) ? "split" : "unified";
   }
 
-  moveTo(index, extend, cx) {
+  moveTo(index: number, extend: boolean, cx: Context) {
     if (!this.rows.length) return;
     const i = Math.max(0, Math.min(this.rows.length - 1, index));
     if (extend || this.selecting) {
@@ -841,27 +826,27 @@ export default class Review extends View {
     cx?.notify();
   }
 
-  sideFor(row, wanted) {
+  sideFor(row: Row | null | undefined, wanted: Side) {
     if (row?.kind === "-") return "old";
     if (row?.kind === "+") return "new";
     return wanted;
   }
 
-  step(delta, extend, cx) {
+  step(delta: number, extend: boolean, cx: Context) {
     if (this.mode() !== "split") return this.moveTo(this.cursor + delta, extend, cx);
     const p = (this.pairOf[this.cursor] ?? 0) + delta;
     const pair = this.pairs[Math.max(0, Math.min(this.pairs.length - 1, p))];
     if (!pair) return;
     const row = pair.hunk ?? (this.side === "old" ? (pair.left ?? pair.right) : (pair.right ?? pair.left));
-    this.moveTo(row.index, extend, cx);
+    if (row) this.moveTo(row.index, extend, cx);
   }
 
-  page(fraction) {
+  page(fraction: number) {
     const h = this.list.viewport_size().height || 400;
     return Math.max(1, Math.floor((h * fraction) / this.metrics().row));
   }
 
-  jumpHunk(delta, cx) {
+  jumpHunk(delta: number, cx: Context) {
     const starts = hunkStarts(this.rows);
     const next = delta > 0 ? starts.find((i) => i > this.cursor) : [...starts].reverse().find((i) => i < this.cursor);
     if (next === undefined) return;
@@ -882,21 +867,21 @@ export default class Review extends View {
     this.reveal();
   }
 
-  selectedRange() {
+  selectedRange(): [number, number] {
     if (this.cursor < 0) return [-1, -1];
     const from = this.anchor >= 0 ? this.anchor : this.cursor;
     return from <= this.cursor ? [from, this.cursor] : [this.cursor, from];
   }
 
   selection() {
-    if (this.cursor < 0) return null;
+    if (this.cursor < 0 || !this.open) return null;
     const from = this.anchor >= 0 ? this.anchor : this.cursor;
     return anchorFor(this.rows, from, this.cursor, this.open, this.mode() === "split" ? this.side : null);
   }
 
   // --- find and go to line ------------------------------------------------------------
 
-  openFind(cx) {
+  openFind(cx: Context) {
     if (this.tab === "pr" || !this.rows.length) return;
     this.find = { matches: [], at: -1 };
     this.goto = false;
@@ -904,23 +889,23 @@ export default class Review extends View {
     this.updateFind(cx);
   }
 
-  updateFind(cx) {
+  updateFind(cx: Context | null) {
     if (!this.find) return;
     const q = this.findInput.value().toLowerCase();
     this.find.matches = q ? this.rows.filter((r) => r.kind !== "@" && r.text.toLowerCase().includes(q)).map((r) => r.index) : [];
     this.find.at = this.find.matches.findIndex((i) => i >= this.cursor);
-    if (cx && this.find.at >= 0) this.moveTo(this.find.matches[this.find.at], false, cx);
+    if (cx && this.find.at >= 0) this.moveTo(this.find.matches[this.find.at] ?? this.cursor, false, cx);
     cx?.notify();
   }
 
-  stepFind(delta, cx) {
+  stepFind(delta: number, cx: Context) {
     const f = this.find;
     if (!f?.matches.length) return;
     f.at = (f.at + delta + f.matches.length) % f.matches.length;
-    this.moveTo(f.matches[f.at], false, cx);
+    this.moveTo(f.matches[f.at] ?? this.cursor, false, cx);
   }
 
-  gotoLine(cx) {
+  gotoLine(cx: Context) {
     const value = this.gotoInput.value().trim();
     this.goto = false;
     this.handle.focus();
@@ -946,7 +931,7 @@ export default class Review extends View {
     for (const c of this.fileComments()) {
       const i = rowOfComment(this.rows, c);
       const last = c.lines.split("\n").at(-1)?.slice(1);
-      out.push({ c, i, stale: i < 0 || (last !== undefined && this.rows[i].raw.slice(1) !== last) });
+      out.push({ c, i, stale: i < 0 || (last !== undefined && this.rows[i]?.raw.slice(1) !== last) });
     }
     return out;
   }
@@ -962,7 +947,7 @@ export default class Review extends View {
     );
   }
 
-  startComment(cx) {
+  startComment(cx: Context) {
     if (this.tab === "pr") return;
     const anchor = this.selection();
     if (!anchor) {
@@ -976,14 +961,14 @@ export default class Review extends View {
     cx.notify();
   }
 
-  editComment(comment, cx) {
+  editComment(comment: Comment, cx: Context) {
     this.composing = { anchor: comment, id: comment.id };
     this.composer.set_value(comment.text);
     this.composer.focus();
     cx.notify();
   }
 
-  saveComment(cx) {
+  saveComment(cx: Context) {
     const draft = this.composing;
     if (!draft) return;
     const text = this.composer.value().trim();
@@ -1006,14 +991,14 @@ export default class Review extends View {
     cx.notify();
   }
 
-  cancelComment(cx) {
+  cancelComment(cx: Context) {
     this.composing = null;
     this.composer.set_value("");
     this.handle.focus();
     cx.notify();
   }
 
-  deleteComment(id, cx) {
+  deleteComment(id: number, cx: Context) {
     this.comments = this.comments.filter((c) => c.id !== id);
     if (this.composing?.id === id) this.composing = null;
     this.persist();
@@ -1024,16 +1009,17 @@ export default class Review extends View {
     if (this.repo) store.set(this.storeKey("comments"), this.comments);
   }
 
-  jumpComment(delta, cx) {
+  jumpComment(delta: number, cx: Context) {
     const list = [...this.comments].sort(byPlace);
     if (!list.length) return;
     const here = this.commentAt();
     let i = here ? list.findIndex((c) => c.id === here.id) + delta : delta > 0 ? 0 : list.length - 1;
     i = (i + list.length) % list.length;
-    this.goToComment(list[i], cx);
+    const next = list[i];
+    if (next) this.goToComment(next, cx);
   }
 
-  goToComment(c, cx) {
+  goToComment(c: Comment, cx: Context) {
     this.showComments = false;
     if (this.open !== c.file) {
       this.pendingJump = c;
@@ -1059,10 +1045,10 @@ export default class Review extends View {
   }
 
   reviewText() {
-    return formatReview(this.repo?.root ?? "", this.comments, store.get("review.prefix", ""));
+    return formatReview(this.repo?.root ?? "", this.comments, store.get("review.prefix", "") ?? "");
   }
 
-  copy(cx) {
+  copy(cx: Context) {
     if (!this.comments.length) {
       this.note = { text: "No comments to copy." };
       cx.notify();
@@ -1073,7 +1059,7 @@ export default class Review extends View {
     cx.notify();
   }
 
-  send(cx, address = null) {
+  send(cx: Context, address: string | null = null) {
     if (this.sending) return;
     if (!this.comments.length) {
       this.note = { text: "No comments to send yet: select lines and press c." };
@@ -1114,7 +1100,7 @@ export default class Review extends View {
         this.persist();
         this.note = { text: `Sent ${plural(sent.length, "comment")} to ${agentLabel(agent)}` };
       } catch (e) {
-        this.note = { text: `Send failed: ${e?.message ?? e}. Your comments are kept; y copies them.`, error: true };
+        this.note = { text: `Send failed: ${e instanceof Error ? e.message : e}. Your comments are kept; y copies them.`, error: true };
       } finally {
         this.sending = false;
         cx.notify();
@@ -1123,12 +1109,12 @@ export default class Review extends View {
     cx.notify();
   }
 
-  openEditor(cx) {
+  openEditor(cx: Context) {
     if (!this.repo || !this.open) return;
     const row = this.rows[this.cursor];
     const line = row?.new ?? row?.old ?? 1;
     const file = `${this.repo.root}/${this.open}`;
-    const template = store.get("review.editor", "");
+    const template = store.get("review.editor", "") ?? "";
     const argv = template
       ? templateArgv(template, { file, line })
       : ["sh", "-c", 'exec ${VISUAL:-${EDITOR:-vi}} "+$1" "$2"', "sh", String(line), file];
@@ -1139,8 +1125,9 @@ export default class Review extends View {
 
   // --- pickers --------------------------------------------------------------------------
 
-  openPicker(spec, cx) {
-    this.picker = { items: [], shown: [], selected: 0, loading: true, ...spec };
+  openPicker(spec: Spec, cx: Context) {
+    if (!this.repo) return;
+    this.picker = { files: [], items: [], shown: [], selected: 0, loading: true, ...spec };
     this.pickerInput.set_value("");
     this.pickerInput.focus();
     const repo = this.repo;
@@ -1154,7 +1141,7 @@ export default class Review extends View {
       } catch (e) {
         if (this.picker?.kind === spec.kind) {
           this.picker.loading = false;
-          this.picker.error = String(e?.message ?? e);
+          this.picker.error = String(e instanceof Error ? e.message : e);
         }
         cx.notify();
       }
@@ -1162,12 +1149,12 @@ export default class Review extends View {
     cx.notify();
   }
 
-  filterPicker(cx) {
+  filterPicker(cx: Context) {
     const p = this.picker;
     if (!p) return;
     const q = this.pickerInput.value().trim();
     if (p.kind === "search") return this.searchNow(q, cx);
-    const scored = p.items.map((it) => [fuzzyScore(q, `${it.label} ${it.detail ?? ""}`), it]).filter(([s]) => s >= 0);
+    const scored = p.items.map((it) => [fuzzyScore(q, `${it.label} ${it.detail ?? ""}`), it] as const).filter(([s]) => s >= 0);
     if (q) scored.sort((a, b) => a[0] - b[0]);
     p.shown = scored.map(([, it]) => it).slice(0, 300);
     p.selected = Math.max(
@@ -1177,22 +1164,23 @@ export default class Review extends View {
     cx.notify();
   }
 
-  pickSelected(shift, cx) {
+  pickSelected(shift: boolean, cx: Context) {
     const p = this.picker;
     if (!p) return;
     const item = p.shown[p.selected];
     const query = this.pickerInput.value().trim();
     if (!item && !(p.free && query)) return;
-    p.pick(item ?? null, { shift, query }, cx);
+    if (p.free) cx.spawn(async (cx) => p.pick(item ?? null, { shift, query }, cx));
+    else if (item) p.pick(item, { shift, query }, cx);
   }
 
-  closePicker(cx) {
+  closePicker(cx: Context) {
     this.picker = null;
     this.handle.focus();
     cx.notify();
   }
 
-  pickBase(cx) {
+  pickBase(cx: Context) {
     if (!this.repo) return;
     const current = store.get(this.storeKey("base"), null);
     this.openPicker(
@@ -1207,7 +1195,9 @@ export default class Review extends View {
         ],
         pick: async (item, { query }, cx) => {
           const ref = item ? (item.key === "auto" ? null : item.key) : query;
+          if (!this.repo) return;
           if (ref && !(await this.repo.resolve(ref))) {
+            if (!this.picker) return;
             this.picker.error = `Unknown ref: ${ref}`;
             cx.notify();
             return;
@@ -1225,7 +1215,7 @@ export default class Review extends View {
     );
   }
 
-  pickCommits(cx) {
+  pickCommits(cx: Context) {
     if (!this.repo) return;
     this.openPicker(
       {
@@ -1236,11 +1226,11 @@ export default class Review extends View {
           const log = await repo.log(300);
           this.pickerLog = log;
           const r = this.commitPick && commitRange(this.commitPick.log, this.commitPick.from, this.commitPick.to);
-          const inRange = new Set();
+          const inRange = new Set<string>();
           if (r) {
             const a = log.findIndex((c) => c.hash === r.tip),
               b = log.findIndex((c) => c.hash === r.older);
-            if (a >= 0 && b >= 0) for (let i = a; i <= b; i++) inRange.add(log[i].hash);
+            if (a >= 0 && b >= 0) for (const c of log.slice(a, b + 1)) inRange.add(c.hash);
           }
           return log.map((c) => ({
             key: c.hash,
@@ -1265,7 +1255,7 @@ export default class Review extends View {
     );
   }
 
-  pickWorktree(cx) {
+  pickWorktree(cx: Context) {
     if (!this.repo) return;
     const on = this.repo.on,
       root = this.repo.root;
@@ -1292,7 +1282,7 @@ export default class Review extends View {
     );
   }
 
-  pickAgent(cx) {
+  pickAgent(cx: Context) {
     const mine = new Set(this.candidates().map((a) => a.address));
     const list = [...agents()].sort((a, b) => Number(mine.has(b.address)) - Number(mine.has(a.address)));
     this.openPicker(
@@ -1316,7 +1306,7 @@ export default class Review extends View {
     );
   }
 
-  openSearch(cx) {
+  openSearch(cx: Context) {
     if (!this.repo) return;
     this.openPicker(
       {
@@ -1329,7 +1319,7 @@ export default class Review extends View {
         },
         pick: (item, _o, cx) => {
           this.closePicker(cx);
-          this.openPath(item.path, item.line ?? null, cx);
+          if (item.path) this.openPath(item.path, item.line ?? null, cx);
         },
       },
       cx,
@@ -1337,14 +1327,16 @@ export default class Review extends View {
   }
 
   // File names filter at once; code search waits for a pause in typing.
-  searchNow(q, cx) {
+  searchNow(q: string, cx: Context) {
     const p = this.picker;
+    if (!p || !this.repo) return;
+    const repo = this.repo;
     const files = (this.all?.files ?? [])
-      .map((path) => [fuzzyScore(q, path), path])
+      .map((path) => [fuzzyScore(q, path), path] as const)
       .filter(([s]) => q && s >= 0)
       .sort((a, b) => a[0] - b[0])
       .slice(0, q.length >= 2 ? 12 : 40)
-      .map(([, path]) => ({ key: `f:${path}`, label: path.split("/").pop(), detail: path, path }));
+      .map(([, path]) => ({ key: `f:${path}`, label: path.split("/").pop() ?? path, detail: path, path }));
     p.files = files;
     p.query = q;
     p.shown = [...files, ...(p.hits?.query === q ? p.hits.items : [])];
@@ -1354,7 +1346,7 @@ export default class Review extends View {
       cx.timer.after(300, (cx) => {
         if (serial !== this.searchSerial || this.picker !== p) return;
         cx.spawn(async (cx) => {
-          const hits = await this.repo.grep(q);
+          const hits = await repo.grep(q);
           if (serial !== this.searchSerial || this.picker !== p) return;
           p.hits = {
             query: q,
@@ -1377,7 +1369,7 @@ export default class Review extends View {
 
   // --- commands -------------------------------------------------------------------------
 
-  onKey(e, cx) {
+  onKey(e: KeyEvent, cx: Context) {
     const k = e.keystroke;
     if (this.picker) {
       if (k === "escape") this.closePicker(cx);
@@ -1416,12 +1408,12 @@ export default class Review extends View {
     }
     if (this.overlay) return;
     const { control, alt, platform } = e.modifiers;
-    const command = KEYS[k] ?? (control || alt || platform ? undefined : KEYS[e.key_char]);
+    const command = KEYS[k] ?? (control || alt || platform ? undefined : KEYS[e.key_char ?? ""]);
     if (command && this.command(command, cx)) cx.stop_propagation();
   }
 
   // Keys and `review.<command>` bindings share these names.
-  command(name, cx) {
+  command(name: string, cx: Context) {
     const files = this.area === "files" && !this.nav.hidden && this.tab !== "pr";
     switch (name) {
       case "down":
@@ -1540,7 +1532,7 @@ export default class Review extends View {
         break;
       case "nav-position": {
         const order = ["left", "bottom", "right", "top"];
-        this.setNav({ position: order[(order.indexOf(this.nav.position) + 1) % order.length] });
+        this.setNav({ position: order[(order.indexOf(this.nav.position) + 1) % order.length] ?? "left" });
         break;
       }
       case "select":
@@ -1622,25 +1614,25 @@ export default class Review extends View {
     return true;
   }
 
-  toggleSplit(cx) {
+  toggleSplit(cx: Context) {
     this.split = !this.split;
     store.set("review.split", this.split);
     if (this.split) this.side = this.sideFor(this.rows[this.cursor], "new");
     cx.notify();
   }
 
-  setNav(patch) {
+  setNav(patch: Partial<Nav>) {
     this.nav = { ...this.nav, ...patch };
     store.set("review.nav", this.nav);
   }
 
   openSettings() {
-    this.prefixInput.set_value(store.get("review.prefix", ""));
-    this.editorInput.set_value(store.get("review.editor", ""));
+    this.prefixInput.set_value(store.get("review.prefix", "") ?? "");
+    this.editorInput.set_value(store.get("review.editor", "") ?? "");
     this.overlay = "settings";
   }
 
-  closeOverlay(cx) {
+  closeOverlay(cx: Context) {
     if (this.overlay === "settings") {
       store.set("review.prefix", this.prefixInput.value().trim());
       store.set("review.editor", this.editorInput.value().trim());
@@ -1653,14 +1645,14 @@ export default class Review extends View {
   // --- layout of the diff -----------------------------------------------------------------
 
   metrics() {
-    const size = Math.max(10, Math.min(18, (settings().font_size ?? 14) - 1));
+    const size = Math.max(10, Math.min(18, (preferences().font_size ?? 14) - 1));
     const row = Math.ceil(size * 1.65),
       char = size * 0.6;
     return { size, row, char, gutter: Math.ceil((this.numberChars ?? 3) * char) + 10 };
   }
 
   // How many columns of text fit, per mode; Infinity when not wrapping.
-  columns(m, mode) {
+  columns(m: Metrics, mode: string) {
     if (!this.wrap) return Infinity;
     const scroll = 14;
     if (mode === "split") return Math.floor((this.diffWidth / 2 - 3 - m.gutter - 10 - scroll / 2) / m.char);
@@ -1669,23 +1661,26 @@ export default class Review extends View {
   }
 
   // The virtual list's items: diff rows (or split pairs) with their comment cards after them.
-  items(m) {
+  items(m: Metrics) {
     const mode = this.mode(),
       cols = this.columns(m, mode);
-    const items = [],
-      heights = [];
-    const after = new Map();
+    const items: Item[] = [],
+      heights: number[] = [];
+    const after = new Map<number, ReturnType<Review["placed"]>>();
     for (const p of this.placed()) {
       if (p.i < 0) continue;
       const at = mode === "split" ? this.pairOf[p.i] : p.i;
-      if (!after.has(at)) after.set(at, []);
-      after.get(at).push(p);
+      if (at === undefined) continue;
+      const group = after.get(at) ?? [];
+      group.push(p);
+      after.set(at, group);
     }
-    const lines = (row) => (row && row.kind !== "@" && cols !== Infinity ? wrapPoints(row.text, cols).length : 1);
+    const lines = (row: Row | null | undefined) => (row && row.kind !== "@" && cols !== Infinity ? wrapPoints(row.text, cols).length : 1);
     const count = mode === "split" ? this.pairs.length : this.rows.length;
     for (let i = 0; i < count; i++) {
       if (mode === "split") {
         const pair = this.pairs[i];
+        if (!pair) continue;
         items.push({ key: `p:${i}`, pair: i });
         heights.push(m.row * (pair.hunk ? 1 : Math.max(lines(pair.left), lines(pair.right))));
       } else {
@@ -1704,17 +1699,17 @@ export default class Review extends View {
     return Math.max(240, Math.min(760, this.diffWidth - 40));
   }
 
-  commentHeight(c) {
+  commentHeight(c: Comment) {
     const perLine = Math.max(10, Math.floor((this.commentWidth() - 28) / 7));
     const lines = c.text.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(displayColumns(l) / perLine)), 0);
     return 40 + lines * 20;
   }
 
-  itemAt(y, built) {
+  itemAt(y: number, built: Built) {
     let top = 0;
     for (let i = 0; i < built.heights.length; i++) {
-      if (y < top + built.heights[i]) return i;
-      top += built.heights[i];
+      if (y < top + (built.heights[i] ?? 0)) return i;
+      top += built.heights[i] ?? 0;
     }
     return built.heights.length - 1;
   }
@@ -1726,27 +1721,29 @@ export default class Review extends View {
     const index = built.items.findIndex((it) => it.key === key);
     if (index < 0) return;
     let top = 0;
-    for (let i = 0; i < index; i++) top += built.heights[i];
+    for (let i = 0; i < index; i++) top += built.heights[i] ?? 0;
     const y = this.list.offset().y,
       h = this.list.viewport_size().height;
-    if (!h || top < y || top + built.heights[index] > y + h) this.list.scroll_to_item(index, "center");
+    if (!h || top < y || top + (built.heights[index] ?? 0) > y + h) this.list.scroll_to_item(index, "center");
   }
 
   // The unified row a press at x lands on, for an item.
-  rowOfItem(item, x) {
+  rowOfItem(item: Item, x: number) {
+    if (item.comment) return null;
     if (item.row !== undefined) return { index: item.row, side: null };
     const pair = this.pairs[item.pair];
     if (!pair) return null;
     if (pair.hunk) return { index: pair.hunk.index, side: null };
     // The halves share the scrolled width, which can be wider than the pane.
-    const zoom = settings().zoom ?? 1;
+    const zoom = preferences().zoom ?? 1;
     const width = Math.max(this.diffWidth, this.scrollWidth || 0);
     const left = x + this.listX.offset().x / zoom < width / 2;
     const row = left ? (pair.left ?? pair.right) : (pair.right ?? pair.left);
+    if (!row) return null;
     return { index: row.index, side: this.sideFor(row, left ? "old" : "new") };
   }
 
-  onItemClick(key, cx) {
+  onItemClick(key: string, cx: Context) {
     this.handle.focus();
     this.area = "diff";
     if (this.dragMoved) {
@@ -1775,9 +1772,9 @@ export default class Review extends View {
   }
 
   // Dragging over lines selects them; the click that ends the drag is then ignored.
-  onDrag(e, cx) {
+  onDrag(e: MouseMoveEvent, cx: Context) {
     if (e.pressed_button !== "left" || !this.press || this.press.y === undefined) return;
-    const zoom = settings().zoom ?? 1;
+    const zoom = preferences().zoom ?? 1;
     const built = this.items(this.metrics());
     const y = (e.local_position?.y ?? 0) / zoom + this.list.offset().y;
     const item = built.items[this.itemAt(y, built)];
@@ -1797,7 +1794,7 @@ export default class Review extends View {
 
   // --- rendering ------------------------------------------------------------------------
 
-  render(cx) {
+  render(cx: Context) {
     if (!checking()) {
       this.claimPane(cx);
       this.takeOpen(cx);
@@ -1813,7 +1810,7 @@ export default class Review extends View {
       }
     }
     if (this.rows.length && this.pendingLine !== null && this.pendingLine !== undefined) this.applyPendingLine();
-    const t = theme();
+    const t = reviewTheme();
     const pos = this.nav.position,
       narrow = this.size.width > 0 && this.size.width < 640;
     const vertical = pos === "top" || pos === "bottom" || narrow;
@@ -1838,7 +1835,7 @@ export default class Review extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .on_size_change((size, cx) => {
-        const zoom = settings().zoom ?? 1;
+        const zoom = preferences().zoom ?? 1;
         this.size = { width: size.width / zoom, height: size.height / zoom };
         cx.notify();
       })
@@ -1848,8 +1845,8 @@ export default class Review extends View {
           .flex_1()
           .min_h(0)
           .w_full()
-          .when(Boolean(first), (el) => el.child(first))
-          .when(Boolean(second), (el) => el.child(second)),
+          .when(Boolean(first), (el) => el.child(first ?? div()))
+          .when(Boolean(second), (el) => el.child(second ?? div())),
       )
       .child(this.renderFooter(t))
       .when(Boolean(this.picker), (el) => el.child(this.renderPicker(t)))
@@ -1857,7 +1854,7 @@ export default class Review extends View {
       .when(this.overlay === "settings", (el) => el.child(this.renderSettings(t)));
   }
 
-  segment(t, id, label, active, onClick, tip = null) {
+  segment(t: Theme, id: string, label: string, active: boolean, onClick: Action, tip: string | null = null) {
     const el = div()
       .id(id)
       .px(10)
@@ -1878,7 +1875,7 @@ export default class Review extends View {
   }
 
   // Segments sit in a recessed track; only the chosen one is lit.
-  group(t, children) {
+  group(t: Theme, children: El[]) {
     return h_flex()
       .flex_none()
       .gap(2)
@@ -1889,7 +1886,7 @@ export default class Review extends View {
   }
 
   /** A trigger for a menu: its current value and a chevron. */
-  dropdown(t, id, label, tip, open) {
+  dropdown(t: Theme, id: string, label: string, tip: string, open: boolean) {
     return h_flex()
       .id(id)
       .h(26)
@@ -1908,7 +1905,7 @@ export default class Review extends View {
   }
 
   /** A menu under its trigger; `this.openMenu` names the one that is open. */
-  menu(t, id, trigger, items) {
+  menu(t: Theme, id: string, trigger: El, items: El[]) {
     return Popover.new(id)
       .open(this.openMenu === id)
       .anchor("top_left")
@@ -1935,7 +1932,7 @@ export default class Review extends View {
       );
   }
 
-  menuItem(t, id, label, checked, key, onClick) {
+  menuItem(t: Theme, id: string, label: string, checked: boolean, key: string, onClick: Action) {
     return h_flex()
       .id(id)
       .h(HEIGHT.row)
@@ -1961,7 +1958,7 @@ export default class Review extends View {
       .child(div().flex_none().text_size(TEXT.meta).text_color(t.dim).child(key));
   }
 
-  renderHeader(t) {
+  renderHeader(t: Theme) {
     const name = this.repo?.root.split("/").filter(Boolean).pop() ?? "";
     const add = this.files.reduce((n, f) => n + f.add, 0),
       del = this.files.reduce((n, f) => n + f.del, 0);
@@ -2033,7 +2030,7 @@ export default class Review extends View {
             this.menu(
               t,
               "scope-menu",
-              this.dropdown(t, "scope-trigger", scope.label, "What to compare (u b t g)", this.openMenu === "scope-menu"),
+              this.dropdown(t, "scope-trigger", scope?.label ?? this.scope, "What to compare (u b t g)", this.openMenu === "scope-menu"),
               SCOPES.map((s) => this.menuItem(t, `scope-${s.id}`, s.label, this.scope === s.id, s.key, (cx) => this.setScope(s.id, cx))),
             ),
           )
@@ -2062,7 +2059,13 @@ export default class Review extends View {
         div()
           .flex_1()
           .min_w(0)
-          .when(changes && Boolean(this.message), (e) => e.truncate().text_size(TEXT.meta).text_color(t.dim).child(this.message)),
+          .when(changes && Boolean(this.message), (e) =>
+            e
+              .truncate()
+              .text_size(TEXT.meta)
+              .text_color(t.dim)
+              .child(this.message ?? ""),
+          ),
       )
       .when(diffTab, (el) =>
         el
@@ -2109,9 +2112,9 @@ export default class Review extends View {
       );
   }
 
-  renderNav(t, vertical) {
+  renderNav(t: Theme, vertical: boolean) {
     const rows = this.navRows();
-    const counts = new Map();
+    const counts = new Map<string, number>();
     for (const c of this.comments) counts.set(c.file, (counts.get(c.file) ?? 0) + 1);
     const focused = this.area === "files";
     const empty = this.error || this.message || (this.loading ? "Loading…" : this.tab === "files" ? "No files" : "No changes");
@@ -2121,9 +2124,13 @@ export default class Review extends View {
           .flex_none()
           .h(Math.min(220, Math.max(80, rows.length * NAV_ROW + 34)))
       : div().w(this.nav.width).flex_none().h_full();
-    const edge = { left: "border_r", right: "border_l", top: "border_b", bottom: "border_t" }[
-      vertical && this.nav.position !== "top" && this.nav.position !== "bottom" ? "top" : this.nav.position
-    ];
+    const edge: Record<string, "border_r" | "border_l" | "border_b" | "border_t"> = {
+      left: "border_r",
+      right: "border_l",
+      top: "border_b",
+      bottom: "border_t",
+    } as const;
+    const border = edge[vertical && this.nav.position !== "top" && this.nav.position !== "bottom" ? "top" : this.nav.position];
     const title =
       this.tab === "files"
         ? `${plural(this.all?.files.length ?? 0, "file")}${this.all?.truncated ? " (first 50,000)" : ""}`
@@ -2133,7 +2140,7 @@ export default class Review extends View {
       "review-nav",
       rows.length,
       NAV_ROW,
-      (i) => rows[i].key,
+      (i) => rows[i]?.key ?? String(i),
       (range) =>
         rows.slice(range.start, range.end).map((r, k) => {
           const i = range.start + k,
@@ -2160,7 +2167,7 @@ export default class Review extends View {
                 : div().w(11).flex_none(),
             )
             .child(
-              image(iconFor(r.name.split("/").pop(), { dir: Boolean(r.dir), open: r.open, dark }))
+              image(iconFor(r.name.split("/").pop() ?? r.name, { dir: Boolean(r.dir), open: !!r.open, dark }))
                 .size(15)
                 .flex_none(),
             )
@@ -2177,7 +2184,12 @@ export default class Review extends View {
             )
             .when(Boolean(r.change), (e) =>
               e.child(
-                div().flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, r.change.status)).child(r.change.status),
+                div()
+                  .flex_none()
+                  .text_size(TEXT.meta)
+                  .font_medium()
+                  .text_color(changeColor(t, r.change?.status ?? ""))
+                  .child(r.change?.status ?? ""),
               ),
             )
             .when(r.add > 0 && (!r.dir || !r.open), (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${r.add}`)))
@@ -2194,7 +2206,7 @@ export default class Review extends View {
         } else this.pickFile(key.slice(2), cx);
       })
       .size_full();
-    return box[edge](1)
+    return box[border ?? "border_r"](1)
       .border_color(focused ? t.accent : t.border)
       .bg(t.chrome)
       .flex()
@@ -2218,7 +2230,7 @@ export default class Review extends View {
       );
   }
 
-  renderContent(t) {
+  renderContent(t: Theme) {
     const stale = this.placed().filter((p) => p.i < 0).length;
     const markdown = this.markdown !== null && this.wantsMarkdown();
     return v_flex()
@@ -2237,11 +2249,16 @@ export default class Review extends View {
             .text_size(TEXT.meta)
             .text_color(t.muted)
             .child(
-              image(iconFor(this.open.split("/").pop(), { dark: settings()?.dark !== false }))
+              image(iconFor(this.open?.split("/").pop() ?? "", { dark: settings()?.dark !== false }))
                 .size(14)
                 .flex_none(),
             )
-            .child(div().min_w(0).truncate().child(this.open))
+            .child(
+              div()
+                .min_w(0)
+                .truncate()
+                .child(this.open ?? ""),
+            )
             .when(stale > 0, (e) =>
               e.child(
                 div()
@@ -2280,7 +2297,7 @@ export default class Review extends View {
             t,
             "find",
             this.findInput,
-            this.find.matches.length
+            this.find?.matches.length
               ? `${this.find.at + 1}/${this.find.matches.length}`
               : this.findInput.value()
                 ? "no matches"
@@ -2293,7 +2310,7 @@ export default class Review extends View {
       .when(Boolean(this.composing), (el) => el.child(this.renderComposer(t)));
   }
 
-  renderBar(t, id, input, hint) {
+  renderBar(t: Theme, id: string, input: InputState, hint: string) {
     return h_flex()
       .flex_none()
       .h(HEIGHT.toolbar)
@@ -2343,7 +2360,7 @@ export default class Review extends View {
       );
   }
 
-  renderMarkdown(t) {
+  renderMarkdown(_t: Theme) {
     return v_flex()
       .id("review-md")
       .flex_1()
@@ -2351,18 +2368,23 @@ export default class Review extends View {
       .overflow_y_scrollbar()
       .px(18)
       .py(14)
-      .child(TextView.markdown(`review-md-${this.open}`, this.markdown).raw_html(false).selectable(true).text_size(TEXT.body));
+      .child(
+        TextView.markdown(`review-md-${this.open}`, this.markdown ?? "")
+          .raw_html(false)
+          .selectable(true)
+          .text_size(TEXT.body),
+      );
   }
 
-  renderDiff(t) {
+  renderDiff(t: Theme) {
     const m = this.metrics();
     const built = this.items(m);
     const [lo, hi] = this.selectedRange();
-    const marked = new Set();
+    const marked = new Set<string>();
     for (const c of this.fileComments()) for (let n = c.start; n <= c.end; n++) marked.add(`${c.side}:${n}`);
     const found = new Set(this.find?.matches ?? []);
     const ctx = { t, m, lo, hi, marked, found, lang: languageOf(this.open), cols: built.cols, mode: built.mode };
-    const font = settings().font_family ?? "JetBrains Mono";
+    const font = preferences().font_family ?? "JetBrains Mono";
     const scrollX = !this.wrap;
     const text = this.longest * m.char;
     const minWidth = !scrollX
@@ -2379,7 +2401,7 @@ export default class Review extends View {
       "review-diff",
       built.items.length,
       built.heights,
-      (i) => built.items[i].key,
+      (i) => built.items[i]?.key ?? String(i),
       (range) =>
         built.items
           .slice(range.start, range.end)
@@ -2408,11 +2430,11 @@ export default class Review extends View {
       .font_family(font)
       .text_size(m.size)
       .on_size_change((size, cx) => {
-        this.diffWidth = size.width / (settings().zoom ?? 1);
+        this.diffWidth = size.width / (preferences().zoom ?? 1);
         cx.notify();
       })
       .on_mouse_down("left", (e, _cx) => {
-        const zoom = settings().zoom ?? 1;
+        const zoom = preferences().zoom ?? 1;
         this.press = {
           x: (e.local_position?.x ?? 0) / zoom,
           y: (e.local_position?.y ?? 0) / zoom,
@@ -2445,17 +2467,18 @@ export default class Review extends View {
             .left(14)
             .text_size(TEXT.ui)
             .text_color(this.error ? t.ansi1 : t.dim)
-            .font_family(settings().ui_font_family ?? "Geist")
-            .child(placeholder),
+            .font_family(preferences().ui_font_family ?? "Geist")
+            .child(placeholder ?? ""),
         ),
       );
   }
 
-  renderItem(item, ctx) {
+  renderItem(item: Item, ctx: Paint) {
     const { t, m } = ctx;
     if (item.comment) return this.renderComment(item.comment, item.stale, t);
     if (item.row !== undefined) return this.renderRow(item.row, ctx);
     const pair = this.pairs[item.pair];
+    if (!pair) return div();
     if (pair.hunk) return this.hunkRow(pair.hunk, t, m);
     const li = pair.left?.index ?? -1,
       ri = pair.right?.index ?? -1;
@@ -2467,7 +2490,7 @@ export default class Review extends View {
       .child(this.half(pair.right, ri, "new", ctx));
   }
 
-  hunkRow(row, t, m) {
+  hunkRow(row: Row, t: Theme, m: Metrics) {
     return div()
       .w_full()
       .h(m.row)
@@ -2482,12 +2505,12 @@ export default class Review extends View {
       .child(row.text);
   }
 
-  tint(kind, t) {
-    return kind === "+" ? t.ansi2 + "1f" : kind === "-" ? t.ansi1 + "1f" : null;
+  tint(kind: string, t: Theme): Color | null {
+    return kind === "+" ? `${t.ansi2}1f` : kind === "-" ? `${t.ansi1}1f` : null;
   }
 
   // The text of a row as highlighted spans, cut into wrapped lines.
-  textLines(row, { t, m, lang, cols }) {
+  textLines(row: Row, { t, m, lang, cols }: Paint) {
     const spans = lang ? tokenize(row.text, lang) : [{ text: row.text, kind: null }];
     const colors = { keyword: t.ansi5, string: t.ansi3, comment: t.dim, number: t.ansi6, type: t.ansi4, call: t.ansi12 ?? t.ansi4 };
     const points = cols === Infinity ? [0] : wrapPoints(row.text, cols);
@@ -2502,15 +2525,16 @@ export default class Review extends View {
     });
   }
 
-  renderRow(i, ctx) {
+  renderRow(i: number, ctx: Paint) {
     const { t, m, lo, hi, marked, found, mode } = ctx;
     const row = this.rows[i];
+    if (!row) return div();
     if (row.kind === "@") return this.hunkRow(row, t, m);
     if (row.kind === "") return div().w_full().h(m.row).flex_none().px(12).flex().items_center().text_color(t.dim).child(row.text);
     const selected = i >= lo && i <= hi && (this.anchor >= 0 || i === this.cursor);
     const commented = (marked.has(`new:${row.new}`) && row.kind !== "-") || (marked.has(`old:${row.old}`) && row.kind !== "+");
-    const bg = selected ? t.selection : found.has(i) ? t.ansi3 + "38" : this.tint(row.kind, t);
-    const num = (n) =>
+    const bg: Color | null = selected ? t.selection : found.has(i) ? `${t.ansi3}38` : this.tint(row.kind, t);
+    const num = (n: number | undefined) =>
       div()
         .w(m.gutter)
         .h(m.row)
@@ -2525,7 +2549,7 @@ export default class Review extends View {
       .w_full()
       .flex_none()
       .items_start()
-      .when(Boolean(bg), (e) => e.bg(bg))
+      .when(Boolean(bg), (e) => e.bg(bg ?? t.background))
       .child(
         div()
           .w(3)
@@ -2552,16 +2576,16 @@ export default class Review extends View {
       .child(v_flex().flex_1().min_w(0).children(this.textLines(row, ctx)));
   }
 
-  half(row, i, side, ctx) {
+  half(row: Row | null | undefined, i: number, side: Side, ctx: Paint) {
     const { t, m, lo, hi, marked, found } = ctx;
     const el = h_flex().flex_1().min_w(0).self_stretch().items_start();
-    if (!row) return el.bg(t.raised + "80");
+    if (!row) return el.bg(`${t.raised}80`);
     const selected = i >= lo && i <= hi && (this.anchor >= 0 || i === this.cursor) && this.side === side;
     const n = side === "old" ? row.old : row.new;
     const commented = marked.has(`${side}:${n}`);
-    const bg = selected ? t.selection : found.has(i) ? t.ansi3 + "38" : this.tint(row.kind, t);
+    const bg: Color | null = selected ? t.selection : found.has(i) ? `${t.ansi3}38` : this.tint(row.kind, t);
     return el
-      .when(Boolean(bg), (e) => e.bg(bg))
+      .when(Boolean(bg), (e) => e.bg(bg ?? t.background))
       .child(
         div()
           .w(3)
@@ -2585,7 +2609,7 @@ export default class Review extends View {
       .child(v_flex().flex_1().min_w(0).overflow_hidden().children(this.textLines(row, ctx)));
   }
 
-  renderComment(c, stale, t) {
+  renderComment(c: Comment, stale: boolean, t: Theme) {
     return div()
       .w_full()
       .h(this.commentHeight(c))
@@ -2604,7 +2628,7 @@ export default class Review extends View {
           .border_1()
           .border_color(stale ? t.border : t.accent)
           .bg(t.surface)
-          .font_family(settings().ui_font_family ?? "Geist")
+          .font_family(preferences().ui_font_family ?? "Geist")
           .text_size(TEXT.body)
           .cursor_pointer()
           .child(
@@ -2617,8 +2641,9 @@ export default class Review extends View {
       );
   }
 
-  renderComposer(t) {
+  renderComposer(t: Theme) {
     const draft = this.composing;
+    if (!draft) return div();
     return v_flex()
       .flex_none()
       .p(10)
@@ -2657,14 +2682,14 @@ export default class Review extends View {
           .gap(8)
           .justify_end()
           .when(draft.id !== null, (el) =>
-            el.child(this.button(t, "composer-delete", "Delete", false, (cx) => this.deleteComment(draft.id, cx))),
+            el.child(this.button(t, "composer-delete", "Delete", false, (cx) => draft.id !== null && this.deleteComment(draft.id, cx))),
           )
           .child(this.button(t, "composer-cancel", "Cancel", false, (cx) => this.cancelComment(cx)))
           .child(this.button(t, "composer-save", "Save", true, (cx) => this.saveComment(cx))),
       );
   }
 
-  renderCommentList(t) {
+  renderCommentList(t: Theme) {
     const sorted = [...this.comments].sort(byPlace);
     const staleIds = new Set(
       this.placed()
@@ -2741,7 +2766,7 @@ export default class Review extends View {
                 )
                 .child(
                   div()
-                    .font_family(settings().font_family ?? "JetBrains Mono")
+                    .font_family(preferences().font_family ?? "JetBrains Mono")
                     .text_size(TEXT.meta)
                     .text_color(t.dim)
                     .whitespace_normal()
@@ -2756,23 +2781,17 @@ export default class Review extends View {
 
   // --- PR tab -----------------------------------------------------------------------------
 
-  renderPr(t) {
+  renderPr(t: Theme) {
     const state = this.pr;
-    const message = (text, color = t.dim) => div().p(16).text_size(TEXT.body).text_color(color).child(text);
+    const message = (text: string, color: Color = t.dim) => div().p(16).text_size(TEXT.body).text_color(color).child(text);
     if (!this.repo) return message(this.error ?? "No repository");
     if (!state || state.loading) return message("Loading the pull request…");
     if (state.error) return message(state.error, t.ansi1);
     if (state.none) return message(state.reason ?? `No pull request for ${this.branch}.`);
     const pr = state.pr;
-    const pill = (text, color) =>
-      div()
-        .px(8)
-        .py(1)
-        .rounded(RADIUS.card)
-        .text_size(TEXT.meta)
-        .bg(color + "30")
-        .text_color(color)
-        .child(text);
+    if (!pr) return message("No pull request");
+    const pill = (text: string, color: Color) =>
+      div().px(8).py(1).rounded(RADIUS.card).text_size(TEXT.meta).bg(`${color}30`).text_color(color).child(text);
     const stateColor = { open: t.ansi2, merged: t.ansi5, closed: t.ansi1 }[pr.state];
     const sync = pr.sync
       ? pr.sync.ahead && pr.sync.behind
@@ -2783,7 +2802,7 @@ export default class Review extends View {
             ? `${pr.sync.behind} behind the PR`
             : "in sync"
       : "PR head not fetched";
-    const dot = { success: t.ansi2, failure: t.ansi1, running: t.muted, pending: t.dim, skipped: t.dim };
+    const dot: Record<string, Color> = { success: t.ansi2, failure: t.ansi1, running: t.muted, pending: t.dim, skipped: t.dim };
     const checks = [...pr.checks].sort(
       (a, b) =>
         ["failure", "running", "pending", "success", "skipped"].indexOf(a.status) -
@@ -2820,10 +2839,10 @@ export default class Review extends View {
                   .flex_wrap()
                   .text_size(TEXT.ui)
                   .text_color(t.muted)
-                  .child(pill(pr.draft ? "draft" : pr.state, pr.draft ? t.dim : stateColor))
+                  .child(pill(pr.draft ? "draft" : pr.state, pr.draft ? t.dim : (stateColor ?? t.dim)))
                   .child(div().child(`${pr.author} · ${pr.head}${pr.fork ? " (fork)" : ""} → ${pr.base}`))
                   .when(pr.merge !== "clean", (e) => e.child(pill(pr.merge, t.ansi1)))
-                  .when(Boolean(pr.decision), (e) => e.child(pill(pr.decision.toLowerCase().replace(/_/g, " "), t.muted)))
+                  .when(Boolean(pr.decision), (e) => e.child(pill((pr.decision ?? "").toLowerCase().replace(/_/g, " "), t.muted)))
                   .child(div().text_color(t.dim).child(sync)),
               ),
           )
@@ -2852,7 +2871,13 @@ export default class Review extends View {
                           .border_1()
                           .border_color(t.border)
                           .text_size(TEXT.meta)
-                          .child(div().w(7).h(7).rounded(RADIUS.badge).bg(dot[c.status]))
+                          .child(
+                            div()
+                              .w(7)
+                              .h(7)
+                              .rounded(RADIUS.badge)
+                              .bg(dot[c.status] ?? t.dim),
+                          )
                           .child(c.name),
                       ),
                     ),
@@ -2880,15 +2905,9 @@ export default class Review extends View {
       .child(Scrollbar.vertical("review-pr").absolute().inset_0());
   }
 
-  renderPrCard(c, i, t) {
-    const tag = (text, color) =>
-      div()
-        .px(6)
-        .rounded(RADIUS.badge)
-        .text_size(TEXT.meta)
-        .bg(color + "30")
-        .text_color(color)
-        .child(text);
+  renderPrCard(c: Pr["cards"][number], i: number, t: Theme) {
+    const tag = (text: string, color: Color) =>
+      div().px(6).rounded(RADIUS.badge).text_size(TEXT.meta).bg(`${color}30`).text_color(color).child(text);
     return v_flex()
       .id(`pr-card-${i}`)
       .flex_none()
@@ -2916,7 +2935,7 @@ export default class Review extends View {
                   .cursor_pointer()
                   .hover((s) => s.underline())
                   .tooltip("Open this file")
-                  .on_click((_e, cx) => this.openPath(c.path, c.line, cx)),
+                  .on_click((_e, cx) => c.path && this.openPath(c.path, c.line ?? null, cx)),
               )
               .child(c.anchor),
           )
@@ -2932,11 +2951,11 @@ export default class Review extends View {
             .py(4)
             .rounded(RADIUS.control)
             .bg(t.background)
-            .font_family(settings().font_family ?? "JetBrains Mono")
+            .font_family(preferences().font_family ?? "JetBrains Mono")
             .text_size(TEXT.meta)
             .text_color(t.dim)
             .whitespace_normal()
-            .child(c.snippet.split("\n").slice(-4).join("\n")),
+            .child((c.snippet ?? "").split("\n").slice(-4).join("\n")),
         ),
       )
       .child(c.body.trim() ? TextView.markdown(`pr-card-body-${i}`, c.body).raw_html(false).selectable(true).text_size(TEXT.body) : div())
@@ -2961,12 +2980,12 @@ export default class Review extends View {
 
   // --- overlays ---------------------------------------------------------------------------
 
-  dialog(t, id, width, body, onClose) {
+  dialog(t: Theme, id: string, width: number, body: El, onClose: Action) {
     return div()
       .id(`${id}-backdrop`)
       .absolute()
       .inset_0()
-      .bg(t.canvas + "99")
+      .bg(`${t.canvas}99`)
       .flex()
       .flex_col()
       .items_center()
@@ -2988,8 +3007,9 @@ export default class Review extends View {
       );
   }
 
-  renderPicker(t) {
+  renderPicker(t: Theme) {
     const p = this.picker;
+    if (!p) return div();
     const rows = p.shown.map((it, i) =>
       h_flex()
         .id(`pick-${p.kind}-${i}`)
@@ -3005,7 +3025,7 @@ export default class Review extends View {
         .hover((s) => s.bg(t.hover))
         .on_click((e, cx) => {
           p.selected = i;
-          p.pick(it, { shift: e.modifiers.shift, query: this.pickerInput.value().trim() }, cx);
+          this.pickSelected(e.modifiers.shift, cx);
         })
         .when(Boolean(it.status), (e) =>
           e.child(
@@ -3013,13 +3033,13 @@ export default class Review extends View {
               .w(8)
               .h(8)
               .rounded(RADIUS.badge)
-              .bg(t[it.status] ?? t.unknown),
+              .bg(t.status(it.status ?? "unknown")),
           ),
         )
         .when(it.mark || it.current, (e) => e.child(div().w(6).h(6).rounded(RADIUS.badge).bg(t.accent)))
         .when(Boolean(it.path), (e) =>
           e.child(
-            image(iconFor(it.path.split("/").pop(), { dark: settings()?.dark !== false }))
+            image(iconFor(it.path?.split("/").pop() ?? "", { dark: settings()?.dark !== false }))
               .size(15)
               .flex_none(),
           ),
@@ -3032,10 +3052,18 @@ export default class Review extends View {
               div()
                 .truncate()
                 .text_size(TEXT.body)
-                .when(Boolean(it.code), (e) => e.font_family(settings().font_family ?? "JetBrains Mono").text_size(TEXT.ui))
+                .when(Boolean(it.code), (e) => e.font_family(preferences().font_family ?? "JetBrains Mono").text_size(TEXT.ui))
                 .child(it.label),
             )
-            .when(Boolean(it.detail), (e) => e.child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(it.detail))),
+            .when(Boolean(it.detail), (e) =>
+              e.child(
+                div()
+                  .truncate()
+                  .text_size(TEXT.meta)
+                  .text_color(t.dim)
+                  .child(it.detail ?? ""),
+              ),
+            ),
         ),
     );
     const status = p.error
@@ -3079,7 +3107,16 @@ export default class Review extends View {
                 .child(Input.new(this.pickerInput).w_full().text_size(TEXT.body)),
             ),
         )
-        .when(Boolean(p.hint), (e) => e.child(div().px(14).pt(6).text_size(TEXT.meta).text_color(t.dim).child(p.hint)))
+        .when(Boolean(p.hint), (e) =>
+          e.child(
+            div()
+              .px(14)
+              .pt(6)
+              .text_size(TEXT.meta)
+              .text_color(t.dim)
+              .child(p.hint ?? ""),
+          ),
+        )
         .child(
           v_flex()
             .id("review-picker-list")
@@ -3095,7 +3132,7 @@ export default class Review extends View {
                   .p(8)
                   .text_size(TEXT.ui)
                   .text_color(p.error ? t.ansi1 : t.dim)
-                  .child(status),
+                  .child(status ?? ""),
               ),
             )
             .children(rows),
@@ -3104,9 +3141,9 @@ export default class Review extends View {
     );
   }
 
-  renderHelp(t) {
-    const mono = settings().font_family ?? "JetBrains Mono";
-    const section = ([name, keys]) =>
+  renderHelp(t: Theme) {
+    const mono = preferences().font_family ?? "JetBrains Mono";
+    const section = ([name, keys]: Section) =>
       v_flex()
         .gap(3)
         .child(div().text_size(TEXT.meta).text_color(t.muted).font_semibold().child(name))
@@ -3148,8 +3185,8 @@ export default class Review extends View {
     );
   }
 
-  renderSettings(t) {
-    const field = (label, hint, input) =>
+  renderSettings(t: Theme) {
+    const field = (label: string, hint: string, input: Parameters<El["child"]>[0]) =>
       v_flex()
         .gap(4)
         .child(div().text_size(TEXT.ui).font_semibold().child(label))
@@ -3197,7 +3234,7 @@ export default class Review extends View {
     );
   }
 
-  button(t, id, label, primary, onClick, enabled = true) {
+  button(t: Theme, id: string, label: string, primary: boolean, onClick: Action, enabled = true) {
     return div()
       .id(id)
       .h(HEIGHT.row)
@@ -3232,7 +3269,7 @@ export default class Review extends View {
     return "Click or drag lines (or j/k, v) · c comment · / search · ? keys";
   }
 
-  renderFooter(t) {
+  renderFooter(t: Theme) {
     const count = this.comments.length,
       list = this.candidates();
     const target = list.find((a) => a.address === this.target) ?? (list.length === 1 ? list[0] : null);

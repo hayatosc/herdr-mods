@@ -19,7 +19,7 @@ const wideGlyph =
 
 export type Side = "old" | "new";
 export type DiffRow = { kind: "@" | "+" | "-" | " " | ""; old?: number; new?: number; text: string; raw: string };
-type Pair = { left: DiffRow | null; right: DiffRow | null; hunk?: never } | { hunk: DiffRow; left?: never; right?: never };
+type Pair<T extends DiffRow> = { left: T | null; right: T | null; hunk?: never } | { hunk: T; left?: never; right?: never };
 export interface Anchor {
   file: string;
   side: Side;
@@ -118,10 +118,10 @@ export function diffRows(text: string): DiffRow[] {
  * Side-by-side rows: each { left, right, hunk } where left/right are unified rows (or null).
  * Removals pair with the additions that follow them, line by line.
  */
-export function splitRows(rows: DiffRow[]) {
-  const out: Pair[] = [];
-  let dels: DiffRow[] = [],
-    adds: DiffRow[] = [];
+export function splitRows<T extends DiffRow>(rows: T[]) {
+  const out: Pair<T>[] = [];
+  let dels: T[] = [],
+    adds: T[] = [];
   const flush = () => {
     for (let i = 0; i < Math.max(dels.length, adds.length); i++) out.push({ left: dels[i] ?? null, right: adds[i] ?? null });
     dels = [];
