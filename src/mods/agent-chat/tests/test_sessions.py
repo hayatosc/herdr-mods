@@ -39,7 +39,7 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.home = Path(directory.name)
+        self.home = Path(directory.name).resolve()
         self.helper = self.home / "extract.py"
         self.helper.write_text(EXTRACTOR, encoding="utf-8")
 
@@ -282,9 +282,12 @@ class SessionTests(unittest.TestCase):
     def test_copilot_pid_lock_wins_and_missing_live_history_does_not_show_a_sibling(
         self,
     ):
-        pid = self.target_process(COPILOT_HOME=str(self.home / "private-profile"))
+        # Without procfs the extractor can only discover the default profile.
+        profile = self.home / (
+            "private-profile" if Path("/proc/self/environ").exists() else ".copilot"
+        )
+        pid = self.target_process(COPILOT_HOME=str(profile))
         a, b, c = [str(uuid4()) for _ in range(3)]
-        profile = self.home / "private-profile"
         first = self.copilot_log(
             a,
             [("user.message", {"content": "Started here in a different terminal"})],
