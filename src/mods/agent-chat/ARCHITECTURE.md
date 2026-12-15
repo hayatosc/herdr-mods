@@ -92,7 +92,7 @@ the last screen, the last transcript read and the optimistic receipts.
 | File | Responsibility |
 | --- | --- |
 | `agents/session.js` | Session API: Python extraction call, Pi screen samples, agent re-export |
-| `agents/session-extractor.js` | Embedded Python that reads harness transcripts |
+| `agents/session_extractor.py` | Bundled Python that reads harness transcripts |
 | `agents/agent-detect.js` | Program/argv to first-class agent detection |
 | `agents/python-helper.js` | Uploads and runs the standard-library Python helpers on the target machine |
 
@@ -196,16 +196,15 @@ five seconds.
 
 ## Embedded Python
 
-Two modules embed standard-library Python:
+tsdown bundles two standalone Python programs as text in `main.js`:
 
-- `agents/session-extractor.js` — `SESSION_EXTRACTOR_PY`, read by
+- `agents/session_extractor.py` — `SESSION_EXTRACTOR_PY`, read by
   `tests/test_sessions.py`.
-- `agents/python-helper.js` — `CACHE_PY`, `INSTALL_PY`, `RUN_PY`, read by
-  `tests/test_python_helper.py`.
+- `agents/helper_cache.py` — `HELPER_PY` in `agents/python-helper.js`, read by
+  `tests/test_python_helper.py`. The action selects upload or verified execution.
 
-The Python tests locate each program by its `String.raw` declaration marker and
-the closing backtick line. Keep the declaration form and the marker text when
-editing these modules; move the program only together with its test.
+Both programs use only the standard library. Keep them self-contained because
+Python runs them on the terminal host without the repository.
 
 The programs require Python 3.9 or newer on the terminal machine. Without it
 the view keeps rendering from the terminal screen and shows the probe error in
@@ -229,6 +228,6 @@ the Windows app home before running `herdr-app.exe check`.
 1. Add detection in `agents/agent-detect.js`.
 2. Add screen controls in `controls-<harness>.js` and wire them from
    `screen/model-picker.js` / `screen/terminal-request.js`.
-3. If the harness has a transcript, extend `agents/session-extractor.js` and its
+3. If the harness has a transcript, extend `agents/session_extractor.py` and its
    Python test.
 4. Cover the new screen shapes with a `tests/*.test.mjs` fixture.

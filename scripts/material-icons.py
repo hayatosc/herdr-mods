@@ -130,9 +130,13 @@ def main():
         return
 
     with tarfile.open(fileobj=io.BytesIO(package()), mode="r:gz") as tar:
-        def read(name):
+        def read(name: str) -> str:
             member = tar.getmember(f"package/{name}")
-            return tar.extractfile(member).read().decode()
+            stream = tar.extractfile(member)
+            if stream is None:
+                raise ValueError(f"Expected a file in the icon archive: {member.name}")
+            with stream:
+                return stream.read().decode()
 
         manifest = json.loads(read("dist/material-icons.json"))
         license_text = read("LICENSE")

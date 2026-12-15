@@ -8,7 +8,7 @@ import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.js";
 import {
   checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv,
 } from "../mods/review/parse.js";
-import { fuzzyScore, parentsOf, treeRows } from "../mods/review/tree.js";
+import { fuzzyScore, parentsOf, treeRows } from "../mods/review/tree.ts";
 
 test("treeRows groups files, joins single-child chains and sums changes", () => {
   const entries = [

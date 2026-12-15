@@ -28,6 +28,7 @@ for name in "${wanted[@]}"; do
   fi
 done
 
+"$REPO_ROOT/mise-tasks/typecheck"
 "$REPO_ROOT/mise-tasks/deploy"
 
 failed=0

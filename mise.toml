@@ -6,13 +6,18 @@ shellcheck = "0.11.0"
 watchexec = "2.8.0"
 
 [tasks.lint]
-description = "Shellcheck the task scripts"
-run = "shellcheck -x mise-tasks/* scripts/*.sh"
+description = "Run Ruff, ShellCheck and type-aware Oxlint"
+depends = ["typecheck"]
+run = [
+  "uv run --locked ruff check",
+  "shellcheck -x mise-tasks/* scripts/*.sh",
+  "node_modules/.bin/oxlint --deny-warnings src scripts templates",
+]
 
 [tasks.test]
 description = "Run the mod tests (Node + Python)"
 run = [
-  "uv run --locked -- python -B scripts/material-icons.py",
+  "mise-tasks/build",
   "node --test src/mods/*/tests/*.test.mjs scripts/*.test.mjs",
   "uv run --locked -- python -B -m unittest discover -s src/mods/agent-chat/tests",
 ]

@@ -1,5 +1,4 @@
-// The look this repository's mods share. A mod folder is installed on its own, so each mod keeps
-// an identical copy of this file; templates/look.js is the original and a test keeps them equal.
+type GitColors<T> = { ansi1: T; ansi2: T; ansi4: T };
 //
 // Colour means something or it isn't there: theme().working, blocked and done are agent state
 // only, ansi2 and ansi1 are added and removed lines (ansi1 also errors), ansi4 a modified file,
@@ -16,8 +15,9 @@ export const RADIUS = { badge: 4, control: 6, card: 10 };
 export const HEIGHT = { row: 28, bar: 32, toolbar: 36 };
 
 /** The colour of a Git change letter: A added, D deleted, U conflicted, anything else modified. */
-export function changeColor(t, letter) {
-  if (letter === "A") return t.ansi2;
-  if (letter === "D" || letter === "U") return t.ansi1;
-  return t.ansi4;
+export function changeColor<T extends string>(t: GitColors<T>, letter: string): T {
+  const key = letter === "A" ? "ansi2" : letter === "D" || letter === "U" ? "ansi1" : "ansi4";
+  const color = t[key];
+  if (!color) throw new Error(`Missing theme color: ${key}`);
+  return color;
 }

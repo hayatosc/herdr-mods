@@ -5,7 +5,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FETCH_SH, decodeBase64, fitSize, imageInfo, parseFetch, previewKind, svgInfo } from "../mods/files-plus/preview.js";
-import { INSPECT_PY, inspectHint } from "../mods/files-plus/inspect.js";
+import { inspectHint } from "../mods/files-plus/inspect.ts";
+const INSPECT_PY = readFileSync(new URL("../mods/files-plus/file_preview.py", import.meta.url), "utf8");
 import { languageFor } from "../mods/files-plus/languages.js";
 
 const FIXTURES = String.raw`
@@ -188,9 +189,7 @@ test("every file previews somewhere, and code uses a syntax Herdr's highlighter 
   }
 });
 
-test("the embedded program stays a valid template literal", () => {
-  assert.ok(!INSPECT_PY.includes("`") && !INSPECT_PY.includes("${"));
+test("the preview program parses as Python", () => {
   const r = spawnSync("python3", ["-I", "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { input: INSPECT_PY, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(readFileSync(new URL("../mods/files-plus/inspect.js", import.meta.url), "utf8").includes("String.raw"));
 });

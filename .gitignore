@@ -2,6 +2,8 @@
 gpui-kit.d.ts
 jsconfig.json
 node_modules/
+/dist/
+/.herdr-types/
 
 # Python test artifacts
 __pycache__/

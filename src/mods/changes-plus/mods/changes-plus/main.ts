@@ -1,9 +1,11 @@
 // The uncommitted changes of the focused pane's repository with a commit box. A file opens
 // in the review mod. Started from Herdr's shipped `changes` mod.
+import type { Context, Task } from "gpui-kit";
+import type { ExecResult } from "herdr";
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, exec, watchFolder, theme, window, props, run, shared, setShared } from "herdr";
-import { HEIGHT, RADIUS, TEXT, changeColor } from "./look.js";
+import { checking, spaces, panes, focused, exec, watchFolder, theme, window, props, run, shared, setShared } from "herdr";
+import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 
 // The review mod owns these keys (review main.js): the folder each review pane shows, by pane
 // id ({ [pane]: { cwd, on } }), and a request for a pane to open a file.
@@ -11,21 +13,30 @@ const PANE_FOLDERS = "pane.folders";
 const OPEN_KEY = "review.open";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
-const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+type Machine = string | null;
+type Scan = { task?: Task; started?: number; pollAt?: number; watchAt?: number; status?: ExecResult; error?: unknown };
+type Request = { after: number; visiting: boolean; urgent: boolean; allowInactive: boolean };
+type Watch = { root: string; pending?: ReturnType<typeof watchFolder> };
+type Visit = { key: string; on: Machine; dirtyAt: number; pollAt: number; watchAt: number; lastStatus?: number; catchUp: boolean; watch?: Watch | null };
+type Stat = { add: number; del: number; binary?: boolean };
+type FileChange = Stat & { path: string; fresh: boolean; status: "A" | "D" | "M" | "U" };
+const slot = Symbol.for("herdr.repoStatus.v2");
+const registry: typeof globalThis & { [slot]?: Map<string, Scan> } = globalThis;
+const scans = registry[slot] ??= new Map<string, Scan>();
 
-async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
+async function repoStatus(root: string, on: Machine, { after, visiting, urgent, allowInactive }: Request, cx: Context, current: () => boolean) {
   const repo = JSON.stringify([on, root]), now = Date.now();
   for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+    if (scan.pollAt ? scan.pollAt <= now : scan.task?.is_done()) scans.delete(key);
   }
   while (current()) {
     let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task.is_done();
-    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
+    const pending = scan && !scan.pollAt && !scan.task?.is_done();
+    const reusable = scan?.status?.code === 0 && scan.started !== undefined && scan.pollAt && scan.watchAt && Date.now() < scan.pollAt
       && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
+    if (!scan || (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after)))) {
       if (!allowInactive && window()?.active === false) return null;
-      const next = {};
+      const next: Scan = {};
       next.task = cx.spawn(async cx => {
         await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
         if (!allowInactive && window()?.active === false) return;
@@ -46,20 +57,28 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
       scan = next;
     }
     // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    while (current() && !scan.pollAt && !scan.task?.is_done()) await cx.sleep(50);
     if (!current()) return null;
     if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
-    return scan;
+    if (scan.started === undefined || scan.watchAt === undefined) return null;
+    return { ...scan, started: scan.started, watchAt: scan.watchAt, pollAt: scan.pollAt };
   }
   return null;
+}
+
+function paneFolder(folders: unknown, id: string | number) {
+  if (!folders || typeof folders !== "object") return null;
+  const item: unknown = Reflect.get(folders, id);
+  if (!item || typeof item !== "object" || !("cwd" in item) || typeof item.cwd !== "string") return null;
+  return { cwd: item.cwd, on: "on" in item && typeof item.on === "string" ? item.on : null };
 }
 
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const shown = pane?.mod ? shared(PANE_FOLDERS)?.[pane.pane] : null;
+  const shown = pane?.mod ? paneFolder(shared(PANE_FOLDERS), pane.pane) : null;
   if (shown?.cwd) return { cwd: shown.cwd, on: shown.on ?? null };
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] ?? null : null) : space?.machine ?? null;
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
 }
 const key = () => JSON.stringify(location());
@@ -67,9 +86,41 @@ const key = () => JSON.stringify(location());
 // the folder watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
+function palette() {
+  const t = theme();
+  function color(name: string): `#${string}` {
+    const value = t[name];
+    if (!value?.startsWith("#")) throw new Error(`Missing theme color: ${name}`);
+    return `#${value.slice(1)}`;
+  }
+  return {
+    foreground: color("foreground"), background: color("background"), border: color("border"), dim: color("dim"),
+    raised: color("raised"), selected: color("selected"), hover: color("hover"), accent: color("accent"),
+    solid: color("solid"), solid_foreground: color("solid_foreground"),
+    ansi1: color("ansi1"), ansi2: color("ansi2"), ansi4: color("ansi4"),
+  };
+}
+
 export default class Changes extends View {
-  init(_props, cx) {
-    this.files = []; this.message = ""; this.handle = cx.focus_handle(); this.seq = 0;
+  files: FileChange[] = [];
+  message = "";
+  seq = 0;
+  declare handle: ReturnType<Context["focus_handle"]>;
+  declare input: ReturnType<typeof InputState.new>;
+  context?: Visit;
+  windowActive?: boolean;
+  busy = false;
+  loading = false;
+  typing = false;
+  limited = false;
+  on: Machine = null;
+  root: string | null = null;
+  picked: string | null = null;
+  error: string | null = null;
+  note: string | null = null;
+
+  init(_props: unknown, cx: Context): void {
+    this.handle = cx.focus_handle();
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
       const hadMessage = Boolean(this.message.trim());
@@ -79,11 +130,12 @@ export default class Changes extends View {
     this.input.on("submit", (_e, cx) => this.commit(cx));
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    if (checking()) return;
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
 
-  refreshIfDue(cx) {
+  refreshIfDue(cx: Context): void {
     const active = window()?.active !== false, context = this.context;
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
@@ -94,10 +146,10 @@ export default class Changes extends View {
     if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
   }
 
-  watch(root, context, cx) {
+  watch(root: string, context: Visit, cx: Context): void {
     if (context.on || context.watch?.root === root) return;
     context.watch?.pending?.cancel();
-    const watch = { root };
+    const watch: Watch = { root };
     context.watch = watch;
     cx.spawn(async cx => {
       try {
@@ -116,21 +168,22 @@ export default class Changes extends View {
   }
 
   // One visit to a folder: results from an earlier visit to the same folder are stale too.
-  current(context) {
+  current(context: Visit): boolean {
     return this.context === context && key() === context.key;
   }
 
-  refresh(cx, force = false) {
+  refresh(cx: Context, force = false): void {
     const { cwd, on } = location(), next = key();
     const visiting = next !== this.context?.key;
     if (visiting) {
       this.context?.watch?.pending?.cancel();
-      this.context = { key: next, on, dirtyAt: 0 }; this.root = null; this.files = []; this.picked = null;
+      this.context = { key: next, on, dirtyAt: 0, pollAt: 0, watchAt: 0, catchUp: false }; this.root = null; this.files = []; this.picked = null;
       this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.limited = false;
       this.loading = false;
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
     const context = this.context;
+    if (!context) return;
     const now = Date.now();
     if (!cwd) {
       context.catchUp = false;
@@ -154,7 +207,7 @@ export default class Changes extends View {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
         if (!this.current(context)) return;
         if (top.code !== 0) { this.root = null; this.files = []; this.error = "Not a git repository"; return; }
-        const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        const root = top.stdout.trim(), git = (args: string[]) => exec("git", [...READ, ...args], { cwd: root, on });
         this.watch(root, context, cx);
         const scan = await repoStatus(root, on, request, cx, () => this.context === context);
         if (!scan || !this.current(context)) return;
@@ -165,12 +218,13 @@ export default class Changes extends View {
         // A failed scan still answers the edit that asked for it: retrying at once would spin.
         if (context.dirtyAt <= started) context.dirtyAt = 0;
         if (scan.error) throw scan.error;
+        if (!status) throw new Error("Git status unavailable");
         if (status.code !== 0) throw new Error(status.stderr);
         if (request.urgent && request.after > started) context.catchUp = true;
         const entries = status.stdout.split("\0").filter(Boolean), shown = entries.slice(0, 1000);
         const tracked = shown.some(entry => !entry.startsWith("??"));
         const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
-        const stats = {};
+        const stats: Record<string, Stat> = {};
         const results = !tracked ? [] : hasHead ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])] : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
         for (const result of results) {
           if (result.code !== 0) throw new Error(result.stderr);
@@ -181,7 +235,7 @@ export default class Changes extends View {
             stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
           }
         }
-        const files = [];
+        const files: FileChange[] = [];
         for (const entry of shown) {
           const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
           const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
@@ -200,14 +254,16 @@ export default class Changes extends View {
   }
 
   /** Shows the file in this space's review pane of the repository, or in a new Review tab. */
-  review(path, cx) {
+  review(path: string, cx: Context): void {
     if (!this.root) return;
     const root = this.root, on = this.on ?? null;
     const folders = shared(PANE_FOLDERS) ?? {};
     const space = spaces().find((s) => s.active);
     const inSpace = new Set(space?.tabs.map((t) => t.id) ?? []);
-    const pane = panes().find((p) => p.mod === "review" && inSpace.has(p.tab)
-      && folders[p.pane]?.cwd === root && (folders[p.pane]?.on ?? null) === on);
+    const pane = panes().find((p) => {
+      const folder = paneFolder(folders, p.pane);
+      return p.mod === "review" && inSpace.has(p.tab) && folder?.cwd === root && folder.on === on;
+    });
     this.picked = path; this.note = null;
     if (pane) {
       setShared(OPEN_KEY, { id: `${Date.now()}:${++this.seq}`, pane: pane.pane, root, on, path });
@@ -219,7 +275,7 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  commit(cx) {
+  commit(cx: Context): void {
     if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
     this.busy = true; this.note = null;
@@ -236,8 +292,8 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  row(f, t) {
-    const parts = f.path.split("/"), name = parts.pop();
+  row(f: FileChange, t: ReturnType<typeof palette>) {
+    const parts = f.path.split("/"), name = parts.pop() ?? "";
     return h_flex().h(HEIGHT.row).flex_none().px(8).gap(8).items_center().rounded(RADIUS.control).cursor_pointer()
       .when(this.picked === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .child(div().w(12).flex_none().text_size(TEXT.meta).font_medium().text_color(changeColor(t, f.status)).child(f.status))
@@ -248,10 +304,10 @@ export default class Changes extends View {
       .when(f.del > 0, (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${f.del}`)));
   }
 
-  render(cx) {
+  render(cx: Context) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
-    const t = theme(), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
+    const t = palette(), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const bare = props()?.bare === true;
     const count = this.files.length === 1 ? "1 file" : `${this.files.length} files`;
@@ -274,11 +330,11 @@ export default class Changes extends View {
         .when(this.files.length > 0, el => el
           // Only the rows on screen are built: a render follows every agent and focus change.
           .child(div().absolute().inset_0().p(6).child(v_virtual_list("changes-list", this.files.length, HEIGHT.row,
-            (i) => this.files[i].path, (range) => this.files.slice(range.start, range.end).map((f) => this.row(f, t)))
+            (i) => this.files[i]?.path ?? "", (range) => this.files.slice(range.start, range.end).map((f) => this.row(f, t)))
             .on_item_click((path, cx) => this.review(path, cx)).size_full()))
           .child(Scrollbar.vertical("changes-list").absolute().inset_0())))
       .when(this.limited, el => el.child(div().px(14).py(4).text_size(TEXT.meta).text_color(t.dim).child("Showing the first 1,000 changed files")))
-      .when(Boolean(this.note), (e) => e.child(div().px(14).pb(8).text_size(TEXT.meta).text_color(t.ansi1).child(this.note)))
+      .when(Boolean(this.note), (e) => e.child(div().px(14).pb(8).text_size(TEXT.meta).text_color(t.ansi1).child(this.note ?? "")))
       .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(HEIGHT.bar).px(10).flex().items_center().rounded(RADIUS.control).border_1()
           .border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())

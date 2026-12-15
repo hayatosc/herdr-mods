@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": [],
+    "paths": { "herdr": ["./.herdr-types/herdr.d.ts"] },
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "noEmit": true
+  },
+  "include": ["src/shared", "src/mods/*/mods/**/*.ts", "templates/main.ts", ".herdr-types/*.d.ts"],
+  "exclude": ["**/node_modules", "src/**/gpui-kit.d.ts"]
+}

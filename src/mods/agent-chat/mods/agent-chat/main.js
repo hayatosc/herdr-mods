@@ -43,7 +43,7 @@ import { icon, programIcon, actionButton, chatButton } from "./ui.js";
 import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.js";
 import { DrawerBar, keyFor, openCommandDrawer } from "./ui/command-drawer.js";
 import { LivePartView } from "./ui/live-part-view.js";
-import { RADIUS, TEXT } from "./look.js";
+import { RADIUS, TEXT } from "../../../../shared/look.ts";
 import {
   cachedUserMarkdown, assistantCopyText, hasAnswerField, summarizeActivities, messageViewKey, planStartsOpen,
   SPIN, READ_LINES, STATUS_LABEL,

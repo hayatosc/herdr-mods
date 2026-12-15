@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+#MISE description="Bundle independent Herdr mods into dist/mods"
+#USAGE arg "[name]" help="Build only this mod"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+cd "$REPO_ROOT"
+collect_mods
+wanted="${1:-}"
+sources=()
+for i in "${!MOD_NAMES[@]}"; do
+  [[ -z $wanted || ${MOD_NAMES[$i]} == "$wanted" ]] || continue
+  sources+=("${MOD_SRCS[$i]}")
+done
+if [[ -n $wanted && ${#sources[@]} == 0 ]]; then echo "unknown mod: $wanted" >&2; exit 1; fi
+uv run --locked -- python -B scripts/material-icons.py
+# Linked installations must never see a partial build or lose Herdr-generated files.
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+node scripts/bundle.ts "$stage" "${sources[@]}"
+mkdir -p dist/mods
+for src in "${sources[@]}"; do
+  name=$(basename "$src")
+  rsync_mod "$src" "$stage/$name" --prune-empty-dirs --exclude='*.js' --exclude='*.ts' --exclude='*.py' --exclude='__pycache__' --exclude='*.pyc'
+  rsync_mod "$stage/$name" "dist/mods/$name"
+done
+if [[ -z $wanted ]]; then
+  for dir in dist/mods/*/; do
+    [[ -d $dir ]] || continue
+    if [[ " ${MOD_NAMES[*]} " != *" $(basename "$dir") "* ]]; then rm -rf -- "${dir%/}"; fi
+  done
+fi

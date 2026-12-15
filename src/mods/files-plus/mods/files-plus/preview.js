@@ -1,5 +1,5 @@
 // What a file previews as, and the byte work behind image previews. No herdr imports, so tests can run it.
-import { inspectHint } from "./inspect.js";
+import { inspectHint } from "./inspect.ts";
 
 export const RASTER = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff"]);
 const MARKDOWN = new Set(["md", "markdown", "mdx", "mdown", "rmd", "qmd"]);

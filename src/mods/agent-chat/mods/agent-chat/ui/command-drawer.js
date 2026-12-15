@@ -2,7 +2,7 @@ import { checking, closeOverlay, hc, openOverlay, run, terminals } from "herdr";
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { actionButton, icon, programIcon } from "../ui.js";
-import { RADIUS, TEXT } from "../look.js";
+import { RADIUS, TEXT } from "../../../../../shared/look.ts";
 
 // Slash commands, skills, model and settings menus belong to the harness: each
 // one draws them in its own editor. The chat shows that editor, live, in a

@@ -215,7 +215,7 @@ palette:
     for review threads.
 - `diff.js`: rows, split pairing, wrapping, comment anchors, the message, and
   status folding.
-- `tree.js`: the file tree and fuzzy scores.
+- `tree.ts`: the file tree and fuzzy scores.
 - `highlight.js`: the line highlighter.
 - `parse.js`: git/gh output parsers, commit ranges and editor templates.
 - `icons.js`, `material-icons.js` and `material/`: the same Material Icon

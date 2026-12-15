@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LIST_SH, folderMarks, parseListing, parentOf, sortEntries } from "../mods/files-plus/listing.js";
+import { LIST_SH, folderMarks, parseListing, parentOf, sortEntries } from "../mods/files-plus/listing.ts";
 import { iconFor } from "../mods/files-plus/icons.js";
 
 const MOD = new URL("../mods/files-plus/", import.meta.url).pathname;

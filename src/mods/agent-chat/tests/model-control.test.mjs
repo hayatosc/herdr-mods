@@ -38,8 +38,7 @@ const host = `
 const Chat = await loadNativeView(ui + host);
 
 test("saved output paging keeps its focused controls and copies only the verified page", async t => {
-  const source = (await readFile(new URL("../mods/agent-chat/agents/session-extractor.js", import.meta.url), "utf8"))
-    .replace(/\r\n/g, "\n").split("const SESSION_EXTRACTOR_PY = String.raw`")[1].split("`;")[0];
+  const source = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
   globalThis.drawn = new Map();
   globalThis.testNativeButtons = new Set();
   t.after(() => { delete globalThis.outputTestExec; delete globalThis.drawn; delete globalThis.testNativeButtons; });

@@ -12,12 +12,11 @@ if [[ -n $wanted ]] && [[ ! $wanted =~ ^[a-z0-9][a-z0-9-]*$ || " ${MOD_NAMES[*]}
   exit 1
 fi
 mkdir -p "$MODS_DIR"
-# Icons some mods show are written at deploy time rather than kept in the repository.
-(cd "$REPO_ROOT" && uv run --locked -- python -B scripts/material-icons.py)
+"$REPO_ROOT/mise-tasks/build" "$wanted"
 
 failed=0
 for i in "${!MOD_NAMES[@]}"; do
-  name="${MOD_NAMES[$i]}" src="${MOD_SRCS[$i]}"
+  name="${MOD_NAMES[$i]}" src="$REPO_ROOT/dist/mods/${MOD_NAMES[$i]}"
   [[ -z $wanted || $name == "$wanted" ]] || continue
   state="$(install_state "$src")"
   case "$state" in
@@ -46,7 +45,7 @@ done
 shopt -s nullglob
 for dest in "$MODS_DIR"/*; do
   from="$(installed_from "$dest")"
-  if [[ $from == "$REPO_ROOT"/* && ! -d $from ]]; then
+  if [[ $from == "$REPO_ROOT"/* && " ${MOD_NAMES[*]} " != *" $(basename "$dest") "* ]]; then
     remove_installed "$dest"
     echo "removed    $(basename "$dest")"
   fi

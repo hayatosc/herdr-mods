@@ -50,7 +50,7 @@ collect_mods() {
     dir="${dir%/}"
     name="$(basename "$dir")"
     [[ $name == .* || $name == _* ]] && continue
-    [[ -f $dir/main.js || -f $dir/link.js ]] || continue
+    [[ -f $dir/main.js || -f $dir/link.js || -f $dir/main.ts || -f $dir/link.ts ]] || continue
     for i in "${!MOD_NAMES[@]}"; do
       if [[ ${MOD_NAMES[$i]} == "$name" ]]; then
         echo "error: mod '$name' is defined twice: ${MOD_SRCS[$i]} and $dir" >&2
@@ -85,7 +85,9 @@ install_state() {
   local src="$1" dest from
   dest="$MODS_DIR/$(basename "$1")"
   from="$(installed_from "$dest")"
-  if [[ -z $from ]]; then
+  if [[ $from == "$src" && ! -d $src ]]; then
+    echo stale
+  elif [[ -z $from ]]; then
     if [[ -e $dest || -L $dest ]]; then echo occupied; else echo missing; fi
   elif [[ $from != "$src" ]]; then
     echo "foreign:$from"

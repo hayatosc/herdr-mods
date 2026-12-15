@@ -11,10 +11,10 @@ import {
 } from "./diff.js";
 import { languageOf, sliceSpans, tokenize } from "./highlight.js";
 import { checksSummary, commitRange, templateArgv } from "./parse.js";
-import { fuzzyScore, parentsOf, treeRows } from "./tree.js";
+import { fuzzyScore, parentsOf, treeRows } from "./tree.ts";
 import { Repo } from "./git.js";
 import { iconFor } from "./icons.js";
-import { HEIGHT, RADIUS, TEXT, changeColor } from "./look.js";
+import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 
 const ASSET = "mods/review";
 const TABS = [

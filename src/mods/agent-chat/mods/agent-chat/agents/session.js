@@ -1,7 +1,7 @@
 import { detectFirstClassAgent } from "./agent-detect.js";
 import { launchSessionOptions } from "./launch-options.js";
 import { pythonHelper } from "./python-helper.js";
-import { SESSION_EXTRACTOR_PY } from "./session-extractor.js";
+import SESSION_EXTRACTOR_PY from "./session_extractor.py";
 
 export { detectFirstClassAgent };
 

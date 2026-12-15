@@ -7,9 +7,10 @@ import { promisify } from "node:util";
 import test from "node:test";
 
 const execProgram = promisify(execFile);
-const implementation = await readFile(new URL("../mods/agent-chat/agents/python-helper.js", import.meta.url), "utf8");
-const sessionModule = await readFile(new URL("../mods/agent-chat/agents/session-extractor.js", import.meta.url), "utf8");
-const realSession = sessionModule.split("const SESSION_EXTRACTOR_PY = String.raw" + String.fromCharCode(96))[1].split("\n" + String.fromCharCode(96) + ";")[0];
+const cache = await readFile(new URL("../mods/agent-chat/agents/helper_cache.py", import.meta.url), "utf8");
+const implementation = (await readFile(new URL("../mods/agent-chat/agents/python-helper.js", import.meta.url), "utf8"))
+  .replace('import HELPER_PY from "./helper_cache.py";', () => `const HELPER_PY = ${JSON.stringify(cache)};`);
+const realSession = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
 const moduleUrl = source => "data:text/javascript," + encodeURIComponent(source);
 let serial = 0;
 

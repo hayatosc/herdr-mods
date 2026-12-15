@@ -1,7 +1,9 @@
-// Self-contained Python 3 extractor executed on the target machine (local or remote).
-// Reads only standard-library modules.
-export const SESSION_EXTRACTOR_PY = String.raw`
-import json, os, re, sys, time
+
+import json
+import os
+import re
+import sys
+import time
 
 REQ = json.loads(sys.argv[1])
 
@@ -10,7 +12,9 @@ REQ = json.loads(sys.argv[1])
 # with a cheap file read. Starting a process per change costs far more than
 # the extraction itself, and the checkpoints keep each pass incremental.
 def _run_feed(req):
-    import contextlib, io, stat
+    import contextlib
+    import io
+    import stat
     feed = req.pop("feed")
     key, me = str(feed.get("key", "")), str(feed.get("id", ""))
     if not re.fullmatch(r"[0-9a-f]{8,64}", key) or not re.fullmatch(r"[0-9a-z-]{1,64}", me):
@@ -57,8 +61,9 @@ def _run_feed(req):
     def flush():
         import marshal
         for cpath, (blob, dirty) in list(memo.items()):
-            if dirty and "_write_ckpt" in ns:
-                ns["_write_ckpt"](cpath, marshal.loads(blob))
+            write = ns.get("_write_ckpt")
+            if dirty and callable(write):
+                write(cpath, marshal.loads(blob))
                 memo[cpath] = (blob, False)
 
     while time.monotonic() < deadline and owned():
@@ -181,7 +186,7 @@ def _wait_for_change(paths, sig, deadline):
 _WATCH = REQ.get("watch") if isinstance(REQ.get("watch"), dict) else None
 _WATCH_PATHS = [p for p in (_WATCH or {}).get("paths") or [] if isinstance(p, str) and os.path.isabs(p)][:4]
 WATCH_SIG = _watch_sig(_WATCH_PATHS) if _WATCH_PATHS else None
-if _WATCH_PATHS and _WATCH.get("sig") == WATCH_SIG:
+if _WATCH and _WATCH_PATHS and _WATCH.get("sig") == WATCH_SIG:
     _deadline = time.monotonic() + min(max(float(_WATCH.get("timeoutMs") or 0), 0), 60000) / 1000
     WATCH_SIG = _wait_for_change(_WATCH_PATHS, WATCH_SIG, _deadline)
     if WATCH_SIG == _WATCH["sig"]:
@@ -2120,7 +2125,7 @@ def pi_session_match(paths, samples, started_ms, resumed, preferred, has_selecto
                     if b"\xc4\xb0" in raw or b"\xe2\x84\xaa" in raw:
                         all_clear = False
                         break
-                    b_asc = raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH) if need_b_asc else None
+                    b_asc = raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH) if need_b_asc else b""
                     for _, kind in witnesses:
                         if kind[0]:
                             if kind[1] in b_asc:
@@ -2555,7 +2560,9 @@ def run_pi():
             source_ckpt = {**source, "runs": list(source["runs"]), "calls": list(source["calls"])}
             source_out = dict(source)
             for key in ("calls", "runs"):
-                source_out[key] = list(dict.fromkeys(source_out[key]))[-48:]
+                values = source_out[key]
+                if isinstance(values, list):
+                    source_out[key] = list(dict.fromkeys(values))[-48:]
             ckpt_meta = {
                 "offset": new_offset, "tailHex": tail_hex, "leafId": leaf_id, "piV1": pi_v1,
                 "model": model, "provider": provider, "thinkingLvl": thinking_lvl,
@@ -2603,7 +2610,7 @@ def codex_records(stream):
             if row["type"] == "event_msg" and text is not None:
                 if row["payload"].get("type") == "user_message" and native.get(text.strip()):
                     match = native[text.strip()].pop(0)
-                    batch[match][3] = max(batch[match][3], batch[index][3])
+                    batch[match] = (*batch[match][:3], max(batch[match][3], batch[index][3]))
                     skip.add(index)
                     continue
                 events.setdefault(text.strip(), []).append(index)
@@ -2611,7 +2618,7 @@ def codex_records(stream):
             if text is None or row["type"] != "response_item" or not events.get(text.strip()):
                 continue
             match = events[text.strip()].pop(0)
-            batch[match][3] = max(batch[match][3], media)
+            batch[match] = (*batch[match][:3], max(batch[match][3], media))
             skip.add(index)
             if turn_id:
                 paired_turns.add(turn_id)
@@ -2637,24 +2644,24 @@ def codex_records(stream):
             content = [b for b in item.get("content") or [] if isinstance(b, dict)]
             text = "\n".join(b["text"] for b in content if b.get("type") == "text" and isinstance(b.get("text"), str))
             media = sum(b.get("type") in ("image", "local_image", "localImage") for b in content)
-            batch.append([row, text, None, media])
+            batch.append((row, text, None, media))
         elif kind == "event_msg" and pt == "user_message":
             text = payload.get("message") or ""
             if isinstance(text, str):
                 media = len(payload.get("images") or []) + len(payload.get("local_images") or [])
-                batch.append([row, text, None, media])
+                batch.append((row, text, None, media))
         elif kind == "response_item" and pt == "message" and payload.get("role") == "user":
             blocks = [b for b in payload.get("content") or [] if isinstance(b, dict)]
             texts = [b["text"] for b in blocks if b.get("type") in ("input_text", "text") and isinstance(b.get("text"), str)]
             text = "\n".join(t for t in texts if t.strip() and not t.lstrip().startswith(CODEX_SKIP_PREFIXES))
             media = sum(b.get("type") in ("input_image", "image") for b in blocks)
             meta = payload.get("internal_chat_message_metadata_passthrough")
-            batch.append([row, text, meta.get("turn_id") if isinstance(meta, dict) else None, media])
+            batch.append((row, text, meta.get("turn_id") if isinstance(meta, dict) else None, media))
         elif kind == "response_item" or pt in ("thread_rolled_back", "turn_aborted", "error", "task_started", "turn_started"):
             yield from flush()
             yield row
         elif batch:
-            batch.append([row, None, None, 0])
+            batch.append((row, None, None, 0))
         else:
             yield row
     yield from flush()
@@ -2670,12 +2677,15 @@ class codex_stream:
             self.stream = open(self.path, "rb")
             return self.stream
         try:
+            if sys.version_info < (3, 14):
+                raise ImportError
             from compression import zstd
         except ImportError:
-            import shutil, subprocess
+            import shutil
+            import subprocess
             command = shutil.which("zstd")
             if not command:
-                raise OSError("Compressed Codex history needs Python 3.14+ or zstd")
+                raise OSError("Compressed Codex history needs Python 3.14+ or zstd") from None
             self.child = subprocess.Popen([command, "-dc", "--", self.path], stdout=subprocess.PIPE,
                                           stderr=subprocess.DEVNULL)
             return self.child.stdout
@@ -2685,7 +2695,8 @@ class codex_stream:
     def __exit__(self, *exc):
         if self.child is not None:
             try:
-                self.child.stdout.close()
+                if self.child.stdout is not None:
+                    self.child.stdout.close()
             finally:
                 if self.child.poll() is None:
                     self.child.terminate()
@@ -3009,7 +3020,7 @@ def run_codex():
                 batch = []
                 batch_start = None
                 safe_snap = None
-                def flush_batch():
+                def flush_batch(batch=batch, state=state, finished=finished, use_ckpt=use_ckpt):
                     nonlocal model, context
                     events, native, skip, paired_turns = {}, {}, set(), set()
                     for index, (row, text, _, _) in enumerate(batch):
@@ -3019,7 +3030,7 @@ def run_codex():
                         if row["type"] == "event_msg" and text is not None:
                             if row["payload"].get("type") == "user_message" and native.get(text.strip()):
                                 match = native[text.strip()].pop(0)
-                                batch[match][3] = max(batch[match][3], batch[index][3])
+                                batch[match] = (*batch[match][:3], max(batch[match][3], batch[index][3]))
                                 skip.add(index)
                                 continue
                             events.setdefault(text.strip(), []).append(index)
@@ -3027,7 +3038,7 @@ def run_codex():
                         if text is None or row["type"] != "response_item" or not events.get(text.strip()):
                             continue
                         match = events[text.strip()].pop(0)
-                        batch[match][3] = max(batch[match][3], media)
+                        batch[match] = (*batch[match][:3], max(batch[match][3], media))
                         skip.add(index)
                         if turn_id:
                             paired_turns.add(turn_id)
@@ -3057,19 +3068,19 @@ def run_codex():
                         content = [b for b in item.get("content") or [] if isinstance(b, dict)]
                         text = "\n".join(b["text"] for b in content if b.get("type") == "text" and isinstance(b.get("text"), str))
                         media = sum(b.get("type") in ("image", "local_image", "localImage") for b in content)
-                        entered = [row, text, None, media]
+                        entered = (row, text, None, media)
                     elif kind == "event_msg" and pt == "user_message":
                         text = payload.get("message") or ""
                         if isinstance(text, str):
                             media = len(payload.get("images") or []) + len(payload.get("local_images") or [])
-                            entered = [row, text, None, media]
+                            entered = (row, text, None, media)
                     elif kind == "response_item" and pt == "message" and payload.get("role") == "user":
                         blocks = [b for b in payload.get("content") or [] if isinstance(b, dict)]
                         texts = [b["text"] for b in blocks if b.get("type") in ("input_text", "text") and isinstance(b.get("text"), str)]
                         text = "\n".join(t for t in texts if t.strip() and not t.lstrip().startswith(CODEX_SKIP_PREFIXES))
                         media = sum(b.get("type") in ("input_image", "image") for b in blocks)
                         meta = payload.get("internal_chat_message_metadata_passthrough")
-                        entered = [row, text, meta.get("turn_id") if isinstance(meta, dict) else None, media]
+                        entered = (row, text, meta.get("turn_id") if isinstance(meta, dict) else None, media)
                     if entered is not None:
                         if not batch and line_off > 0 and cpath:
                             batch_start = line_off
@@ -3082,7 +3093,7 @@ def run_codex():
                             safe_snap = None
                         model, context = _codex_step(row, state, model, context, finished, allow_rollback=(use_ckpt is None))
                     elif batch:
-                        batch.append([row, None, None, 0])
+                        batch.append((row, None, None, 0))
                     else:
                         model, context = _codex_step(row, state, model, context, finished, allow_rollback=(use_ckpt is None))
 
@@ -3386,7 +3397,7 @@ try:
     if not fn:
         emit({"ok": False, "error": f"unsupported agent: {AGENT}"})
     else:
-        result = fn()
+        result: dict = fn()
         if OUTPUT_PAGE:
             page = result.get("outputPage") if result.get("sessionId") == OUTPUT_PAGE.get("sessionId") else None
             result = ({"ok": True, "sessionId": result["sessionId"], "outputPage": page} if page else
@@ -3416,4 +3427,3 @@ try:
         emit(result)
 except Exception as e:
     emit({"ok": False, "error": str(e)})
-`;

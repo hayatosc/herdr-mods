@@ -26,6 +26,8 @@ In Herdr's command palette, select **Agent Chat: Switch to Chat layout** when yo
 
 ## Requirements
 
+Run `ni --frozen-lockfile` after cloning or updating the lockfile. Build tools are pinned in `pnpm-lock.yaml`. Run `mise run typecheck` to refresh `.herdr-types/` from the installed app. Herdr's own declarations are consumed, not checked internally (`skipLibCheck`).
+
 `mise run deploy` (and `mise run test`) writes the Material icons that Files Plus and Review show. The first run downloads the pinned `material-icon-theme` npm package (about 370 KB) into `~/.cache/herdr-mods/`, so it needs network access once.
 
 Agent Chat runs inside Herdr. Its structured transcript history executes a
@@ -36,11 +38,11 @@ needs Python 3.14 or newer, or the `zstd` executable.
 
 ## Layout
 
-Each mod is a folder laid out like the app home, the shape herdr.dev expects when sharing:
+Each mod keeps its sources alongside its recipe and tests. Share the built `dist/mods/<name>/` folder, not the source files:
 
 ```
 src/mods/my-panel/
-  mods/my-panel/   main.js, mod.json, assets (what gets deployed)
+  mods/my-panel/   main.ts or main.js, mod.json, assets
   layouts/           optional companion layout (my-panel.json)
   tests/             the mod's tests (mise run test)
   RECIPE.md          brief to rebuild it from scratch
@@ -48,7 +50,7 @@ src/mods/my-panel/
   keys.json          optional keys it expects; merge into your own by hand
 ```
 
-`mise run deploy` installs each `src/mods/*/mods/<name>/` into `$HERDR_APP_HOME/mods/<name>`:
+`mise run build` uses tsdown to bundle each mod separately, including shared helpers from `src/shared/`. Existing JS modules can migrate to TS incrementally. Import standalone `.py` helpers as default exports. Ruff and ty check the Python files directly, and tsdown embeds their source as text in `main.js` without shipping separate `.py` files. `mise run deploy` builds and installs each `dist/mods/<name>/` into `$HERDR_APP_HOME/mods/<name>`:
 - On Linux/macOS, it creates symlinks into this repo.
 - Under WSL, it copies files into the Windows user's `.config/herdr-app/mods/<name>` with a `.herdr-mods` marker so Windows file watching triggers hot reload.
 
@@ -61,12 +63,15 @@ Only individual mod folders are managed: Herdr writes its shipped mods into the 
 | `mise run new <name>` | scaffold a mod from `templates/` and deploy it |
 | `mise run deploy [name]` | install repository mods or just the named mod; a full deploy also removes stale installations |
 | `mise run install-layout <name>` | install a layout and the repository mods it places, preserving existing custom layouts |
-| `mise run dev` | watch this repo and run `deploy` on every save (for WSL copy mode) |
+| `mise run build [name]` | bundle JS/TS and copy assets to `dist/mods/` |
+| `mise run dev` | watch `src/` and `scripts/`, rebuild and deploy on save in either mode |
+| `mise run typecheck` | check Python with ty and TypeScript with tsrs (including the Node build script) |
+| `mise run test` | build and run bundle, Node and Python tests |
 | `mise run undeploy` | remove every mod installed by this repo |
 | `mise run status` | show target app home, mode, and each mod's state |
-| `mise run check [name...]` | deploy, then run `herdr-app check` (or `herdr-app.exe check` under WSL) |
+| `mise run check [name...]` | type-check, deploy, then run `herdr-app check` (or `herdr-app.exe check` under WSL) |
 | `mise run sync` | `git pull --ff-only`, then deploy |
-| `mise run lint` | shellcheck the task scripts |
+| `mise run lint` | type-check, then run Ruff, ShellCheck and type-aware Oxlint |
 | `mise run docs` | cache upstream Herdr docs and shipped mods, gpui-shell docs and devhints sheets in `~/.cache/herdr-mods/docs/` for agents |
 
 ## New machine

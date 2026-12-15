@@ -4,9 +4,9 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, shared, setShared, terminals, appHome, checking } from "herdr";
 import * as fs from "fs/promises";
-import { LIST_SH, PER_FOLDER, folderMarks, parseListing, parentOf, sortEntries } from "./listing.js";
+import { LIST_SH, PER_FOLDER, folderMarks, parseListing, parentOf, sortEntries } from "./listing.ts";
 import { iconFor } from "./icons.js";
-import { HEIGHT, RADIUS, TEXT, changeColor } from "./look.js";
+import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 import { languageFor, wantsBat } from "./languages.js";
 import { longestLine, parseAnsi } from "./bat.js";
 import { decodeBase64, extensionOf, fitSize, formatBytes, hashKey, imageInfo, previewKind, svgInfo } from "./preview.js";
@@ -133,7 +133,8 @@ export default class Files extends View {
     this.hideIgnored = localStorage.getItem(HIDE_KEY) === "1";
     this.size = null; this.hovered = null; this.copied = null; this.box = null;
     this.instance = Math.random().toString(36).slice(2, 8);
-    if (!checking()) cx.spawn(async () => this.sweepCache());
+    if (checking()) return;
+    cx.spawn(async () => this.sweepCache());
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }

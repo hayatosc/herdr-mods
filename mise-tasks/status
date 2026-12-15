@@ -11,5 +11,5 @@ if [[ ${#MOD_NAMES[@]} -eq 0 ]]; then
   exit 0
 fi
 for i in "${!MOD_NAMES[@]}"; do
-  printf '%-24s %s\n' "${MOD_NAMES[$i]}" "$(install_state "${MOD_SRCS[$i]}")"
+  printf '%-24s %s\n' "${MOD_NAMES[$i]}" "$(install_state "$REPO_ROOT/dist/mods/${MOD_NAMES[$i]}")"
 done

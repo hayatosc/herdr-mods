@@ -55,7 +55,7 @@ in Herdr's panel.
 Start from `herdr-app do mod.clone '{"name":"files","as":"files-plus"}'`.
 Herdr's panel lists each expanded folder with its own process and then runs
 `git rev-parse`; every process the app starts costs 150–250 ms, more under
-WSL. `listing.js` holds one `sh` script that lists every expanded folder,
+WSL. `listing.ts` holds one `sh` script that lists every expanded folder,
 finds the repository and pipes the listed paths to `git check-ignore -z
 --stdin`, so a refresh costs one process plus the shared `git status` scan
 (kept on the shipped panels' `herdr.repoStatus.v2` key and arguments, so
@@ -103,7 +103,7 @@ written to `<app home>/cache/files-plus/`. Files older than a day are removed
 when the panel starts; a copy removes its own when it closes.
 
 Documents, archives, data, media and fonts go through `INSPECT_PY`
-(`inspect.js`), a standard-library Python program that prints Markdown and,
+(`file_preview.py`), a standard-library Python program that prints Markdown and,
 for PDFs and media, a PNG. Herdr wraps another command around argv when it
 launches WSL, so the program is written to `~/.cache/herdr-files-plus/` on
 that machine once per version, in chunks, and run from there. Without Python 3

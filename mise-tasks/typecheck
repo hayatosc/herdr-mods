@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#MISE description="Check Python with ty and TypeScript with tsrs"
+set -euo pipefail
+# shellcheck source=../scripts/lib.sh
+source "$(dirname "$0")/../scripts/lib.sh"
+cd "$REPO_ROOT"
+uv run --locked ty check
+mkdir -p .herdr-types
+cp "$APP_HOME"/{herdr,gpui-kit}.d.ts .herdr-types/
+node_modules/.bin/tsrs --noEmit
+node_modules/.bin/tsrs -p scripts

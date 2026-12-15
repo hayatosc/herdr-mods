@@ -9,6 +9,12 @@ export async function loadNativeView(host) {
   if (!/\breadTextFile\b/.test(host)) host += "\nexport const readTextFile = async (...args) => globalThis.fixture?.readTextFile?.(...args) ?? null;";
   host += "\nexport const shared = key => globalThis.testSharedState?.get(key) ?? null, setShared = (key, value) => globalThis.testSharedState?.set(key, value);";
   register(moduleUrl(`
+    import { readFile } from "node:fs/promises";
+    export async function load(url, context, next) {
+      if (!url.endsWith(".py")) return next(url, context);
+      const text = await readFile(new URL(url), "utf8");
+      return { format: "module", source: "export default " + JSON.stringify(text), shortCircuit: true };
+    }
     export function resolve(name, context, next) {
       if (["gpui-kit", "gpui-base", "herdr"].includes(name)) return { url: ${JSON.stringify(moduleUrl(host))}, shortCircuit: true };
       return next(name, context);

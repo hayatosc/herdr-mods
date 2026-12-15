@@ -23,8 +23,8 @@ mise run new <name>
 ```
 
 - `<name>` must use lowercase letters, digits, and `-` only, and must not match a shipped mod name.
-- This creates `src/mods/<name>/mods/<name>/` (`main.js`, `mod.json`) and `src/mods/<name>/RECIPE.md`, then runs `mise run deploy`.
-- For a link-handler-only mod without a panel, remove `main.js`, add `link.js` exporting `handleLink(click)`, and declare `"place": "none"` and `"link_handlers": [...]` in `mod.json`.
+- This creates `src/mods/<name>/mods/<name>/` (`main.ts`, `mod.json`) and `src/mods/<name>/RECIPE.md`, then runs `mise run deploy`.
+- For a link-handler-only mod without a panel, remove `main.ts`, add `link.ts` exporting `handleLink(click)`, and declare `"place": "none"` and `"link_handlers": [...]` in `mod.json`.
 
 ## 3. Implement Safely
 

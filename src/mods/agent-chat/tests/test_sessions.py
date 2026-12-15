@@ -3,18 +3,17 @@ import json
 import os
 import re
 import shutil
-from contextlib import closing
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from pathlib import Path
 from uuid import uuid4
 
-SOURCE = (Path(__file__).resolve().parents[1] / "mods/agent-chat/agents/session-extractor.js").read_text(encoding="utf8")
-EXTRACTOR = SOURCE.split("const SESSION_EXTRACTOR_PY = String.raw`", 1)[1].split("\n`;", 1)[0]
+EXTRACTOR = (Path(__file__).resolve().parents[1] / "mods/agent-chat/agents/session_extractor.py").read_text(encoding="utf8")
 
 
 
@@ -50,6 +49,7 @@ class SessionTests(unittest.TestCase):
                                    stdin=subprocess.PIPE, pass_fds=fds,
                                    env={**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home), **env})
         self.addCleanup(process.wait)
+        assert process.stdin is not None
         self.addCleanup(process.stdin.close)
         return process.pid
 
@@ -112,8 +112,11 @@ class SessionTests(unittest.TestCase):
         folder = self.home / ".claude/projects/-repo"
         folder.mkdir(parents=True)
         log = folder / f"{uid}.jsonl"
-        say = lambda role, text: json.dumps({"type": role, "message": {"content": text} if role == "user" else
-                                            {"model": "m", "content": [{"type": "text", "text": text}]}}) + "\n"
+        def say(role: str, text: str) -> str:
+            message = {"content": text} if role == "user" else {
+                "model": "m", "content": [{"type": "text", "text": text}]
+            }
+            return json.dumps({"type": role, "message": message}) + "\n"
         log.write_text(say("user", "First") + say("assistant", "One."))
         first = self.extract("claude", pid=pid, watch={"paths": [str(log)], "sig": None, "timeoutMs": 0})
         state = Path(first["stateDir"])
@@ -316,7 +319,7 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(latest["hasEarlier"])
                 anchor = latest["messages"][0]["id"]
                 self.assertEqual(latest["messages"][0]["text"], texts[-1])
-                def search(before, query="ARCHIVE MATCH", **opts):
+                def search(before, query="ARCHIVE MATCH", *, agent=agent, latest=latest, options=options, **opts):
                     return self.extract(agent, maxTurns=1, prevRev=latest["rev"],
                                         searchHistory={"query": query, "before": before}, **options, **opts)
                 first = search(anchor)
@@ -745,8 +748,9 @@ class SessionTests(unittest.TestCase):
             parent.write_text("{}\n")
             self.assertTrue(self.extract("codex", pid=pid, fingerprint=["New request"], prevRev=result["rev"])["noSession"])
 
-    @unittest.skipIf(sys.version_info < (3, 14), "compression.zstd requires Python 3.14+")
     def test_codex_rewinds_compressed_history_uses_uncompressed_offset(self):
+        if sys.version_info < (3, 14):
+            self.skipTest("compression.zstd requires Python 3.14+")
         from compression import zstd
         parent, tip, _ = self.rewound_rollout()
         packed = parent.with_suffix(".jsonl.zst")
@@ -961,14 +965,14 @@ class SessionTests(unittest.TestCase):
                         db.execute("INSERT INTO part VALUES (?,?,0,?)", (mid, mid, json.dumps(part)))
                 db.commit()
                 env = {"OPENCODE_DB": f"undo-{v2}.db"}
-                def read(**opts):
+                def read(*, env=env, **opts):
                     return self.extract("opencode", selectedSessionId="s", env=env, **opts)
                 before = read()
                 last = before["messages"][-1]
                 ref = last["blocks"][0]["items"][0]["result"]["ref"]
                 output = {"sessionId": "s", "messageId": last["id"], "block": 0, "item": 0, "ref": ref, "offset": 0}
                 self.assertTrue(read(outputPage=output)["ok"])
-                def stage(mid):
+                def stage(mid, *, table=table):
                     db.execute(f"UPDATE {table} SET revert=? WHERE id='s'",
                                (json.dumps({"messageID": mid}) if mid else None,))
                     db.commit()

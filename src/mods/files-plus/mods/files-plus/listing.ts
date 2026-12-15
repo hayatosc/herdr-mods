@@ -33,21 +33,25 @@ for rel in "$@"; do
 done | git -C "$root" check-ignore -z --stdin 2>/dev/null
 exit 0`;
 
+type Entry = { name: string; dir: boolean };
+type Listing = { top: string | null; folders: Map<string, Entry[]>; missing: string[]; ignored: string[] };
+
 /**
  * Parses LIST_SH output. `folders` maps each listed folder to its entries,
  * `missing` lists folders that are gone, and `ignored` holds paths relative to
  * the root that Git ignores.
  */
-export function parseListing(stdout, requested) {
-  const fields = stdout.split("\0"), folders = new Map(), missing = [];
-  let top = null, ignored = [];
+export function parseListing(stdout: string, requested: Iterable<string>): Listing {
+  const fields = stdout.split("\0"), folders = new Map<string, Entry[]>(), missing: string[] = [];
+  let top = null, ignored: string[] = [];
   for (const rel of requested) folders.set(rel, []);
   for (let i = 0; i < fields.length;) {
-    const tag = fields[i];
+    const tag = fields[i], folder = fields[i + 1], name = fields[i + 2];
     if (tag === "T") { top = fields[i + 1] || null; i += 2; }
-    else if (tag === "X") { missing.push(fields[i + 1]); folders.delete(fields[i + 1]); i += 2; }
+    else if (tag === "X" && folder !== undefined) { missing.push(folder); folders.delete(folder); i += 2; }
     else if (tag === "d" || tag === "f") {
-      folders.get(fields[i + 1])?.push({ name: fields[i + 2], dir: tag === "d" });
+      if (folder === undefined || !name) break;
+      folders.get(folder)?.push({ name, dir: tag === "d" });
       i += 3;
     } else if (tag === "I") { ignored = fields.slice(i + 1).filter(Boolean); break; }
     else i++;
@@ -55,16 +59,16 @@ export function parseListing(stdout, requested) {
   return { top, folders, missing, ignored };
 }
 
-export const parentOf = (path) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+export const parentOf = (path: string): string => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 
-export function sortEntries(entries) {
+export function sortEntries<T extends Entry>(entries: T[]): T[] {
   return entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
 }
 
 /** Folders that hold changes, up to the repository root: a conflict wins, then one kind, else modified. */
-export function folderMarks(marks, top) {
+export function folderMarks(marks: Record<string, string>, top: string): Record<string, string> {
   const stop = top.replace(/\/+$/, "");
-  const out = {};
+  const out: Record<string, string> = {};
   for (const [path, mark] of Object.entries(marks)) {
     for (let dir = path.slice(0, path.lastIndexOf("/")); dir.length > stop.length; dir = dir.slice(0, dir.lastIndexOf("/"))) {
       const seen = out[dir];

@@ -1,6 +1,6 @@
 import { svg, image } from "gpui-kit";
 import { Button } from "gpui-base";
-import { RADIUS, TEXT } from "./look.js";
+import { RADIUS, TEXT } from "../../../../shared/look.ts";
 
 export const ICONS = "mods/agent-chat/icons";
 
