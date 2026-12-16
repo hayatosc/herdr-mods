@@ -3005,16 +3005,12 @@ def _pi_exact_hits(raw, cand_samples):
 
 
 def pi_session_match(
-    paths, samples, started_ms, resumed, preferred, has_selector, prev_path=None
+    paths, samples, started_ms, preferred, has_selector, prev_path=None
 ):
     if SEL_ID:
         selected = [p for p in paths if os.path.basename(p) == SEL_ID]
         return selected[0] if len(selected) == 1 else None
-    if (
-        not has_selector
-        and len(paths) == 1
-        and (resumed or os.path.getmtime(paths[0]) * 1000 >= started_ms - 5000)
-    ):
+    if not has_selector and len(paths) == 1:
         return paths[0]
     if not samples:
         match = (
@@ -3612,14 +3608,17 @@ def run_pi():
         paths,
         samples,
         started_ms,
-        resumed,
         preferred,
         has_selector,
         prev_path=PREV_PATH,
     )
     if not path and keep_prev and PREV_PATH in stats:
         path = PREV_PATH
-    if not path:
+    # Startup text can match archived tool output before Pi saves its first turn.
+    # Check the winner, not the pool: pruning could make a sibling a singleton.
+    if not path or (
+        not resumed and not SEL_ID and stats[path].st_mtime * 1000 < started_ms - 5000
+    ):
         return {"ok": False, "noSession": True, "error": "no active pi session"}
 
     sid = os.path.basename(path)

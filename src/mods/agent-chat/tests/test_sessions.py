@@ -2573,6 +2573,29 @@ class SessionTests(unittest.TestCase):
             "newer.jsonl",
         )
 
+    def test_pi_fresh_launch_rejects_stale_screen_matches(self):
+        def write(name, text):
+            return self.pi_file(
+                name,
+                [{"type": "message", "message": {"role": "user", "content": text}}],
+            )
+
+        old = write("old.jsonl", "Shared startup banner from an earlier conversation")
+        os.utime(old, (10000, 10000))
+        launch = {
+            "createdMs": 20000000,
+            "piScreen": ["sharedstartupbannerfromanearlierconversation"],
+        }
+        self.assertTrue(self.extract("pi", **launch).get("noSession"))
+        new = write("new.jsonl", "First message in the current conversation")
+        self.assertTrue(self.extract("pi", **launch).get("noSession"))
+        for resume in ({"piSessionArgs": ["-c"]}, {"selectedSessionId": old.name}):
+            self.assertEqual(
+                self.extract("pi", **launch, **resume)["sessionId"], old.name
+            )
+        launch["piScreen"] = ["firstmessageinthecurrentconversation"]
+        self.assertEqual(self.extract("pi", **launch)["sessionId"], new.name)
+
     def test_pi_custom_directory_and_stale_start(self):
         config = self.home / ".pi/agent"
         config.mkdir(parents=True)
