@@ -88,7 +88,10 @@ install_state() {
   elif [[ $DEPLOY_MODE == link && -L $dest ]]; then
     echo installed
   elif [[ $DEPLOY_MODE == copy && ! -L $dest ]]; then
-    if [[ -n $(rsync_mod "$src" "$dest" --dry-run --itemize-changes) ]]; then echo stale; else echo installed; fi
+    # Apple's openrsync reports mtime-only differences even without --times.
+    local changes
+    changes=$(rsync_mod "$src" "$dest" --dry-run --itemize-changes | awk '$1 != ".f..T...."') || return 1
+    if [[ -n $changes ]]; then echo stale; else echo installed; fi
   else
     echo stale
   fi

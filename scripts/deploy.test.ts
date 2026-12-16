@@ -11,6 +11,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,6 +49,25 @@ await test("native and WSL select CLI independently of install mode", (t) => {
   env.HERDR_MODS_MODE = "link";
   env.HERDR_APP_HOME = join(cwd, "custom");
   assert.match(run("check"), /windows check win:.*custom\/mods\/demo/);
+});
+await test("copy deploy ignores timestamp-only differences but detects edits and deletions", (t) => {
+  const { env, bin, run, mods } = fixture(t);
+  env.HERDR_MODS_MODE = "copy";
+  run("deploy");
+  const dest = join(mods, "demo/main.js");
+  utimesSync(dest, 1, 1);
+  assert.equal(run("deploy"), "");
+
+  // Exercise Apple's openrsync output on runners where rsync omits time-only differences.
+  bin("rsync", 'case " $* " in *" --dry-run "*) echo ".f..T.... main.js";; esac\nexec /usr/bin/rsync "$@"');
+  assert.equal(run("deploy"), "");
+  writeFileSync(dest, "other\n");
+  assert.equal(run("deploy"), "updated  demo\n");
+  assert.equal(readFileSync(dest, "utf8"), "built\n");
+  const obsolete = join(mods, "demo/obsolete.js");
+  writeFileSync(obsolete, "");
+  assert.equal(run("deploy"), "updated  demo\n");
+  assert.ok(!existsSync(obsolete));
 });
 await test("deploy and undeploy are repeatable and only prune owned installs", (t) => {
   const { cwd, env, run, mods } = fixture(t);
