@@ -1,6 +1,6 @@
 import { required } from "./required.ts";
 import { messageFixture, nextFrame } from "./message-fixture.ts";
-import type { Task, Tick } from "./native-types.ts";
+import type { SyncModule, Task, Tick } from "./native-types.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadNativeView, seed, setEntry } from "./native-view.ts";
@@ -58,10 +58,19 @@ await test("native shells and TUIs keep their pane, including after an agent lea
   const calls: unknown[] = [];
   assert.equal(required(chat.resolveActiveTarget().active).address, "t2");
   assert.equal(chat.preferredChild(chat.resolveActiveTarget().active), "main");
-  chat.selectSplitPane("previous-tab", "t1");
-  chat.selectSplitPane("tb", "t1");
+  chat.selectSplitPane("previous-tab", "t1", {});
+  chat.selectSplitPane("tb", "t1", {});
   assert.deepEqual(calls, [["pane.focus", { terminal: "t1" }]]);
   required(fixture.focus).terminal = "t1";
+  chat.currentAddress = "t1";
+  let refocused = 0;
+  chat.focusEditor = () => {
+    refocused++;
+  };
+  chat.selectSplitPane("previous-tab", "t1", {});
+  chat.selectSplitPane("tb", "t1", {});
+  assert.equal(refocused, 1);
+  assert.equal(calls.length, 1);
   assert.equal(chat.preferredChild(chat.resolveActiveTarget().active), "chat");
   for (const name of [
     "-zsh",
@@ -88,6 +97,117 @@ await test("native shells and TUIs keep their pane, including after an agent lea
   required(required(fixture.panes)[1]).focused = false;
   required(fixture.panes).push({ tab: "tb", terminal: null, focused: true });
   assert.equal(chat.resolveActiveTarget().active, null);
+});
+
+await test("a split press moves the draft and caret before the next frame, keeping sends locked until confirmation", () => {
+  const left = { address: "t1", app: "pi", program: { key: "pi", agent: true } };
+  const right = { address: "t2", app: "codex", program: { key: "codex", agent: true } };
+  const calls: unknown[] = [];
+  const focus = { terminal: left.address };
+  Object.assign(globalThis, {
+    fixture: { props: { stack: "chat-stack" }, focus, run: (name: string, args: object) => calls.push([name, args]) },
+  });
+  const draftStore = new ComposerState(null);
+  draftStore.saveDraft("t2", "右🌞尾", { start: 3, end: 3 });
+  let value = "左";
+  let range = { start: 1, end: 1 };
+  let active = left;
+  let focused = 0;
+  const chat = Object.assign(new Chat(), {
+    currentAddress: "t1",
+    draftStore,
+    resolveActiveTarget: () => ({ active, activeTabId: "tb", tabPanes: [left, right] }),
+    buildTargetRecord: (address: string) => (address === left.address ? left : right),
+    waitingForChoice: () => false,
+    composer: {
+      focus() {
+        focused++;
+      },
+      value: () => value,
+      set_value(v: string) {
+        value = v;
+        range = { start: 0, end: 0 };
+      },
+      selected_range: () => range,
+      set_selected_range(r: typeof range) {
+        range = r;
+      },
+    },
+  });
+  chat.selectSplitPane("tb", "t2", {});
+  chat.selectSplitPane("tb", "t2", {});
+  assert.deepEqual(calls, [["pane.focus", { terminal: "t2" }]]);
+  assert.equal(value, "右🌞尾");
+  assert.deepEqual(range, { start: 3, end: 3 });
+  value = value.slice(0, range.start) + "A" + value.slice(range.end);
+  range = { start: 4, end: 4 };
+  chat.saveCurrentDraft();
+  assert.equal(draftStore.draft("t1")?.value, "左");
+  assert.equal(draftStore.draft("t2")?.value, "右🌞A尾");
+  active = right;
+  chat.sendMessage({});
+  assert.equal(chat.sendErrors.size, 0);
+  focus.terminal = right.address;
+  const before = focused;
+  chat.syncControlFocus(active, true, {}, true);
+  chat.syncControlFocus(active, true, {});
+  assert.equal(focused, before + 1);
+  chat.selectSplitPane("tb", "t1", {});
+  assert.equal(value, "左");
+  assert.deepEqual(range, { start: 1, end: 1 });
+});
+
+await test("a split restores an answer immediately only for the current prompt in the same harness", async () => {
+  const { controlEpoch }: SyncModule = await import(new URL("../mods/agent-chat/core/sync.ts", import.meta.url).href);
+  const left = { address: "t1", app: "pi", program: { key: "pi", agent: true }, processId: 42, turn: 4, seq: 7, status: "blocked" };
+  const right = { address: "t2", app: "codex", program: { key: "codex", agent: true } };
+  const entry = {
+    termParsed: { meta: { approvalKind: "pi-answer", approvalLines: ["Name a release"] }, controlEpoch: controlEpoch(left) },
+  };
+  Object.assign(globalThis, { fixture: { props: { stack: "chat-stack" }, focus: { terminal: "t1" }, run() {} } });
+  for (const target of [left, { ...left, seq: 8 }, { ...left, processId: 43 }]) {
+    const focused: string[] = [];
+    function editor(name: string) {
+      let value = "";
+      let range = { start: 0, end: 0 };
+      return {
+        focus: () => focused.push(name),
+        value: () => value,
+        set_value: (text: string) => {
+          value = text;
+        },
+        selected_range: () => range,
+        set_selected_range: (r: typeof range) => {
+          range = r;
+        },
+      };
+    }
+    const chat = Object.assign(new Chat(), {
+      currentAddress: "t2",
+      draftStore: new ComposerState(null),
+      resolveActiveTarget: () => ({ active: right, activeTabId: "tb", tabPanes: [target, right] }),
+      buildTargetRecord: () => target,
+      handle: { focus: () => focused.push("controls") },
+      composer: editor("message"),
+      answerEditor: editor("answer"),
+    });
+    seed(chat, left, entry);
+    chat.syncAnswer(left, entry, {});
+    chat.answerEditor.set_value("回答🌸末");
+    chat.answerEditor.set_selected_range({ start: 4, end: 4 });
+    chat.syncAnswer(right, null, {});
+    chat.answerEditor.set_value("");
+    chat.selectSplitPane("tb", "t1", {});
+    if (target === left) {
+      chat.syncControlFocus(target, true, {}, true);
+      assert.deepEqual(focused, ["answer", "answer"]);
+      assert.equal(chat.answerEditor.value(), "回答🌸末");
+      assert.deepEqual(chat.answerEditor.selected_range(), { start: 4, end: 4 });
+    } else {
+      assert.deepEqual(focused, ["controls"]);
+      assert.equal(chat.answerEditor.value(), "");
+    }
+  }
 });
 
 await test("a provider error grouped under blocked is distinct from a real input request", () => {

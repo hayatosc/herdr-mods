@@ -283,6 +283,7 @@ export default class AgentChat extends View {
   activityReaders = new WeakMap<Conversation, Map<string, ActivityReader>>();
   activityScroll: number | null = null;
   messageTarget: Request | null = null;
+  pendingSplit: string | null = null;
   blockedReply: Request | null = null;
   renderedComposerControls?: ReturnType<AgentChat["composerControls"]>;
   currentAddress: string | null = null;
@@ -655,13 +656,29 @@ export default class AgentChat extends View {
     return this.resolveActiveTarget().active;
   }
 
-  selectSplitPane(tabId: string | null, address: string) {
-    const { activeTabId, tabPanes } = this.resolveActiveTarget();
+  selectSplitPane(tabId: string | null, address: string, cx: Context) {
+    const { active, activeTabId, tabPanes } = this.resolveActiveTarget();
     if (!tabId || activeTabId !== tabId || !tabPanes.some((p) => p.address === address)) return;
+    if (this.pendingSplit === address || (!this.pendingSplit && active?.address === address)) {
+      if (this.currentAddress === address && active?.address === address) this.focusEditor(active);
+      return;
+    }
+    // The mouse release and typed text can both arrive before pane.focus publishes the new split.
+    const target = this.buildTargetRecord(address);
+    if (this.currentAddress && this.isConversationTarget(target) && this.preferredChild(target) === "chat") {
+      this.pendingSplit = address;
+      this.switchTarget(address, cx, true);
+      const conv = this.conversation(address);
+      const entry = conv?.identity === harnessIdentity(target) ? conv?.entry : null;
+      this.syncAnswer(target, entry?.termParsed?.controlEpoch === controlEpoch(target) ? entry : null);
+      if (this.answer) this.answerEditor.focus();
+      else if (target.status === "blocked" || this.focusChoice(target)) this.handle.focus();
+      else this.composer.focus();
+    }
     run("pane.focus", { terminal: address });
   }
 
-  switchTarget(nextAddr: string | null, cx: Context) {
+  switchTarget(nextAddr: string | null, cx: Context, immediate = false) {
     if (this.currentAddress === nextAddr) return;
     this.pendingSlash = null;
     this.scrollSettleGen++;
@@ -679,7 +696,7 @@ export default class AgentChat extends View {
     this.openTerminalOutput = null;
     this.outputSnapshot = null;
     this.restorePosition = this.readingPositions.get(nextAddr) ?? null;
-    this.restoreEditor(this.composer, this.draftStore.draft(nextAddr), cx);
+    this.restoreEditor(this.composer, this.draftStore.draft(nextAddr), immediate ? undefined : cx);
     this.highlightedCommand = null;
     this.#dismissedTrigger = null;
     this.stickToBottom = !this.restorePosition;
@@ -1613,7 +1630,7 @@ export default class AgentChat extends View {
 
   commandBusy(address: string) {
     const conv = this.conversation(address);
-    return !!(conv?.sending || conv?.attaching || conv?.sessionCheck || this.resetPending(conv));
+    return !!(this.pendingSplit || conv?.sending || conv?.attaching || conv?.sessionCheck || this.resetPending(conv));
   }
 
   currentTransfer() {
@@ -2211,7 +2228,7 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  syncControlFocus(active: Target | null, available: boolean, cx: Context) {
+  syncControlFocus(active: Target | null, available: boolean, cx: Context, confirmedSplit = false) {
     const addr = available && !DrawerBar.visible.size && window()?.active !== false ? active?.address : null;
     const previous = this.controlFocus;
     // A question can arrive in the middle of a paste or a single sequence of keystrokes.
@@ -2233,7 +2250,7 @@ export default class AgentChat extends View {
     if (!entering && !transferring && !this.composerFocused && !this.answerFocused && !this.handle.is_focused()) return;
     // Keystrokes can arrive between unmounting the old input and the first timer of the new one.
     const editor = this.answer?.editor ?? this.composer;
-    if (!entering && previous?.addr === addr && surface !== "choices" && !this.#restoring.has(editor)) {
+    if ((entering ? confirmedSplit : previous?.addr === addr) && surface !== "choices" && !this.#restoring.has(editor)) {
       editor.focus();
       next.fromTerminal = false;
       return;
@@ -2681,10 +2698,13 @@ export default class AgentChat extends View {
                   "chat-split-" + i,
                   "terminal",
                   pane.label,
-                  () => this.selectSplitPane(activeTabId, pane.address),
+                  (cx) => this.selectSplitPane(activeTabId, pane.address, cx),
                   pane.address === active?.address,
                   true,
-                ),
+                ).on_mouse_down("left", (_e, cx) => {
+                  cx.stop_propagation();
+                  if (pane.address !== active?.address) this.selectSplitPane(activeTabId, pane.address, cx);
+                }),
               ),
             ),
         ),
@@ -5045,7 +5065,9 @@ export default class AgentChat extends View {
       const nextAddr = active?.address ?? null;
       const harnessChanged = this.syncHarness(active);
 
-      const switched = nextAddr !== this.currentAddress || harnessChanged;
+      const confirmedSplit = this.pendingSplit !== null && this.pendingSplit === nextAddr && !harnessChanged;
+      const switched = Boolean(this.pendingSplit) || nextAddr !== this.currentAddress || harnessChanged;
+      this.pendingSplit = null;
       if ((this.paused || switched) && this.isConversationTarget(active) && this.isChatShown())
         this.conversation(active.address)?.checkResumedScreen(this.attachedView(active.address, "source"));
       if (switched) this.switchTarget(nextAddr, cx);
@@ -5068,7 +5090,7 @@ export default class AgentChat extends View {
       const entry = this.entryOf(active.address) ?? null;
       const shown = this.isChatShown();
       this.syncAnswer(active, entry, cx);
-      this.syncControlFocus(active, shown, cx);
+      this.syncControlFocus(active, shown, cx, confirmedSplit);
       if (switched && !checking() && entry) this.scheduleScrollSettle(cx, active.address);
       if (shown) {
         // A status report changes the screen first; read it without waiting for the next tick.
