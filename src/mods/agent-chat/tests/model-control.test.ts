@@ -4,6 +4,8 @@ import { field } from "../../../shared/decode.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { loadNativeView, setEntry } from "./native-view.ts";
+import { imagePrompt } from "../mods/agent-chat/chat/clipboard-images.ts";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.ts";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 import test from "node:test";
 
@@ -77,6 +79,45 @@ declare global {
   var pageField: object;
 }
 const Chat = await loadNativeView(ui + host);
+
+await test("copying a caption omits generated image paths and still copies a whole split message", (t) => {
+  globalThis.drawn = new Map();
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+  });
+  const view = new Chat();
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => data.set(key, value),
+    removeItem: (key: string) => data.delete(key),
+  };
+  view.draftStore = new ComposerState(storage);
+  const pic = { name: "pasted-1680516123000-f9as76dfs8k.png", width: 640, height: 400 };
+  const files = [{ image: pic, path: "/some machine/" + pic.name }];
+  const caption = "Read `report.png`\n\n画像を確認して";
+  let copied: string | null = null;
+  const cx = {
+    notify() {},
+    timer: { after() {} },
+    write_to_clipboard: (value: string) => {
+      copied = value;
+    },
+  };
+  for (const agent of ["claude", "codex"]) {
+    const source = { id: "prompt", role: "user", text: imagePrompt(storage, agent, caption, files) };
+    drawn.clear();
+    view.renderUserBubble({}, "t1", { ...source, text: imagePrompt(storage, agent, "", files) });
+    assert.ok(!drawn.has("copy-t1-prompt"));
+    for (const msg of [source, { ...source, id: "tail", part: { source, last: true }, text: source.text.slice(5) }]) {
+      drawn.clear();
+      copied = null;
+      view.renderUserBubble({}, "t1", msg);
+      required(drawn.get("copy-t1-prompt")).click({}, cx);
+      assert.equal(copied, caption);
+    }
+  }
+});
 
 await test("a user bubble remeasures at each width without losing a live text selection", (t) => {
   globalThis.drawn = new Map();

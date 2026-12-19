@@ -76,7 +76,22 @@ function props() {
       : null,
   };
 }
-import { View, div } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
+import * as fs from "fs/promises";
+import {
+  captureClipboardImage,
+  imageCommandError,
+  imageFile,
+  imagePrompt,
+  isImageError,
+  missingImage,
+  pruneImages,
+  removeImage,
+  sameImages,
+  sentImages,
+  thumbnail,
+  type PastedImage,
+} from "./chat/clipboard-images.ts";
 import { h_flex, v_flex, Button, Input, InputState, Popup, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
   agents,
@@ -84,6 +99,7 @@ import {
   spaces,
   panes,
   pickFiles,
+  appHome,
   focused,
   exec,
   checking,
@@ -431,6 +447,10 @@ export default class AgentChat extends View {
       this.dismissMention();
       cx.notify();
     });
+    this.composer.on("paste_other", (_e, cx) => {
+      const active = this.currentTarget();
+      if (active && !this.answer && !this.waitingForChoice(active)) this.attachFiles(active, cx, "clipboard");
+    });
     this.answerEditor.on("change", (_e, cx) => {
       if (!this.answer) return;
       this.saveAnswer();
@@ -469,6 +489,9 @@ export default class AgentChat extends View {
       bindings.push({ keystroke: "escape", action: "agent-chat-dismiss-request", context: "AgentChatDismiss" });
       cx.bind_keys(bindings);
       editorKeysInstalled = true;
+      cx.spawn(async () => {
+        await pruneImages(appHome(), localStorage, fs);
+      });
     }
 
     const initial = this.resolveActiveTarget();
@@ -774,7 +797,7 @@ export default class AgentChat extends View {
       !pending &&
       previous !== address &&
       previous === reset.owner &&
-      this.#draftSnapshot?.value &&
+      (this.#draftSnapshot?.value || this.#draftSnapshot?.images?.length) &&
       !this.#draftSnapshot.unconfirmed &&
       !this.draftStore.changed(address)
     )
@@ -783,6 +806,7 @@ export default class AgentChat extends View {
     const draft = this.draftStore.draft(address);
     if (
       this.composer.value() !== (draft?.value ?? "") ||
+      !sameImages(draft?.images, this.#draftSnapshot?.images) ||
       draft?.unconfirmed !== this.#draftSnapshot?.unconfirmed ||
       draft?.range?.start !== this.#draftSnapshot?.range?.start ||
       draft?.range?.end !== this.#draftSnapshot?.range?.end
@@ -832,14 +856,15 @@ export default class AgentChat extends View {
     if (this.#restoring.get(this.composer)?.value === value) return;
     const range = this.composer.selected_range();
     const previous = this.#draftSnapshot;
-    if (!previous?.value && !value) return;
+    if (!previous?.value && !value && !previous?.images?.length) return;
     if (
       previous?.value === value &&
       (this.draftStore.changed(this.currentAddress) || (previous.range?.start === range?.start && previous.range?.end === range?.end))
     )
       return;
     this.draftStore.beginInput(this.currentAddress);
-    this.#draftSnapshot = previous?.value === value ? { ...previous, range } : { value, range };
+    this.#draftSnapshot =
+      previous?.value === value ? { ...previous, range } : { value, range, ...(previous?.images && { images: previous.images }) };
     this.draftStore.saveMessage(this.currentAddress, this.#draftSnapshot);
   }
 
@@ -1502,7 +1527,13 @@ export default class AgentChat extends View {
     const answer = this.answer;
     if (Boolean(answer) !== hasAnswerField(reply?.prompt) || (answer && answer.address !== active.address)) return;
     const text = (answer?.editor ?? this.composer).value();
-    if (!text.trim()) return;
+    const images = answer ? undefined : this.#draftSnapshot?.images;
+    if (!text.trim() && !images?.length) return;
+    if (images?.length && (reply || text.trimStart().startsWith("!") || submittedCommand(text.trimStart(), null))) {
+      this.sendErrors.set(active.address, imageCommandError);
+      cx.notify();
+      return;
+    }
     // A drawer can own the slash before the underlying composer loses focus.
     const transfer = this.#slashTransfer;
     if (!answer && transfer?.address === active.address && (transfer.target || transfer.current())) {
@@ -1532,18 +1563,21 @@ export default class AgentChat extends View {
     const addr = active.address;
     const current = this.actionOwner(addr);
     const conv = this.conversation(addr);
+    const acceptsImages = images?.length ? this.draftContextOwner(active) : null;
     const command = reply || answer ? null : submittedCommand(text, conv?.agentKey ?? null);
     if (command === "/") return this.startCommand(active, cx);
     const before = this.entryOf(addr);
     if (!reply && before?.termParsed?.meta.piShell && text.trimStart().startsWith("!")) return;
-    const release = answer ? null : this.draftStore.hold(addr, { value: text, range: this.composer.selected_range() });
+    const release = answer
+      ? null
+      : this.draftStore.hold(addr, { value: text, range: this.composer.selected_range(), ...(images && { images }) });
     if (!answer && !release) {
       this.sendErrors.set(addr, "Another Chat view is sending a message. Your draft is saved.");
       cx.notify();
       return;
     }
     const origin = command ? commandSource(addr) : undefined;
-    const receipt = command || answer ? null : this.promptReceipt(addr, text);
+    let receipt = command || answer || images?.length ? null : this.promptReceipt(addr, text);
     if (answer) {
       this.saveAnswer();
       this.sendingAnswers.set(addr, answer.key);
@@ -1556,7 +1590,7 @@ export default class AgentChat extends View {
     const reset = resetsConversation(conv?.agentKey ?? null, command);
     this.resetCommand = null;
     const restorePending = () => {
-      this.withdrawPrompt(addr, receipt, text, owner, false);
+      this.withdrawPrompt(addr, receipt, text, owner, false, images);
       release?.();
     };
     if (!answer) {
@@ -1568,7 +1602,20 @@ export default class AgentChat extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const message = command ?? text;
+        let message = command ?? text;
+        if (images?.length && acceptsImages) {
+          const allowed = () => current() && acceptsImages() && this.pendingDrafts.has(restorePending);
+          const files = [];
+          for (const item of images) {
+            const path = imageFile(appHome(), item.name);
+            if (!(await fs.exists(path))) throw new Error(missingImage);
+            files.push({ image: item, path: await this.attachmentPath(addr, path, allowed) });
+          }
+          if (!allowed()) throw new Error("The conversation changed while attaching images.");
+          message = imagePrompt(this.draftStore.storage, conv?.agentKey ?? null, text, files);
+          receipt = this.promptReceipt(addr, message);
+          this.recordSentPrompt(addr, message, cx, receipt);
+        }
         const action: Action = { kind: reply ? "reply" : "message", text: message };
         if (conv && reset)
           action.beforeSubmit = () => {
@@ -1609,7 +1656,7 @@ export default class AgentChat extends View {
       } catch (e) {
         const sameConversation = current();
         if (this.pendingDrafts.has(restorePending) && (sameConversation || owner !== addr))
-          this.withdrawPrompt(addr, receipt, text, owner, sameConversation);
+          this.withdrawPrompt(addr, receipt, text, owner, sameConversation, images);
         if (!sameConversation) return;
         if (this.resetCommand?.conv === conv) this.resetCommand = null;
         this.sendErrors.set(addr, String(e instanceof Error ? e.message : e));
@@ -1699,6 +1746,13 @@ export default class AgentChat extends View {
   startCommand(active: Target | null, cx: Context, automatic = false) {
     if (!this.isConversationTarget(active) || this.commandBusy(active.address)) return;
     const { address } = active;
+    if (this.#draftSnapshot?.images?.length) {
+      if (!automatic) {
+        this.sendErrors.set(address, imageCommandError);
+        cx.notify();
+      }
+      return;
+    }
     if (this.#slashTransfer?.address === address && this.#slashTransfer.current()) return;
     const value = this.composer.value();
     const waiting = this.waitingForChoice(active);
@@ -1797,7 +1851,14 @@ export default class AgentChat extends View {
     this.fastPollUntil = Date.now() + 9000;
   }
 
-  withdrawPrompt(addr: string, receipt: OwnedReceipt | null, text: string, owner: string, sameConversation: boolean) {
+  withdrawPrompt(
+    addr: string,
+    receipt: OwnedReceipt | null,
+    text: string,
+    owner: string,
+    sameConversation: boolean,
+    images?: PastedImage[],
+  ) {
     const conv = this.conversation(addr);
     if (receipt && conv?.receipts.includes(receipt)) {
       conv.receipts = conv.receipts.filter((item) => item !== receipt);
@@ -1810,9 +1871,10 @@ export default class AgentChat extends View {
         ? {
             value: this.composer.value(),
             range: this.composer.selected_range(),
+            ...(this.#draftSnapshot?.images && { images: this.#draftSnapshot.images }),
           }
         : this.draftStore.draft(owner);
-    const draft = this.draftStore.restorePrompt(owner, text, later);
+    const draft = this.draftStore.restorePrompt(owner, text, later, images);
     if (visible) this.restoreEditor(this.composer, draft);
   }
 
@@ -1885,6 +1947,7 @@ export default class AgentChat extends View {
     if (this.answer || this.sendErrors.has(this.currentAddress)) return null;
     const range = this.composer.selected_range();
     const draft: Mention | null =
+      !this.#draftSnapshot?.images?.length &&
       range.start === value.length &&
       range.end === range.start &&
       (isCommandName(value) || (copilotSubcommand(value) && this.conversation(this.currentAddress)?.agentKey === "copilot"))
@@ -1979,7 +2042,7 @@ export default class AgentChat extends View {
     const value = this.composer.value();
     const text = value.trimStart();
     return {
-      hasText: Boolean(text),
+      hasText: Boolean(text || this.#draftSnapshot?.images?.length),
       draft: this.mentionTrigger(value),
       shell: text.startsWith("!"),
       slash: text.startsWith("/"),
@@ -2363,6 +2426,18 @@ export default class AgentChat extends View {
     };
   }
 
+  updateImages(images: PastedImage[], cx: Context) {
+    const address = this.currentAddress;
+    if (!address) return;
+    if (isImageError(this.sendErrors.get(address))) this.sendErrors.delete(address);
+    const draft = { value: this.composer.value(), range: this.composer.selected_range(), ...(images.length && { images }) };
+    this.draftStore.beginInput(address);
+    this.draftStore.saveMessage(address, draft);
+    this.#draftSnapshot = draft;
+    this.pendingSlash = null;
+    cx.notify();
+  }
+
   async attachmentPath(addr: string, path: string, current: () => boolean) {
     const local = await localAttachmentPath(path, Boolean(settings()?.wsl), exec);
     if (!current()) throw new Error("The conversation changed while adding files.");
@@ -2372,18 +2447,26 @@ export default class AgentChat extends View {
     return checkedAttachmentPath(field(parseResponse(res.stdout, "file transfer"), "path"));
   }
 
-  attachFiles(active: Target, cx: Context, droppedPaths?: string[] | undefined) {
+  attachFiles(active: Target, cx: Context, droppedPaths?: string[] | "clipboard" | undefined) {
     const addr = active.address;
     const available = this.draftContextOwner(active);
     if (!available() || checking()) return;
     const pending = this.attachingTo.get(addr);
-    const paths = droppedPaths ?? [];
+    const paste =
+      droppedPaths === "clipboard"
+        ? captureClipboardImage(appHome(), window()?.platform ?? "", exec, fs.unlink).then(
+            (image) => ({ image }),
+            (e: unknown) => ({ error: String(e instanceof Error ? e.message : e) }),
+          )
+        : null;
+    const paths = Array.isArray(droppedPaths) ? droppedPaths : [];
     if (pending?.available()) {
       for (const path of paths) pending.paths.add(path);
+      if (paste) pending.pastes.push(paste);
       return;
     }
     const machine = machineOf(addr);
-    const batch = { available, paths: new Set(paths), pastes: [] };
+    const batch = { available, paths: new Set(paths), pastes: paste ? [paste] : [] };
     this.attachingTo.set(addr, batch);
     const current = () => this.attachingTo.get(addr) === batch && available();
     cx.notify();
@@ -2403,6 +2486,15 @@ export default class AgentChat extends View {
         }
         const remaining = batch.paths.values();
         for (;;) {
+          const capture = batch.pastes.shift();
+          if (capture) {
+            const result = await capture;
+            if ("error" in result) errors.push(result.error);
+            else if (current() && !this.draftStore.changed(addr)) {
+              this.updateImages([...(this.#draftSnapshot?.images ?? []), result.image], cx);
+            } else await removeImage(appHome(), result.image.name, fs.unlink);
+            continue;
+          }
           const next = remaining.next();
           if (next.done) break;
           const path = next.value;
@@ -2422,7 +2514,7 @@ export default class AgentChat extends View {
             errors.push((name ? name + ": " : "") + String(error instanceof Error ? error.message : error));
           }
         }
-        if (errors.length && current()) this.sendErrors.set(addr, errors.join("\n"));
+        if (errors.length && current() && (!paste || !this.sendErrors.has(addr))) this.sendErrors.set(addr, errors.join("\n"));
       } finally {
         if (this.attachingTo.get(addr) === batch) this.attachingTo.delete(addr);
         cx.notify();
@@ -2788,8 +2880,10 @@ export default class AgentChat extends View {
   renderUserBubble(t: Theme, addr: string, msg: TranscriptRow) {
     const key = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
     const source = msg.part?.source ?? msg;
-    const copyText = !msg.part || msg.part.last ? (source.text ?? "") : "";
-    const content = cachedUserMarkdown(msg);
+    const storage = this.draftStore?.storage ?? null;
+    const sent = sentImages(storage, msg.text ?? "");
+    const copyText = !msg.part ? sent.text : msg.part.last ? sentImages(storage, source.text ?? "").text : "";
+    const content = cachedUserMarkdown(msg, null, sent.text);
     const files = Array.isArray(msg.attachments) ? msg.attachments : [];
     const count = Array.isArray(msg.attachments) ? files.length : msg.attachments || 0;
     return h_flex()
@@ -2837,6 +2931,7 @@ export default class AgentChat extends View {
                     .child(typeof file === "string" ? file : file?.name || file?.path || "Attachment"),
                 ),
               )
+              .when(sent.images.length > 0, (el) => el.child(this.renderImages(t, sent.images, key)))
               .when(Boolean(content.text), (el) => el.child(this.renderSelectableMarkdown(t, addr, key, content.text, true))),
           ),
       );
@@ -4471,7 +4566,7 @@ export default class AgentChat extends View {
             .text_center()
             .text_size(TEXT.ui)
             .text_color(t.dim)
-            .child(`${sendShortcut()} sends · / opens commands${this.compactHeader ? "" : " · Drop files"}`),
+            .child(`${sendShortcut()} sends · / opens commands${this.compactHeader ? "" : " · Paste images or drop files"}`),
         ),
       );
   }
@@ -4663,8 +4758,78 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
+  renderImages(t: Theme, images: PastedImage[], key: string, address?: string) {
+    const machine = address && machineOf(address);
+    const owner = address && this.draftStore.owner(address);
+    return h_flex()
+      .id("pasted-images-" + key)
+      .when(Boolean(address), (el) => el.w_full())
+      .flex_none()
+      .gap(8)
+      .flex_wrap()
+      .max_h(152)
+      .overflow_y_scroll()
+      .children(
+        images.map((item, index) => {
+          const factor = Math.min((address ? 88 : 160) / item.width, (address ? 60 : 124) / item.height);
+          const label = "Image " + (index + 1);
+          const chip = h_flex()
+            .id(item.name)
+            .flex_none()
+            .items_center()
+            .rounded(RADIUS.control)
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.border)
+            .p(4)
+            .gap(4)
+            .tooltip(label + " · " + item.width + " × " + item.height + (machine ? " · Copy to " + machine + " on send" : ""))
+            .child(
+              item.preview === false
+                ? div().text_size(TEXT.meta).text_color(t.muted).child(label)
+                : image(thumbnail(item.name))
+                    .w(Math.max(1, Math.round(factor * item.width)))
+                    .h(Math.max(1, Math.round(factor * item.height)))
+                    .flex_none(),
+            );
+          if (!address) return chip;
+          return chip.child(
+            actionButton(t, "remove-" + item.name, "Remove " + label.toLowerCase())
+              .size(22)
+              .items_center()
+              .justify_center()
+              .rounded(RADIUS.badge)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .tooltip("Remove image")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                const current = this.#draftSnapshot?.images;
+                if (
+                  !current?.includes(item) ||
+                  this.currentTarget()?.address !== address ||
+                  this.draftStore.owner(address) !== owner ||
+                  this.draftStore.changed(address)
+                )
+                  return;
+                this.updateImages(
+                  current.filter((other) => other.name !== item.name),
+                  cx,
+                );
+                cx.spawn(async () => {
+                  await removeImage(appHome(), item.name, fs.unlink);
+                });
+                this.composer.focus();
+              })
+              .child(icon("close", 13, t.muted)),
+          );
+        }),
+      );
+  }
+
   renderComposer(t: Theme, active: Target, entry: Entry | null, cx: Context) {
     const answering = this.answer && !this.holdingDraft;
+    const images = answering ? [] : (this.#draftSnapshot?.images ?? []);
     const editor = answering ? this.answerEditor : this.composer;
     const questionKey = this.answer?.key;
     const send = (cx: Context) => {
@@ -4926,6 +5091,7 @@ export default class AgentChat extends View {
                   editor.focus();
                   cx.stop_propagation();
                 })
+                .when(images.length > 0, (el) => el.child(this.renderImages(t, images, "composer", active.address)))
                 .child(
                   Textarea.new(editor)
                     .accessibility_label(answering ? "Answer the current question" : "Message to agent")

@@ -395,6 +395,146 @@ await test("retyping a dismissed file trigger opens a new list without applying 
   assert.equal(view.composer.value(), "確認 @");
 });
 
+function clipboardView(value = "") {
+  const { view } = initializedView();
+  const active = { address: "t1", app: "pi", status: "idle", cwd: "/project", processId: 944 };
+  const files = new Set<string>();
+  const tasks: Task[] = [];
+  const captures: ((result: { code: number; stdout: string }) => void)[] = [];
+  const writes: object[] = [];
+  const cx = {
+    notify() {},
+    sleep() {},
+    spawn(f: Task) {
+      tasks.push(f);
+    },
+  };
+  const capture = () => {
+    required(view.composer.events.get("paste_other"))({}, cx);
+  };
+  const run = async () => {
+    await required(tasks.shift())(cx);
+  };
+  Reflect.set(globalThis, "fixture", {
+    files,
+    exec: (bin: string, args: string[]) => {
+      assert.equal(bin, "sh");
+      for (const p of args.slice(-3, -1)) files.add(p);
+      return new Promise((resolve) => captures.push(resolve));
+    },
+  });
+  seed(view, active);
+  Object.assign(view.composer, input(value));
+  Object.assign(view, {
+    currentAddress: active.address,
+    messageTarget: active,
+    draftStore: new ComposerState(null),
+    isChatShown: () => true,
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => false,
+    recordSentPrompt() {},
+    refresh() {},
+    verifiedAction: async (_req: unknown, action: object) => {
+      writes.push(action);
+      return { code: 0 };
+    },
+  });
+  view.saveCurrentDraft();
+  return { view, cx, files, capture, captures, tasks, run, writes, active };
+}
+
+await test("clipboard images preserve selected text and finish in paste order even when the second capture resolves first", async () => {
+  const { view, files, capture, captures, tasks, run } = clipboardView("前半 🍁 後半");
+  const range = { start: 3, end: 5 };
+  view.composer.set_selected_range(range);
+  view.composer.set_value = () => assert.fail("changed the draft during paste");
+  capture();
+  capture();
+  assert.equal(tasks.length, 1);
+  assert.ok(view.commandBusy("t1"));
+  required(captures[1])({ code: 0, stdout: "300 120" });
+  required(captures[0])({ code: 0, stdout: "640 400" });
+  await run();
+  assert.equal(files.size, 4);
+  assert.equal(view.commandBusy("t1"), false);
+  assert.equal(view.composer.value(), "前半 🍁 後半");
+  const draft = required(view.draftStore.draft("t1"));
+  assert.deepEqual(draft.range, range);
+  assert.deepEqual(
+    draft.images?.map((i) => i.width),
+    [640, 300],
+  );
+  assert.deepEqual(view.composer.selected_range(), range);
+});
+
+await test("an unsupported paste preserves a delivery warning, a successful retry clears only a paste error", async () => {
+  const { view, capture, captures, run } = clipboardView("kept");
+  const paste = async (result: number) => {
+    capture();
+    required(captures.shift())({ code: result, stdout: result ? "" : "64 64" });
+    await run();
+    assert.equal(view.composer.value(), "kept");
+    return view.sendErrors.get("t1");
+  };
+  assert.match(required(await paste(3)), /No image/);
+  assert.equal(await paste(0), undefined);
+  const warning = "Check the terminal before sending again.";
+  view.sendErrors.set("t1", warning);
+  assert.equal(await paste(3), warning);
+  assert.equal(await paste(0), warning);
+  assert.equal(view.draftStore.draft("t1")?.images?.length, 2);
+});
+
+await test("changing the target before a paste finishes discards the captured files without attaching them to either draft", async () => {
+  const { view, capture, captures, run, files } = clipboardView("kept");
+  capture();
+  view.currentAddress = "t2";
+  required(captures[0])({ code: 0, stdout: "640 400" });
+  await run();
+  assert.equal(files.size, 0);
+  assert.equal(view.draftStore.draft("t1")?.images, undefined);
+  assert.equal(view.draftStore.draft("t2"), null);
+});
+
+await test("image-only messages use the verified send path once, with no text required", async () => {
+  const { view, capture, captures, cx, run, writes } = clipboardView();
+  capture();
+  required(captures[0])({ code: 0, stdout: "640 400" });
+  await run();
+  assert.equal(view.composerControls().hasText, true);
+  const picture = required(view.draftStore.draft("t1")?.images?.[0]);
+  view.sendMessage(cx);
+  view.sendMessage(cx);
+  await run();
+  assert.deepEqual(writes, [{ kind: "message", text: "Attached image: /app/cache/agent-chat/" + picture.name }]);
+  assert.equal(view.draftStore.draft("t1"), null);
+  assert.equal(view.composerControls().hasText, false);
+});
+
+await test("missing image files, rejected sends and commands retain the original draft and its picture", async () => {
+  for (const problem of ["missing", "rejected", "command"]) {
+    const value = problem === "command" ? "/model" : "この画像を見て";
+    const { view, capture, captures, cx, run, files, writes, tasks } = clipboardView(value);
+    capture();
+    required(captures[0])({ code: 0, stdout: "600 370" });
+    await run();
+    const picture = required(view.draftStore.draft("t1")?.images?.[0]);
+    if (problem === "rejected") view.verifiedAction = async () => ({ code: 1, stderr: "refused" });
+    if (problem === "missing") files.clear();
+    if (problem === "command") assert.equal(view.mentionTrigger(), null);
+    view.sendMessage(cx);
+    if (problem !== "command") await run();
+    assert.equal(tasks.length, 0);
+    assert.deepEqual(writes, []);
+    assert.equal(view.composer.value(), value);
+    assert.equal(view.draftStore.draft("t1")?.images?.[0]?.name, picture.name);
+    assert.match(required(view.sendErrors.get("t1")), problem === "missing" ? /missing/ : problem === "command" ? /command/ : /refused/);
+    view.updateImages([], cx);
+    assert.equal(view.sendErrors.get("t1"), problem === "rejected" ? "refused" : undefined);
+    assert.equal(view.composer.value(), value);
+  }
+});
+
 await test("resuming two conversations on one terminal switches drafts without resetting a selection on every poll", () => {
   const view = new AgentChat();
   const target = { address: "t1", app: "opencode", status: "idle", processId: 42 };
