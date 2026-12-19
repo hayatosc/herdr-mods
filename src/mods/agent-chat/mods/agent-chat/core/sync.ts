@@ -17,7 +17,7 @@ import { readScreen, readView, HISTORY_LINES } from "./screen.ts";
 import { composeEntry, liveLineChanged, mergeSessionMessages, visibleControlsChanged } from "./conversation.ts";
 import { parseTerminalOutput, reconcileLiveControls, terminalResetBaseline } from "../screen/terminal-parser.ts";
 import { fetchAgentSession } from "../agents/session.ts";
-import { machineOf } from "./target.ts";
+import { machineOf } from "../../../../../shared/terminal-io.ts";
 
 const WATCH_MS = 20000;
 const NO_SESSION_RETRY_MS = 1500;

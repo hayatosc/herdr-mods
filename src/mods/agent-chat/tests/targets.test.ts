@@ -77,6 +77,22 @@ await test("native shells and TUIs keep their pane, including after an agent lea
   assert.equal(chat.resolveActiveTarget().active, null);
 });
 
+await test("a provider error grouped under blocked is distinct from a real input request", () => {
+  const chat = new Chat();
+  const report = { app: "copilot", state: "error", msg: " Operation failed " };
+  const fixture: Fixture = {
+    props: { terminal: "t1" },
+    agents: [{ address: "t1", status: "blocked" }],
+    terminals: [{ address: "t1", report }],
+  };
+  Object.assign(globalThis, { fixture });
+  assert.equal(chat.resolveActiveTarget().active?.status, "error");
+  assert.equal(chat.resolveActiveTarget().active?.agentError, "Operation failed");
+  report.state = "blocked";
+  assert.equal(chat.resolveActiveTarget().active?.status, "blocked");
+  assert.equal(chat.resolveActiveTarget().active?.agentError, null);
+});
+
 await test("a tab of mod panes only shows no chat, though focus still names another tab's agent", () => {
   const chat = new Chat();
   const pi = { key: "pi", agent: true };

@@ -1,7 +1,10 @@
 import { isRecord } from "../../../../../shared/decode.ts";
-import type { Program, spaces, panes, agents, focused } from "herdr";
+import { isShellOrEditor, machineOf } from "../../../../../shared/terminal-io.ts";
+import { terminalLauncher } from "../../../../../shared/terminal-owner.ts";
+import type { Program, TerminalSelectionState, spaces, panes, agents, focused } from "herdr";
 export type Terminal = {
   address: string;
+  selection?: TerminalSelectionState["selection"];
   foreground?: { name?: string; pid?: number; cwd?: string; argv?: string[] };
   pid?: number;
   status?: string;
@@ -13,26 +16,35 @@ export type Terminal = {
   turn?: number;
   created_ms?: number;
   identity?: string;
-  report?: { kind?: string; app?: string };
+  report?: { kind?: string; app?: string; state?: string; msg?: string };
   status_ms?: number;
   rows?: number;
+  cols?: number;
   parent?: string;
 };
 type Host = { spaces: typeof spaces; panes: typeof panes; agents: typeof agents; focused: typeof focused; terminals: () => unknown[] };
 export function isTerminal(t: unknown): t is Terminal {
   return isRecord(t) && typeof t.address === "string" && (!t.foreground || isRecord(t.foreground));
 }
+
+export function claudeProgram(terminals: unknown[]): Program {
+  return (
+    terminals.filter(isTerminal).find((t) => t.program?.key === "claude")?.program ?? {
+      key: "claude",
+      name: "Claude Code",
+      icon: "icons/claude.svg",
+      tint: false,
+      tile: null,
+      color: null,
+      shell: false,
+      agent: true,
+    }
+  );
+}
 export type Live = ReturnType<typeof liveSnapshot>;
 export type Target = NonNullable<ReturnType<typeof targetRecord>>;
 export type Stack = { id: string; active?: string };
 import { detectFirstClassAgent } from "../agents/agent-detect.ts";
-
-const NATIVE_PROGRAM = /^(?:sh|bash|dash|ash|zsh|fish|ksh|tcsh|csh|pwsh|powershell|cmd|nu|nushell|vi|vim|nvim)$/i;
-
-export function machineOf(address: string | null | undefined) {
-  if (!address || !address.includes("/")) return null;
-  return address.split("/")[0] ?? null;
-}
 
 /** One frame's view of Herdr's live data, so a render reads a consistent world. */
 export function liveSnapshot(host: Host) {
@@ -45,13 +57,14 @@ export function liveSnapshot(host: Host) {
   };
 }
 
-/** Joins agents(), panes(), terminals() and spaces() into one record for a terminal address. */
 export function targetRecord(live: Live, address: string | null | undefined) {
   if (!address) return null;
   const agent = live.agents.find((a) => a.address === address);
   const pane = live.panes.find((p) => p.terminal === address);
   const term = live.terminals.find((t) => t.address === address);
   if (!agent && !pane && !term) return null;
+  const fg = term?.foreground;
+  const launcher = fg?.name ? terminalLauncher(term?.report?.app, fg.pid, fg.name, fg.argv) : null;
 
   const machine = machineOf(address);
   // Core labels hold ids local to the terminal's machine.
@@ -69,10 +82,13 @@ export function targetRecord(live: Live, address: string | null | undefined) {
   return {
     address,
     isAgent: Boolean(agent || pane?.status),
-    status: agent?.status ?? pane?.status ?? term?.status ?? null,
-    app: agent?.app || pane?.app || pane?.program?.key || term?.program?.key || "",
+    status: term?.report?.state === "error" ? "error" : (agent?.status ?? pane?.status ?? term?.status ?? null),
+    agentError: term?.report?.state === "error" && typeof term.report.msg === "string" ? term.report.msg.trim() || null : null,
+    app: (!launcher?.unreported && launcher?.app) || agent?.app || pane?.app || pane?.program?.key || term?.program?.key || "",
+    ...(launcher ? { launcher } : {}),
     program: agent?.program ?? pane?.program ?? term?.program ?? null,
     title: agent?.title ?? pane?.title ?? term?.title ?? "",
+    terminalTitle: term?.title ?? "",
     pane: pane?.pane ?? null,
     pane_name: agent?.pane_name ?? pane?.name ?? null,
     name: term?.name ?? null,
@@ -94,6 +110,7 @@ export function targetRecord(live: Live, address: string | null | undefined) {
     statusKind: term?.report?.kind ?? null,
     viewStatusMs: term?.status_ms ?? null,
     rows: term?.rows ?? null,
+    ...(term?.cols ? { cols: term.cols } : {}),
     reportedAt: term?.status_ms ?? agent?.since ?? null,
   };
 }
@@ -135,7 +152,6 @@ export function resolveActive(live: Live, explicitTerminal: string | null = null
   };
 }
 
-/** Everything that makes a pane's conversation a different one when it changes. */
 export function harnessIdentity(target: Target | null) {
   if (!target) return null;
   return JSON.stringify([
@@ -145,6 +161,10 @@ export function harnessIdentity(target: Target | null) {
     target.processId,
     target.createdMs,
   ]);
+}
+
+export function launcherKey(target: Target | null) {
+  return target?.launcher ? JSON.stringify([target.address, target.createdMs, target.launcher]) : null;
 }
 
 export function agentKeyOf(target: Target) {
@@ -165,12 +185,7 @@ export class ConversationFilter {
 
   accepts(target: Target | null): target is Target {
     if (!target) return false;
-    const foreground =
-      target.foregroundName
-        ?.split(/[\\/]/u)
-        .pop()
-        ?.replace(/^-|\.exe$/gi, "") ?? "";
-    const native = Boolean(target.program?.shell) || NATIVE_PROGRAM.test(foreground);
+    const native = Boolean(target.program?.shell) || isShellOrEditor(target.foregroundName || target.foregroundArgv?.[0]);
     const reported = target.program?.agent || (!target.program && target.isAgent);
     if (reported && target.address && target.processId != null) {
       const stamp = JSON.stringify([target.app, target.reportedAt]);

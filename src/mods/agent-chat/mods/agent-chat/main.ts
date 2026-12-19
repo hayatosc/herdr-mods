@@ -110,7 +110,8 @@ import {
   SPIN,
   STATUS_LABEL,
 } from "./chat/chat-helpers.ts";
-import { findNode, machineOf, targetDisplayName } from "./core/target.ts";
+import { machineOf } from "../../../../shared/terminal-io.ts";
+import { findNode, targetDisplayName } from "./core/target.ts";
 import { controlEpoch, pendingBlockedRequest } from "./core/sync.ts";
 import { nearBottom, scrollWheel } from "./chat/scroll.ts";
 import { readView } from "./core/screen.ts";
