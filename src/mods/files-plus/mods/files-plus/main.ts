@@ -420,7 +420,7 @@ export default class Files extends View {
     if (!live()) return;
     if ("tooLarge" in fetched) throw new Error(`Image too large to preview (${formatBytes(fetched.size)})`);
     const bytes = decodeBase64(fetched.base64);
-    const image = await this.cacheImage(bytes, extensionOf(preview.path), `${on}\0${abs}\0${fetched.stamp}`, preview.kind === "svg");
+    const image = await this.cacheImage(bytes, extensionOf(preview.path), JSON.stringify([on, abs, fetched.stamp]), preview.kind === "svg");
     if (live()) preview.image = image;
     else fs.unlink(image.file).catch(() => {});
   }
@@ -433,7 +433,7 @@ export default class Files extends View {
       const image = await this.cacheImage(
         decodeBase64(result.image.base64),
         result.image.ext || "png",
-        `${on}\0${abs}\0${Date.now()}`,
+        JSON.stringify([on, abs, Date.now()]),
         false,
       );
       if (live()) preview.image = image;

@@ -5,9 +5,11 @@ import { inspect, manifest } from "./contracts.ts";
 await test("mod boundaries apply to nested files, reexports and dynamic imports", () => {
   const check = (code: string) => inspect("src/mods/a/mods/a/core/file.ts", code);
   assert.deepEqual(check(`import '../local.ts'; import '../../../../../shared/look.ts'; cx.timer.after(0, fn); // setInterval()`), []);
+  assert.deepEqual(check(`import { deflateSync } from "zlib"`), []);
   for (const code of [
     `export * from '../../../../b/mods/b/main.ts'`,
     `import('node:path')`,
+    `import 'node:zlib'`,
     `import 'fs'`,
     `globalThis.setInterval(fn)`,
     `setTimeout(fn)`,

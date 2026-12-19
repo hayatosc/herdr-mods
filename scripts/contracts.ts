@@ -1,8 +1,9 @@
 import { existsSync, globSync, readFileSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { parseSync, Visitor } from "oxc-parser";
+import { runtime } from "./runtime.ts";
 
-const modules = new Set(["herdr", "gpui-kit", "gpui-base", "fs/promises"]);
+const modules = new Set(runtime);
 export function inspect(file: string, code: string) {
   const { program, errors } = parseSync(file, code);
   const issues = errors.map((e) => e.message);
