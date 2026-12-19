@@ -466,6 +466,54 @@ class SessionTests(unittest.TestCase):
             [q["answers"] for q in block["questions"]], [["HTML, PDF"], ["見出し"]]
         )
 
+    def test_pi_questions_show_labels_and_custom_answers_by_id(self):
+        call = {
+            "type": "toolCall",
+            "name": "questionnaire",
+            "id": "pi-question",
+            "arguments": {
+                "questions": [
+                    {
+                        "id": "c",
+                        "prompt": "Colour?",
+                        "options": [{"label": "Red", "value": "r"}],
+                    },
+                    {"id": "h", "prompt": "見出しは？"},
+                ]
+            },
+        }
+        result = {
+            "role": "toolResult",
+            "toolCallId": "pi-question",
+            "details": {
+                "answers": [
+                    {
+                        "id": "h",
+                        "label": "作業の履歴",
+                        "value": "作業の履歴",
+                        "wasCustom": True,
+                    },
+                    {"id": "c", "label": "Red", "value": "r"},
+                ]
+            },
+            "content": [{"type": "text", "text": "Submitted."}],
+        }
+        self.pi_file(
+            "qa.jsonl",
+            [
+                {
+                    "type": "message",
+                    "message": {"role": "assistant", "content": [call]},
+                },
+                {"type": "message", "message": result},
+            ],
+        )
+        group = self.extract("pi")["messages"][0]["blocks"][0]
+        self.assertFalse(group["pending"])
+        self.assertEqual(
+            [q["answers"] for q in group["questions"]], [["Red"], ["作業の履歴"]]
+        )
+
     def test_grok_questions_keep_updates_multiple_picks_and_typed_answers(self):
         sid = str(uuid4())
         cid = "ask"
@@ -4279,6 +4327,172 @@ class SessionTests(unittest.TestCase):
         )
         self.assertEqual(found["sessionId"], "s")
 
+    def test_pi_shell_commands_keep_output_status_and_context_choice(self):
+        def shell(command, output, **kwargs):
+            return {
+                "type": "message",
+                "message": {
+                    "role": "bashExecution",
+                    "command": command,
+                    "output": output,
+                    **kwargs,
+                },
+            }
+
+        entries = [shell("printf 桜", "\x1b[32m桜\x1b[0m", exitCode=0)]
+        log = self.pi_file("shell.jsonl", entries)
+        self.pi_file("other.jsonl", [shell("printf 桜", "別の出力", exitCode=0)])
+        result = self.extract("pi", piRecent=["printf桜", "桜"])
+        self.assertEqual(result.get("sessionId"), log.name)
+        initial = result["messages"]
+        self.assertEqual(initial[0]["text"], "!printf 桜")
+        self.assertEqual(
+            initial[1]["blocks"][0]["items"][0]["result"],
+            {"text": "桜", "status": "completed"},
+        )
+        append = [
+            shell("false", "failure", excludeFromContext=True, exitCode=1),
+            shell("sleep 50", "", cancelled=True),
+            shell("seq 900", "1\n" * 900, truncated=True, exitCode=0),
+            shell("true", "", exitCode=0),
+        ]
+        with log.open("a") as stream:
+            for e in append:
+                stream.write(json.dumps(e) + "\n")
+        messages = self.extract("pi", selectedSessionId=log.name)["messages"]
+        self.assertEqual(messages[:2], initial)
+        self.assertEqual(
+            [m["text"] for m in messages[2::2]],
+            ["!!false", "!sleep 50", "!seq 900", "!true"],
+        )
+        failed, stopped, large, empty = [
+            m["blocks"][0]["items"][0] for m in messages[3::2]
+        ]
+        self.assertIn("exit 1", failed["title"])
+        self.assertIn("excluded from context", failed["title"])
+        self.assertEqual(failed["result"], {"status": "failed", "text": "failure"})
+        self.assertEqual(stopped["result"]["status"], "interrupted")
+        self.assertIn("truncated", large["title"])
+        self.assertIn("ref", large["result"])
+        self.assertEqual(empty["result"], {"text": "", "status": "completed"})
+        cold = self.pi_file("cold-shell.jsonl", [*entries, *append])
+        self.assertEqual(
+            self.extract("pi", selectedSessionId=cold.name)["messages"], messages
+        )
+        self.assertTrue(self.extract("pi", piRecent=["true"])["noSession"])
+
+    def test_pi_shell_expansion_compares_the_visible_tail_and_the_command_if_present(
+        self,
+    ):
+        rows = [str(i) for i in range(1, 1701)]
+
+        def session(name, cmd, values, code=0, **fields):
+            return self.pi_file(
+                name,
+                [
+                    {
+                        "type": "message",
+                        "message": {
+                            "role": "bashExecution",
+                            "command": cmd,
+                            "output": "\n".join(values) + "\n",
+                            "exitCode": code,
+                            **fields,
+                        },
+                    }
+                ],
+            )
+
+        log = session("compact.jsonl", "seq 1 1700", rows)
+        session("other.jsonl", "seq 1 1699", rows[:-1])
+        compact = ["earlier", "seq11700", *rows[-19:], "1681morelinesctrlotoexpand"]
+        expanded = [*rows[-22:], "ctrlotocollapse", "tooloutputexpanded"]
+        for screen in [
+            compact,
+            [*compact[:-1], "1681morelinesctrloto", "expand"],
+            expanded,
+            [*expanded[:-2], "ctrloto", "collapse", "tooloutputexpanded"],
+        ]:
+            self.assertEqual(
+                self.extract("pi", piRecent=screen).get("sessionId"), log.name
+            )
+        session("same.jsonl", "seq 1700", rows)
+        self.assertTrue(self.extract("pi", piRecent=expanded)["noSession"])
+        self.assertEqual(
+            self.extract("pi", piRecent=compact).get("sessionId"), log.name
+        )
+        self.assertTrue(
+            self.extract("pi", piRecent=["different", *compact[2:]])["noSession"]
+        )
+        failed = session("fail.jsonl", "seq 1 829 && false", rows[:829], 1)
+        failed_screen = [
+            "seq1829false",
+            *rows[810:829],
+            "810morelinesctrlotoexpand",
+            "exit1",
+        ]
+        self.assertEqual(
+            self.extract("pi", piRecent=failed_screen).get("sessionId"), failed.name
+        )
+        self.assertTrue(self.extract("pi", piRecent=failed_screen[:-1])["noSession"])
+        truncated = session(
+            "large.jsonl",
+            "seq 20000",
+            rows,
+            truncated=True,
+            fullOutputPath="/tmp/pi-bash-d41ce15439593837.log",
+        )
+        prefix = [
+            *rows[-19:],
+            "1980morelinesctrlotoexpand",
+            "outputtruncatedfulloutputtmppibash",
+        ]
+        selected = self.extract("pi", piRecent=[*prefix, "d41ce15439593837log"])
+        self.assertEqual(selected.get("sessionId"), truncated.name)
+        item = selected["messages"][-1]["blocks"][0]["items"][0]
+        self.assertIn("/tmp/pi-bash-d41ce15439593837.log", item["detail"])
+        self.assertTrue(
+            self.extract("pi", piRecent=[*prefix, "anotherfilelog"])["noSession"]
+        )
+
+    def test_pi_records_a_concurrent_command_after_a_later_prompt_and_answer(self):
+        self.pi_file(
+            "other.jsonl",
+            [
+                {
+                    "type": "message",
+                    "message": {"role": "user", "content": "a different log"},
+                }
+            ],
+        )
+        rows = [
+            {"type": "message", "message": {"role": role, "content": text}}
+            for role, text in [("user", "お昼は？"), ("assistant", "カレーです。")]
+        ]
+        shell = {
+            "type": "message",
+            "message": {
+                "role": "bashExecution",
+                "command": "sleep 32",
+                "cancelled": True,
+            },
+        }
+        active = self.pi_file("active.jsonl", [*rows, shell])
+        for shown in [
+            ["sleep32", "cancelled", "お昼は", "カレーです"],
+            ["sleep", "32", "cancelled", "お昼は", "カレーです"],
+            ["お昼は", "カレーです", "sleep32", "cancelled"],
+        ]:
+            result = self.extract("pi", piRecent=shown)
+            self.assertEqual(result.get("sessionId"), active.name)
+            self.assertEqual(result["messages"][-2]["text"], "!sleep 32")
+        for shown in [
+            ["お昼は", "カレーです", "anothercommand"],
+            ["oversleep", "32", "cancelled", "お昼は", "カレーです"],
+            ["sleep", "321", "cancelled", "お昼は", "カレーです"],
+        ]:
+            self.assertTrue(self.extract("pi", piRecent=shown)["noSession"])
+
     def test_pi_tool_result_is_attached_to_assistant(self):
         folder = self.home / ".pi/agent/sessions/--repo--"
         folder.mkdir(parents=True)
@@ -4314,11 +4528,13 @@ class SessionTests(unittest.TestCase):
             items[0]["result"], {"status": "returned", "text": "README.md"}
         )
 
-    def pi_file(self, filename, entries, cwd="/repo", directory=None):
+    def pi_file(self, filename, entries, cwd="/repo", directory=None, parent=None):
         directory = directory or self.home / ".pi/agent/sessions/--repo--"
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / filename
         header = {"type": "session", "version": 3, "id": filename, "cwd": cwd}
+        if parent:
+            header["parentSession"] = str(parent)
         path.write_text(
             "".join(
                 json.dumps(e, ensure_ascii=False) + "\n" for e in [header, *entries]
@@ -4449,12 +4665,19 @@ class SessionTests(unittest.TestCase):
             progressSource=initial["progressSource"],
         )
         self.assertNotIn("progress", self.extract("pi", **opts))
+        paths = self.watch_session("pi", initial, opts)
+        self.assertIn(str(selected), paths)
+        self.assertIn(str(markers), paths)
+        self.assertIn(str(runs / "one/status.json"), paths)
         goal["status"] = "blocked"
         goal["pauseReason"] = "Waiting on verification"
         selected.write_text(json.dumps(goal))
         updated = self.extract("pi", **opts)
         self.assertTrue(updated["unchanged"])
         self.assertEqual(updated["progress"]["goal"]["status"], "blocked")
+        opts["watch"]["sig"] = updated["watchSig"]
+        opts["progressRev"] = updated["progressRev"]
+        self.assertTrue(self.extract("pi", **opts)["idle"])
         (runs / "one/status.json").write_text("partial json")
         self.assertEqual(self.extract("pi", **opts)["progress"]["members"], [])
         self.pi_file(
@@ -4651,6 +4874,769 @@ class SessionTests(unittest.TestCase):
             "newer.jsonl",
         )
 
+    def test_pi_matches_lowercase_expansions_before_discarding_combining_marks(self):
+        sample = "istanbulontheroutefromkyotoqa813813813"
+
+        def put(name, text):
+            return self.pi_file(
+                name,
+                [{"type": "message", "message": {"role": "user", "content": text}}],
+            )
+
+        active = put("upper.jsonl", "İSTANBULontheroutefromkyotoqa813813813")
+        put("other.jsonl", "Other session")
+        for previous in [None, str(active)]:
+            found = self.extract("pi", piScreen=[sample], prevSessionPath=previous)
+            self.assertEqual(found.get("sessionId"), active.name)
+        plain = put("lower.jsonl", sample)
+        for previous in [str(active), str(plain)]:
+            self.assertTrue(
+                self.extract("pi", piScreen=[sample], prevSessionPath=previous).get(
+                    "noSession"
+                )
+            )
+
+    def test_pi_short_turn_requires_both_messages_in_order_and_a_unique_log(self):
+        def turn(question, reply):
+            return [
+                {
+                    "type": "message",
+                    "id": "u",
+                    "parentId": None,
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": question}],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "a",
+                    "parentId": "u",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": reply}],
+                    },
+                },
+            ]
+
+        visible = turn("最初の質問", "**はい**、動いています。\n\n- 正常です")
+        self.pi_file("visible.jsonl", visible)
+        self.pi_file(
+            "other.jsonl", turn("別の質問", "はい、動いています。\n\n- 正常です")
+        )
+        recent = ["最初の質問", "はい動いています", "正常です", "resumedsession"]
+        result = self.extract("pi", piRecent=recent)
+        self.assertEqual(result["sessionId"], "visible.jsonl")
+        wrapped = ["earlier", "最初", "の", "質問", *recent[1:]]
+        self.assertEqual(
+            self.extract("pi", piRecent=wrapped)["sessionId"], "visible.jsonl"
+        )
+        for invalid in [
+            recent[1:],
+            recent[:2],
+            recent[::-1],
+            [recent[0], "different", *recent[1:]],
+            ["最初", "の", "質問はい", "動いています", "正常です"],
+            ["他の最初", "の質問", *recent[1:]],
+            ["最初", "の質問", "はい動いています", "正常ですか"],
+        ]:
+            self.assertTrue(
+                self.extract("pi", piRecent=invalid, prevRev=result["rev"])["noSession"]
+            )
+        self.pi_file("sibling.jsonl", visible)
+        self.assertTrue(self.extract("pi", piRecent=recent)["noSession"])
+        self.assertTrue(self.extract("pi", piRecent=wrapped)["noSession"])
+
+    def test_pi_matches_a_full_multiline_prompt_and_reply_across_fenced_code(self):
+        prompt = "Pythonの例\n```python\n@test\ndef example():\n    pass\n```\n次に @README.md"
+        reply = "Demo reply for **" + prompt + "**.\n\n- One\n- Two"
+        for name, question in [("active", prompt), ("other", "違う質問")]:
+            self.pi_file(
+                name + ".jsonl",
+                [
+                    {"type": "message", "message": {"role": role, "content": text}}
+                    for role, text in [("user", question), ("assistant", reply)]
+                ],
+            )
+        code = ["python", "test", "defexample", "pass", "次にreadmemd"]
+        rows = ["pythonの例", *code, "demoreplyforpythonの例", *code, "one", "two"]
+        self.assertEqual(self.extract("pi", piRecent=rows)["sessionId"], "active.jsonl")
+        self.assertTrue(self.extract("pi", piRecent=rows[1:])["noSession"])
+
+    def test_pi_matches_a_clipped_tail_of_many_short_rows_only_at_the_latest_reply(
+        self,
+    ):
+        rows = [f"Streaming {i}" for i in range(35)]
+        recent = [s.replace(" ", "").lower() for s in rows[-16:]]
+        reply = "\n\n".join(rows)
+
+        def turn(prompt, body):
+            return [
+                {"type": "message", "message": {"role": role, "content": text}}
+                for role, text in [("user", prompt), ("assistant", body)]
+            ]
+
+        self.pi_file("old.jsonl", turn("Earlier", reply) + turn("Next", "Done"))
+        self.pi_file("active.jsonl", turn("New", reply))
+        self.assertEqual(
+            self.extract("pi", piRecent=recent)["sessionId"], "active.jsonl"
+        )
+        warning = [
+            "thisprojectisnottrustedprojectpiresourcesandpackagesareignoreduse",
+            "trusttosaveatrustdecisionthenrestartpi",
+        ]
+        for suffix in [
+            ["resumedsession"],
+            ["clonedtonewsession"],
+            ["forkedtonewsession"],
+            [*warning, "resumedsession"],
+        ]:
+            resumed = self.extract("pi", piRecent=[*recent, *suffix], piResumed=True)
+            self.assertEqual(resumed.get("sessionId"), "active.jsonl", suffix)
+        for hidden in [
+            recent[-2:],
+            recent[:-1],
+            [*recent, "later"],
+            [*recent, "resumedsession"],
+            ["different", *recent[1:]],
+        ]:
+            self.assertTrue(self.extract("pi", piRecent=hidden)["noSession"])
+        self.pi_file("sibling.jsonl", turn("Other", reply))
+        self.assertTrue(self.extract("pi", piRecent=recent)["noSession"])
+        self.assertTrue(
+            self.extract("pi", piResumed=True, piRecent=[*recent, "resumedsession"])[
+                "noSession"
+            ]
+        )
+
+    def test_pi_expanding_compaction_can_cover_every_distinguishing_message(self):
+        tail = [f"section{n}notes" for n in range(16)]
+
+        def log(name, label, summary):
+            return self.pi_file(
+                name,
+                [
+                    {"type": "message", "message": {"role": "user", "content": label}},
+                    {
+                        "type": "compaction",
+                        "summary": label + "\n" + "\n".join(summary),
+                    },
+                ],
+            )
+
+        active = log("active.jsonl", "Selected project", tail)
+        log("other.jsonl", "Other project", tail[:-1])
+        self.assertEqual(
+            self.extract("pi", piRecent=[*tail, "tooloutputexpanded"])["sessionId"],
+            active.name,
+        )
+        log("copy.jsonl", "Another copy", tail)
+        previous = {"prevSessionPath": str(active), "prevSessionId": active.name}
+        for status in [
+            "tooloutputexpanded",
+            "tooloutputcollapsed",
+            "thinkingblockshidden",
+            "thinkingblocksvisible",
+        ]:
+            recent = [*tail, status]
+            self.assertTrue(self.extract("pi", piRecent=recent)["noSession"])
+            self.assertEqual(
+                self.extract("pi", piRecent=recent, **previous)["sessionId"],
+                active.name,
+            )
+            self.assertTrue(
+                self.extract("pi", piRecent=recent, piResumed=True, **previous)[
+                    "noSession"
+                ]
+            )
+        for recent in [tail, ["tooloutputexpanded", *tail], [*tail, "unrelatednotice"]]:
+            self.assertTrue(
+                self.extract("pi", piRecent=recent, **previous)["noSession"]
+            )
+
+    def test_pi_clone_disambiguates_the_visible_turn_by_parent_only_after_a_clone(self):
+        pair = [
+            {
+                "type": "message",
+                "id": "q",
+                "parentId": None,
+                "message": {"role": "user", "content": "質問"},
+            },
+            {
+                "type": "message",
+                "id": "a",
+                "parentId": "q",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "返答"}],
+                },
+            },
+        ]
+        original = self.pi_file("original.jsonl", pair)
+        cloned = self.pi_file("copy.jsonl", pair, parent=original)
+        screen = ["質問", "返答", "clonedtonewsession"]
+        self.assertTrue(self.extract("pi", piRecent=screen).get("noSession"))
+        opts = {"piResumed": True, "piRecent": screen}
+        found = self.extract("pi", **opts)
+        self.assertEqual(found.get("sessionId"), cloned.name)
+        previous = {"prevSessionId": cloned.name, "prevSessionPath": str(cloned)}
+        collapsed = ["質問", "返答", "tooloutputcollapsed"]
+        self.assertEqual(
+            self.extract("pi", piRecent=collapsed, **previous).get("sessionId"),
+            cloned.name,
+        )
+        self.assertTrue(
+            self.extract(
+                "pi", piResumed=True, piRecent=["質問", "返答", "resumedsession"]
+            ).get("noSession")
+        )
+        other = self.pi_file("second.jsonl", pair, parent=original)
+        self.assertTrue(self.extract("pi", **opts).get("noSession"))
+        self.assertEqual(
+            self.extract("pi", selectedSessionId=other.name, **opts)["sessionId"],
+            other.name,
+        )
+        next_pair = [
+            {
+                "type": "message",
+                "id": "next",
+                "parentId": "a",
+                "message": {"role": "user", "content": "続き"},
+            },
+            {
+                "type": "message",
+                "id": "done",
+                "parentId": "next",
+                "message": {"role": "assistant", "content": "新しい結果"},
+            },
+        ]
+        self.pi_file(other.name, pair + next_pair, parent=original)
+        latest = [*collapsed, "続き", "新しい結果"]
+        self.assertEqual(
+            self.extract("pi", piRecent=latest, **previous).get("sessionId"),
+            other.name,
+        )
+        self.pi_file("same.jsonl", pair + next_pair, parent=original)
+        self.assertTrue(
+            self.extract("pi", piRecent=latest, **previous).get("noSession")
+        )
+
+    def test_pi_cloning_a_copy_follows_its_child_and_refuses_identical_siblings(self):
+        pair = [
+            {"type": "message", "message": {"role": role, "content": value}}
+            for role, value in [("user", "質問"), ("assistant", "回答")]
+        ]
+        parent = self.pi_file("parent.jsonl", pair)
+        first = self.pi_file("first.jsonl", pair, parent=parent)
+        second = self.pi_file("second.jsonl", pair, parent=first)
+        screen = ["質問", "回答", "clonedtonewsession"]
+        for previous in (None, first.name, second.name):
+            result = self.extract(
+                "pi", piResumed=True, piRecent=screen, lastResolvedSession=previous
+            )
+            self.assertEqual(result.get("sessionId"), second.name)
+        self.pi_file("other.jsonl", pair, parent=first)
+        self.assertTrue(
+            self.extract("pi", piResumed=True, piRecent=screen).get("noSession")
+        )
+
+    def test_pi_fork_can_end_at_the_same_turn_as_a_parent_of_its_parent(self):
+        pair = [
+            {"type": "message", "message": {"role": role, "content": value}}
+            for role, value in [("user", "質問"), ("assistant", "回答")]
+        ]
+        extra = [
+            {"type": "message", "message": {"role": role, "content": value}}
+            for role, value in [("user", "次の質問"), ("assistant", "続き")]
+        ]
+        root = self.pi_file("root.jsonl", pair)
+        original = self.pi_file("original.jsonl", pair, parent=root)
+        clone = self.pi_file("copy.jsonl", pair + extra, parent=original)
+        fork = self.pi_file("fork.jsonl", pair, parent=clone)
+        screen = ["質問", "回答", "forkedtonewsession"]
+        opts = {"piResumed": True, "piRecent": screen}
+        self.assertEqual(self.extract("pi", **opts).get("sessionId"), fork.name)
+        self.assertTrue(self.extract("pi", piRecent=screen).get("noSession"))
+        self.pi_file("other.jsonl", pair, parent=clone)
+        self.assertTrue(self.extract("pi", **opts).get("noSession"))
+
+    def test_pi_tree_stays_in_the_open_log_when_an_ancestor_ends_at_the_chosen_turn(
+        self,
+    ):
+        rows = [
+            {
+                "type": "message",
+                "id": str(i),
+                "parentId": str(i - 1) if i else None,
+                "message": {"role": "assistant" if i % 2 else "user", "content": text},
+            }
+            for i, text in enumerate(("最初", "答え", "次の質問", "返事"))
+        ]
+        original = self.pi_file("old.jsonl", rows[:2])
+        current = self.pi_file("active.jsonl", rows, parent=original)
+        recent = ["最初", "答え", "navigatedtoselectedpoint"]
+        opts = {"prevSessionId": current.name, "prevSessionPath": str(current)}
+        selected = self.extract("pi", piTree=True, piRecent=recent, **opts)
+        self.assertEqual(selected.get("sessionId"), current.name)
+        self.assertEqual(selected["progressSource"]["navigation"]["id"], "1")
+        self.assertEqual(len(selected["messages"]), 2)
+        retained = self.extract(
+            "pi",
+            piRecent=["最初", "答え", "tooloutputcollapsed"],
+            progressSource=selected["progressSource"],
+            **opts,
+        )
+        self.assertEqual(retained.get("sessionId"), current.name)
+        self.assertEqual(len(retained["messages"]), 2)
+        self.assertTrue(
+            self.extract("pi", piTree=True, piRecent=recent).get("noSession")
+        )
+
+    def test_pi_tree_follows_shell_entries_after_reload_and_rejects_ambiguous_copies(
+        self,
+    ):
+        rows = [
+            {
+                "type": "message",
+                "id": "u",
+                "parentId": None,
+                "message": {"role": "user", "content": "最初の質問"},
+            },
+            {
+                "type": "message",
+                "id": "s",
+                "parentId": "u",
+                "message": {
+                    "role": "bashExecution",
+                    "command": "printf QA-827-れんげ",
+                    "output": "QA-827-れんげ",
+                    "excludeFromContext": True,
+                    "exitCode": 0,
+                },
+            },
+            {
+                "type": "message",
+                "id": "e",
+                "parentId": "s",
+                "message": {
+                    "role": "bashExecution",
+                    "command": "seq 1 67; sleep 108",
+                    "output": "\n".join(map(str, range(1, 68))),
+                    "cancelled": True,
+                },
+            },
+            {
+                "type": "message",
+                "id": "b",
+                "parentId": "e",
+                "message": {
+                    "role": "bashExecution",
+                    "command": "true",
+                    "output": "",
+                    "exitCode": 0,
+                },
+            },
+            {
+                "type": "message",
+                "id": "t",
+                "parentId": "b",
+                "message": {"role": "user", "content": "後の質問"},
+            },
+        ]
+        log = self.pi_file("branch.jsonl", rows)
+        self.pi_file("other.jsonl", rows[:1])
+
+        def move(tail, **extra):
+            return self.extract(
+                "pi",
+                piTree=True,
+                piRecent=[*tail, "navigatedtoselectedpoint"],
+                piScreen=["navigatedtoselectedpoint"],
+                **extra,
+            )
+
+        recent = ["printfqa827れんげ", "qa827れんげ"]
+        for tail, leaf, text in [
+            (recent, "s", "!!printf QA-827-れんげ"),
+            (
+                [
+                    *recent,
+                    "thisprojectisnottrustedprojectpiresourcesandpackagesareignoreduse",
+                    "trusttosaveatrustdecisionthenrestartpi",
+                ],
+                "s",
+                "!!printf QA-827-れんげ",
+            ),
+            (
+                [
+                    "seq167sleep108",
+                    *map(str, range(49, 68)),
+                    "48morelinesctrlotoexpand",
+                    "cancelled",
+                ],
+                "e",
+                "!seq 1 67; sleep 108",
+            ),
+            (["true"], "b", "!true"),
+        ]:
+            result = move(tail)
+            self.assertEqual(result.get("sessionId"), log.name, result)
+            self.assertEqual(result["progressSource"]["navigation"]["id"], leaf)
+            self.assertEqual(result["messages"][-2]["text"], text)
+        self.assertTrue(move(["printfqa827れんげ", "other"])["noSession"])
+        self.pi_file("copied.jsonl", rows[:2])
+        self.assertTrue(move(recent)["noSession"])
+        self.assertEqual(
+            move(recent, prevSessionId=log.name, prevSessionPath=str(log))["sessionId"],
+            log.name,
+        )
+
+    def test_pi_tree_follows_the_visible_branch_until_the_next_persisted_event(self):
+        def message(i, parent, role, content):
+            return {
+                "type": "message",
+                "id": i,
+                "parentId": parent,
+                "message": {
+                    "role": role,
+                    "content": [{"type": "text", "text": content}],
+                },
+            }
+
+        rows = [
+            message("1", None, "user", "選択する質問"),
+            message("2", "1", "assistant", "Common response"),
+            message("3", "2", "user", "後の別の質問"),
+            message("4", "3", "assistant", "Common response"),
+        ]
+        log = self.pi_file("navigate.jsonl", rows)
+        opts = {"selectedSessionId": log.name}
+        normal = self.extract("pi", **opts)
+
+        def prompts(res):
+            self.assertTrue(res.get("ok"), res)
+            return [m["text"] for m in res["messages"] if m["role"] == "user"]
+
+        self.assertEqual(prompts(normal), ["選択する質問", "後の別の質問"])
+        recent = [
+            "選択する",
+            "質問",
+            "commonresponse",
+            "thisprojectisnottrustedprojectpiresourcesandpackagesareignoreduse",
+            "trusttosaveatrustdecisionthenrestartpi",
+            "navigatedtoselectedpoint",
+            "repo",
+            "16k",
+        ]
+        selected = self.extract(
+            "pi",
+            **opts,
+            piTree=True,
+            piRecent=recent,
+            prevRev=normal["rev"],
+            prevSessionPath=str(log),
+        )
+        self.assertEqual(prompts(selected), ["選択する質問"])
+        self.assertNotEqual(selected["historyRev"], normal["historyRev"])
+        self.assertEqual(
+            prompts(self.extract("pi", **opts)), ["選択する質問", "後の別の質問"]
+        )
+        transient = self.extract(
+            "pi",
+            **opts,
+            progressSource=selected["progressSource"],
+            piRecent=["modelselector"],
+        )
+        self.assertEqual(prompts(transient), ["選択する質問"])
+        with log.open("a", encoding="utf8") as stream:
+            stream.write(json.dumps(message("5", "2", "user", "分岐した発言")) + "\n")
+        advanced = self.extract(
+            "pi",
+            **opts,
+            progressSource=selected["progressSource"],
+            piTree=True,
+            piRecent=recent,
+            prevRev=selected["rev"],
+        )
+        self.assertEqual(prompts(advanced), ["選択する質問", "分岐した発言"])
+        self._assert_cold_parity("pi", advanced, **opts)
+        with log.open("a", encoding="utf8") as stream:
+            stream.write(json.dumps(message("6", "5", "user", "選択する質問")) + "\n")
+            stream.write(
+                json.dumps(message("7", "6", "assistant", "Common response")) + "\n"
+            )
+        ambiguous = self.extract("pi", **opts, piTree=True, piRecent=recent)
+        self.assertTrue(ambiguous.get("noSession"), ambiguous)
+
+    def test_pi_tree_follows_a_summary_child_and_keeps_the_other_branch_out(self):
+        def msg(key, parent, role, text):
+            return {
+                "type": "message",
+                "id": key,
+                "parentId": parent,
+                "timestamp": 1000 * int(key),
+                "message": {
+                    "role": role,
+                    "content": [{"type": "text", "text": text}],
+                },
+            }
+
+        summary = "移動前に調べたこと\n" * 450
+        log = self.pi_file(
+            "summary.jsonl",
+            [
+                msg("1", None, "user", "選択先"),
+                msg("2", "1", "assistant", "移動先の返答"),
+                msg("3", "2", "user", "移動前"),
+                msg("4", "3", "assistant", "古い返答"),
+                {
+                    "type": "branch_summary",
+                    "id": "5",
+                    "parentId": "2",
+                    "fromId": "4",
+                    "timestamp": 1802000,
+                    "summary": summary,
+                },
+            ],
+        )
+        opts = {
+            "selectedSessionId": log.name,
+            "piTree": True,
+            "piRecent": [
+                "選択先",
+                "移動先の返答",
+                "branch",
+                "branchsummaryctrlotoexpand",
+                "navigatedtoselectedpoint",
+            ],
+        }
+        selected = self.extract("pi", **opts)
+        self.assertTrue(selected.get("ok"), selected)
+        self.assertEqual(selected["progressSource"]["navigation"]["id"], "5")
+        self.assertEqual(
+            [m["role"] for m in selected["messages"]], ["user", "assistant"]
+        )
+        assistant = selected["messages"][-1]
+        self.assertEqual(assistant["timestamp"], 2000)
+        summary_item = assistant["blocks"][-1]["items"][0]
+        self.assertEqual(summary_item["title"], "Branch summary")
+        page = self.extract(
+            "pi",
+            **opts,
+            outputPage={
+                "sessionId": log.name,
+                "messageId": assistant["id"],
+                "block": 1,
+                "item": 0,
+                "ref": summary_item["result"]["ref"],
+                "offset": 0,
+            },
+        )
+        self.assertEqual(page["outputPage"]["text"][:45], summary[:45])
+        opts["piRecent"][0:2] = ["移動前", "古い返答"]
+        self.assertTrue(self.extract("pi", **opts).get("noSession"))
+        opts["piRecent"] = ["移動前に調べたこと"] * 8 + ["navigatedtoselectedpoint"]
+        expanded = self.extract("pi", **opts)
+        self.assertEqual(expanded["messages"], selected["messages"])
+
+    def test_pi_tree_expanded_summary_can_end_with_the_entire_parent_reply(self):
+        tail = "終わりまで確認した資料についての長い返答です" * 3
+        summary = {
+            "type": "branch_summary",
+            "id": "follow",
+            "parentId": "reply",
+            "summary": "A summary\n" + tail,
+        }
+        log = self.pi_file(
+            "expanded.jsonl",
+            [
+                {
+                    "type": "message",
+                    "id": "reply",
+                    "parentId": None,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": tail}],
+                    },
+                },
+                summary,
+            ],
+        )
+        opts = {
+            "selectedSessionId": log.name,
+            "piTree": True,
+            "piRecent": [tail, "navigatedtoselectedpoint"],
+        }
+        result = self.extract("pi", **opts)
+        self.assertEqual(result["progressSource"]["navigation"]["id"], "follow")
+        with log.open("a", encoding="utf8") as stream:
+            stream.write(
+                json.dumps({**summary, "id": "unrelated", "parentId": "other"}) + "\n"
+            )
+        self.assertTrue(self.extract("pi", **opts).get("noSession"))
+
+    def test_pi_tree_can_match_a_unique_long_reply_that_fills_the_terminal(self):
+        ending = ["part20readabovethefold", "part21readabovethefold"]
+        log = self.pi_file(
+            "full.jsonl",
+            [
+                {
+                    "type": "message",
+                    "id": "orphan",
+                    "parentId": [],
+                    "message": {"role": "assistant", "content": "Damaged branch"},
+                },
+                {
+                    "type": "message",
+                    "id": "u",
+                    "parentId": None,
+                    "message": {"role": "user", "content": "Q"},
+                },
+                {
+                    "type": "message",
+                    "id": "a",
+                    "parentId": "u",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "Before" + "".join(ending)}
+                        ],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "new",
+                    "parentId": "a",
+                    "message": {"role": "user", "content": "Another"},
+                },
+            ],
+        )
+
+        def select(parts):
+            return self.extract(
+                "pi",
+                selectedSessionId=log.name,
+                piTree=True,
+                piRecent=[*parts, "navigatedtoselectedpoint"],
+            )
+
+        result = select(ending)
+        self.assertEqual(
+            result.get("progressSource", {}).get("navigation", {}).get("id"), "a"
+        )
+        self.assertTrue(select(ending[1:]).get("noSession"))
+        with log.open("a", encoding="utf8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "b",
+                        "parentId": "new",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Same" + "".join(ending),
+                        },
+                    }
+                )
+                + "\n"
+            )
+        self.assertTrue(select(ending).get("noSession"))
+
+    def test_pi_session_report_limits_replay_to_the_messages_open_in_this_process(self):
+        question = "This question also appears in every earlier fork of the log"
+        sample = "thisquestionalsoappearsineveryearlierforkofthelog"
+
+        def row(i, parent, role, text):
+            return {
+                "type": "message",
+                "id": i,
+                "parentId": parent,
+                "message": {"role": role, "content": text},
+            }
+
+        rows = [
+            row("q", None, "user", "old branch"),
+            row("a", "q", "assistant", "answer"),
+            row("p", None, "user", question),
+            row("r", "p", "assistant", "reply"),
+        ]
+        later = row("new", "r", "user", "appended by a different terminal")
+        path = self.pi_file("original.jsonl", [*rows, later])
+        copy = self.pi_file("clone.jsonl", rows, parent=path)
+        os.utime(path, (10000, 10000))
+        screen = {"piScreen": [sample], "createdMs": 20000000}
+        self.assertTrue(self.extract("pi", **screen)["ambiguous"])
+        info = {"id": path.name, "total": 4, "users": 2, "assistants": 2}
+        result = self.extract("pi", **screen, piInfo=info)
+        self.assertEqual(result["sessionId"], path.name)
+        self.assertEqual([m["role"] for m in result["messages"]], ["user", "assistant"])
+        self.assertEqual(result["messages"][0]["text"], question)
+        self.assertIn("reply", json.dumps(result["messages"][1]))
+        self.assertNotIn("appended by a different terminal", json.dumps(result))
+        self.assertEqual(result["progressSource"]["navigation"]["id"], "r")
+        previous = {
+            "prevRev": result["rev"],
+            "prevSessionPath": str(path),
+            "prevSessionId": path.name,
+            "progressSource": result["progressSource"],
+        }
+        self.assertTrue(self.extract("pi", **screen, **previous)["unchanged"])
+        self.assertEqual(
+            self.extract("pi", **screen, **previous, piInfo={**info, "id": copy.name})[
+                "sessionId"
+            ],
+            copy.name,
+        )
+        for change in [{"total": 8}, {"users": 3}, {"id": "unknown"}]:
+            rejected = self.extract(
+                "pi", **screen, **previous, piInfo={**info, **change}
+            )
+            self.assertTrue(rejected["noSession"])
+        duplicate = self.pi_file("duplicate.jsonl", rows)
+        duplicate.write_bytes(path.read_bytes())
+        self.assertTrue(self.extract("pi", **screen, piInfo=info)["ambiguous"])
+
+    def test_pi_does_not_read_a_clones_parent_filename_as_conversation_text(self):
+        name = "2026-12-16T01-44-51-991Z_01a27c86-1617-735a-8350-387e8852e48d.jsonl"
+        parent = self.pi_file(name, [])
+        self.pi_file("clone.jsonl", [], parent=parent)
+        screen = ["1216t014451991z01a27c861617735a8350387e8852e48djsonl"]
+        self.assertTrue(self.extract("pi", piScreen=screen)["noSession"])
+
+    def test_pi_interactive_resume_needs_evidence_even_with_one_archived_file(self):
+        archived = self.pi_file(
+            "archive.jsonl",
+            [
+                {"type": "message", "message": {"role": role, "content": text}}
+                for role, text in [("user", "質問"), ("assistant", "答えです")]
+            ],
+        )
+        os.utime(archived, (10000, 10000))
+        options = {"createdMs": 20000000, "piResumed": True}
+        self.assertTrue(self.extract("pi", **options)["noSession"])
+        self.assertTrue(
+            self.extract("pi", **options, piRecent=["違う質問", "答えです"])[
+                "noSession"
+            ]
+        )
+        screen = ["質問", "答えです", "resumedsession"]
+        resumed = self.extract("pi", **options, piRecent=screen)
+        self.assertEqual(resumed["sessionId"], archived.name)
+        after_dialog = self.extract(
+            "pi",
+            createdMs=20000000,
+            piRecent=["質問", "答えです", "dialogfinished"],
+            prevSessionId=resumed["sessionId"],
+            prevSessionPath=resumed["sessionPath"],
+            prevRev=resumed["rev"],
+        )
+        self.assertEqual(after_dialog["sessionId"], archived.name)
+        self.assertTrue(
+            self.extract(
+                "pi", createdMs=20000000, piRecent=screen, prevRev=after_dialog["rev"]
+            )["noSession"]
+        )
+
     def test_pi_fresh_launch_rejects_stale_screen_matches(self):
         def write(name, text):
             return self.pi_file(
@@ -4689,6 +5675,20 @@ class SessionTests(unittest.TestCase):
             self.extract("pi", createdMs=20000000, isResumed=True)["sessionId"],
             "old.jsonl",
         )
+
+    def test_pi_started_in_a_reused_terminal_only_reads_its_old_log_on_resume(self):
+        directory = self.home / "archive"
+        old = self.pi_file("old.jsonl", [], directory=directory)
+        stamp = time.time() - 60
+        os.utime(old, (stamp, stamp))
+        launch = dict(
+            pid=self.target_process(),
+            createdMs=int((stamp - 120) * 1000),
+            piSessionArgs=["--session-dir", str(directory)],
+        )
+        self.assertTrue(self.extract("pi", **launch)["noSession"])
+        launch["piSessionArgs"] = ["--session-dir", str(directory), "-c"]
+        self.assertEqual(self.extract("pi", **launch)["sessionId"], old.name)
 
     def test_pi_default_directory_encoding_collision_is_rejected(self):
         self.pi_file(
@@ -4843,6 +5843,99 @@ class SessionTests(unittest.TestCase):
                 actual.get(key), cold.get(key), f"{agent} mismatch on {key}"
             )
         return cold
+
+    def test_unicode_line_separators_inside_messages_are_not_jsonl_delimiters(self):
+        text = "第一\u2028第二\u2029第三\u0085終"
+        cid = str(uuid4())
+        path = self.home / ".claude/projects/-repo" / f"{cid}.jsonl"
+        path.parent.mkdir(parents=True)
+        user = {"type": "user", "uuid": "one", "message": {"content": text}}
+        path.write_text(json.dumps(user, ensure_ascii=False) + "\n", encoding="utf8")
+        result = self.extract("claude", selectedSessionId=cid)
+        self.assertEqual([row.get("text") for row in result["messages"]], [text])
+
+    def test_damaged_lines_do_not_hide_later_records_or_repeat_partial_writes(self):
+        cid = str(uuid4())
+        claude = self.home / ".claude/projects/-repo" / f"{cid}.jsonl"
+        codex = self.home / ".codex/sessions/2026/12/06" / f"rollout-test-{cid}.jsonl"
+        codex.parent.mkdir(parents=True)
+        codex.write_text(
+            json.dumps(
+                {
+                    "type": "session_meta",
+                    "payload": {"id": cid, "cwd": "/repo", "source": "cli"},
+                }
+            )
+            + "\n"
+        )
+        for agent, sid, path, row in (
+            (
+                "claude",
+                cid,
+                claude,
+                lambda x: {"type": "user", "uuid": x, "message": {"content": x}},
+            ),
+            (
+                "codex",
+                codex.name,
+                codex,
+                lambda x: {
+                    "type": "event_msg",
+                    "payload": {"type": "user_message", "message": x},
+                },
+            ),
+            (
+                "antigravity",
+                cid,
+                self.home
+                / ".gemini/antigravity-cli/brain"
+                / cid
+                / ".system_generated/logs/transcript.jsonl",
+                lambda x: {
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": f"<USER_REQUEST>{x}</USER_REQUEST>",
+                },
+            ),
+            (
+                "pi",
+                "old.jsonl",
+                self.pi_file("old.jsonl", []),
+                lambda x: {
+                    "type": "message",
+                    "message": {"role": "user", "content": x},
+                },
+            ),
+            (
+                "copilot",
+                cid,
+                self.copilot_log(cid, []) / "events.jsonl",
+                lambda x: {"id": x, "type": "user.message", "data": {"content": x}},
+            ),
+        ):
+            with self.subTest(agent=agent):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                damaged = "[\nnull\n"
+                if agent == "claude":
+                    damaged += '{"type":"assistant","message":["partial"]}\n'
+                    damaged += '{"type":"user","message":true}\n'
+                first = json.dumps(row("one")) + "\n" + damaged + json.dumps(row("two"))
+                last = json.dumps(row("three"))
+                for value, count in [
+                    (first, 2),
+                    ("\n", 2),
+                    (last[:-3], 2),
+                    (last[-3:], 3),
+                    ("\n", 3),
+                ]:
+                    with path.open("a", encoding="utf8") as stream:
+                        stream.write(value)
+                    res = self.extract(agent, selectedSessionId=sid)
+                    self.assertTrue(res.get("ok"), res)
+                    prompts = [
+                        m["text"] for m in res["messages"] if m["role"] == "user"
+                    ]
+                    self.assertEqual(prompts, ["one", "two", "three"][:count])
 
     def test_incremental_streaming_parity_across_agents(self):
         # Claude

@@ -361,6 +361,7 @@ CHECKPOINT_VERSION = {
     "claude": 7,
     "grok": 6,
     "copilot": 7,
+    "pi": 6,
     "antigravity": 4,
 }.get(AGENT, 3)
 CWD = normpath(REQ["cwd"]) if REQ.get("cwd") else ""
@@ -540,27 +541,6 @@ def as_list(value):
 
 def as_text(value):
     return value if isinstance(value, str) else ""
-
-
-def _read_complete_lines(path, offset, as_bytes=False):
-    with open(path, "rb") as f:
-        f.seek(offset)
-        chunk = f.read()
-    last_nl = chunk.rfind(b"\n")
-    if last_nl < 0:
-        return [], offset, _tail_hex(path, offset)
-    complete = chunk[: last_nl + 1]
-    new_offset = offset + len(complete)
-    if len(complete) >= 64:
-        tail_hex = complete[-64:].hex()
-    else:
-        tail_hex = _tail_hex(path, new_offset)
-    lines = (
-        complete.splitlines(True)
-        if as_bytes
-        else complete.decode("utf-8", "replace").splitlines(True)
-    )
-    return lines, new_offset, tail_hex
 
 
 def _json_row(line):
@@ -3343,8 +3323,6 @@ PI_PROGRESS_ENV = {}
 
 
 def pi_sources():
-    from pathlib import Path
-
     # Pi resolves these from the agent's environment, which may differ from hc.
     keys = (
         "PI_CODING_AGENT_DIR",
@@ -3356,10 +3334,10 @@ def pi_sources():
     )
     env = {k: os.environ.get(k) for k in keys}
     argv = REQ.get("piSessionArgs") or []
-    started_ms = CREATED_MS or 0
-    if PID:
+    started_ms = CREATED_MS
+    if PID and os.name != "nt":
         proc = Path("/proc") / str(PID)
-        try:
+        with suppress(OSError, ValueError):
             foreground = os.fsdecode((proc / "cmdline").read_bytes()).split("\0")
             if REQ.get("piSessionArgs") is None:
                 argv = (
@@ -3367,27 +3345,13 @@ def pi_sources():
                     if "--" in foreground
                     else foreground
                 )
-            # A shell terminal can predate the Pi program launched inside it.
-            ticks = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
-            boot = next(
-                line.split()[1]
-                for line in Path("/proc/stat").read_text().splitlines()
-                if line.startswith("btime ")
-            )
-            started_ms = max(
-                started_ms, int((int(boot) + ticks / os.sysconf("SC_CLK_TCK")) * 1000)
-            )
-        except (OSError, ValueError, IndexError, StopIteration, AttributeError):
-            pass
-        try:
+        with suppress(OSError):
             process_env = {}
             for setting in (proc / "environ").read_bytes().split(b"\0"):
                 k, _, v = setting.partition(b"=")
                 if os.fsdecode(k) in keys:
                     process_env[os.fsdecode(k)] = os.fsdecode(v)
             env = process_env
-        except OSError:
-            pass
     PI_PROGRESS_ENV.update(env)
 
     def option(name):
@@ -3404,7 +3368,7 @@ def pi_sources():
         or any(arg in ("--continue", "-c", "--resume", "-r") for arg in argv)
     )
     if "--no-session" in argv:
-        return [], started_ms, resumed, None, False
+        return {}, started_ms, resumed, None, False
     home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
 
     def anchored(value, base):
@@ -3433,9 +3397,8 @@ def pi_sources():
             return {}
         try:
             with path.open("rb") as stream:
-                row = json.loads(stream.readline(65536))
-            return row if isinstance(row, dict) else {}
-        except (ValueError, OSError):
+                return _json_row(stream.readline(65536))
+        except OSError:
             return {}
 
     roots = {CWD} if CWD else set()
@@ -3467,14 +3430,14 @@ def pi_sources():
         candidates.update((agent_dir / "sessions").glob("*/*.jsonl"))
     if explicit:
         candidates.add(explicit)
-    matches, id_matches = [], []
-    roots = {os.path.normcase(os.path.normpath(r)) for r in roots}
+    matches, id_matches = {}, []
+    roots = {normcase(normpath(r)) for r in roots}
     for path in candidates:
         meta = header(path)
         if meta.get("type") == "session":
             saved = meta.get("cwd")
             if not isinstance(saved, str) or (
-                roots and os.path.normcase(os.path.normpath(saved)) not in roots
+                roots and normcase(normpath(saved)) not in roots
             ):
                 continue
             sid = meta.get("id")
@@ -3485,7 +3448,12 @@ def pi_sources():
                 id_matches.append(str(path))
         elif custom or explicit or not meta:
             continue
-        matches.append(str(path))
+        parent = meta.get("parentSession")
+        matches[str(path)] = (
+            meta.get("id") if meta.get("type") == "session" else None,
+            meta.get("cwd", CWD),
+            parent if isinstance(parent, str) else None,
+        )
     if not preferred and len(id_matches) == 1:
         preferred = id_matches[0]
     return matches, started_ms, resumed, preferred, bool(session or requested_id)
@@ -3507,7 +3475,13 @@ def _tail_bytes(path, size):
             f.seek(0, os.SEEK_END)
             end = f.tell()
             f.seek(max(0, end - size))
-            return f.read()
+            raw = f.read()
+            if end <= size:
+                # A clone's parentSession names another log, never the visible turn.
+                first, _, rest = raw.partition(b"\n")
+                if _json_row(first).get("type") == "session":
+                    return rest
+            return raw
     except OSError:
         return b""
 
@@ -3531,38 +3505,65 @@ def _pi_exact_hits(raw, cand_samples):
         if sb in b_asc:
             undecided.append(s)
     if undecided:
-        tail = _PI_NONWORD_RE.sub("", b_low.decode("utf-8", "replace")).lower()
+        tail = _PI_NONWORD_RE.sub("", raw.decode("utf-8", "replace").lower())
         for s in undecided:
             if s in tail:
                 hits.add(s)
     return hits
 
 
+def _pi_needles(sample):
+    if sample.isascii():
+        return [sample.encode("ascii")], []
+    ascii_parts = [s.encode("ascii") for s in re.findall(r"[a-z0-9]{4,}", sample)]
+    raw_parts = [
+        c.encode("utf-8")
+        for c in dict.fromkeys(sample)
+        if not c.isascii() and c.lower() == c.upper()
+    ][:6]
+    return ascii_parts, raw_parts
+
+
+def _pi_possible(raw, probes):
+    # U+0130 and U+212A can introduce ASCII letters only after Unicode lowercasing.
+    if b"\xc4\xb0" in raw or b"\xe2\x84\xaa" in raw:
+        yield from probes
+        return
+    plain = (
+        raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH)
+        if any(a for a, _ in probes.values())
+        else b""
+    )
+    for sample, (ascii_parts, raw_parts) in probes.items():
+        if all(s in plain for s in ascii_parts) and all(s in raw for s in raw_parts):
+            yield sample
+
+
 def pi_session_match(
     paths, samples, started_ms, preferred, has_selector, prev_path=None
 ):
     if SEL_ID:
-        selected = [p for p in paths if os.path.basename(p) == SEL_ID]
-        return selected[0] if len(selected) == 1 else None
+        selected = [p for p in paths if basename(p) == SEL_ID]
+        return (selected[0] if len(selected) == 1 else None), len(selected) > 1
     if not has_selector and len(paths) == 1:
-        return paths[0]
+        return paths[0], False
     if not samples:
         match = (
             pick_by_fingerprint(paths, require_match=True) if len(paths) <= 6 else None
         )
         if match:
-            return match
+            return match, False
         if (
             not FPS
             and preferred in paths
             and not RESET_AT
             and not any(
-                p != preferred and os.path.getmtime(p) * 1000 >= started_ms - 5000
+                p != preferred and getmtime(p) * 1000 >= started_ms - 5000
                 for p in paths
             )
         ):
-            return preferred
-        return None
+            return preferred, False
+        return None, False
     # Match the terminal's rendered letters and digits. Markdown punctuation,
     # TUI borders, wrapping and JSON quoting often hide every verbatim match.
     # Refuse ties and insist on evidence unique to this file.
@@ -3574,105 +3575,35 @@ def pi_session_match(
         if prev_path in paths
         else (preferred if preferred in paths else paths[0])
     )
-    raw0 = _tail_bytes(probe_first, tail_size)
-    hits0 = _pi_exact_hits(raw0, samples)
-    n_total = len(samples)
-    k_hits = len(hits0)
-    witness_pool = []
-    for s in sorted(hits0, key=lambda item: (0 if item.isascii() else 1, -len(item))):
-        if s.isascii():
-            witness_pool.append((s, (True, s.encode("ascii"), None)))
-        else:
-            req_asc = [
-                m.group(0).encode("ascii") for m in re.finditer(r"[a-z0-9]{4,}", s)
-            ]
-            req_raw = [
-                ch.encode("utf-8")
-                for ch in dict.fromkeys(
-                    c for c in s if ord(c) >= 128 and c == c.lower() == c.upper()
-                )
-            ][:6]
-            if req_asc or req_raw:
-                witness_pool.append((s, (False, req_asc, req_raw)))
-    if k_hits > 0 and witness_pool:
-        need = max(1 if len(witness_pool[0][0]) >= 32 else 2, n_total - k_hits + 1)
-        if len(witness_pool) >= need:
-            witnesses = witness_pool[:need]
-            if len(witnesses) >= 2 or any(len(s) >= 32 for s, _ in witnesses):
-                need_b_asc = any(kind[0] or kind[1] for _, kind in witnesses)
-                all_clear = True
-                for p in paths:
-                    if p == probe_first:
-                        continue
-                    raw = _tail_bytes(p, tail_size)
-                    if b"\xc4\xb0" in raw or b"\xe2\x84\xaa" in raw:
-                        all_clear = False
-                        break
-                    b_asc = (
-                        raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH)
-                        if need_b_asc
-                        else b""
-                    )
-                    for _, kind in witnesses:
-                        if kind[0]:
-                            if kind[1] in b_asc:
-                                all_clear = False
-                                break
-                        else:
-                            _, req_asc, req_raw = kind
-                            if (not req_raw or all(r in raw for r in req_raw)) and (
-                                not req_asc or all(r in b_asc for r in req_asc)
-                            ):
-                                all_clear = False
-                                break
-                    if not all_clear:
-                        break
-                if all_clear:
-                    return probe_first
+    hits0 = _pi_exact_hits(_tail_bytes(probe_first, tail_size), samples)
+    probes = {s: _pi_needles(s) for s in samples}
+    # Enough unique rows to beat even a candidate containing every other sample.
+    pool = sorted(hits0, key=lambda s: (not s.isascii(), -len(s)))
+    if pool:
+        need = max(1 if len(pool[0]) >= 32 else 2, len(probes) - len(pool) + 1)
+        if need <= len(pool):
+            witnesses = {s: probes[s] for s in pool[:need]}
+            if not any(
+                any(_pi_possible(_tail_bytes(p, tail_size), witnesses))
+                for p in paths
+                if p != probe_first
+            ):
+                return probe_first, False
 
-    ascii_map = {}
-    mixed = []
-    for s in samples:
-        if s.isascii():
-            ascii_map[s.encode("ascii")] = s
-        else:
-            req_raw = [
-                ch.encode("utf-8")
-                for ch in dict.fromkeys(
-                    c for c in s if ord(c) >= 128 and c == c.lower() == c.upper()
-                )
-            ][:6]
-            req_asc = [
-                m.group(0).encode("ascii") for m in re.finditer(r"[a-z0-9]{4,}", s)
-            ]
-            mixed.append((s, req_raw, req_asc))
-    asc_keys = list(ascii_map.keys())
     raws = {}
     entries = [(probe_first, hits0, True)] if hits0 else []
     for p in paths:
         if p == probe_first:
             continue
         raw = _tail_bytes(p, tail_size)
-        if b"\xc4\xb0" in raw or b"\xe2\x84\xaa" in raw:
-            hits = _pi_exact_hits(raw, samples)
-            if hits:
-                entries.append((p, hits, True))
-            continue
-        b_asc = raw.translate(_PI_ASCII_LOWER, _PI_ASCII_DEL_HIGH)
-        uhits = {ascii_map[sb] for sb in asc_keys if sb in b_asc}
-        for s, req_raw, req_asc in mixed:
-            if req_asc and not all(r in b_asc for r in req_asc):
-                continue
-            if req_raw and not all(r in raw for r in req_raw):
-                continue
-            uhits.add(s)
-        if uhits:
+        possible = set(_pi_possible(raw, probes))
+        if possible:
             raws[p] = raw
-            entries.append((p, uhits, False))
+            entries.append((p, possible, False))
     while True:
         entries.sort(key=lambda pair: len(pair[1]), reverse=True)
         if not entries or not entries[0][1]:
-            return None
+            return None, False
         bp, bh, b_exact = entries[0]
         if not b_exact:
             entries[0] = (bp, _pi_exact_hits(raws[bp], bh), True)
@@ -3685,12 +3616,12 @@ def pi_session_match(
                     entries[i] = (op, _pi_exact_hits(raws[op], oh), True)
                     refined_tie = True
                     break
-                return None
+                return None, len(bh) >= 2 or any(len(s) >= 32 for s in bh)
         if refined_tie:
             continue
         unique = bh.difference(*(oh for _, oh, _ in entries[1:]))
         if len(unique) >= 2 or any(len(s) >= 32 for s in unique):
-            return bp
+            return bp, False
         refined_overlap = False
         for i in range(1, len(entries)):
             op, oh, o_exact = entries[i]
@@ -3700,44 +3631,216 @@ def pi_session_match(
                 break
         if refined_overlap:
             continue
-        return None
+        return None, len(bh) >= 2 or any(len(s) >= 32 for s in bh)
 
 
-def pi_branch(path):
-    # On reload Pi 1.5 sets the persisted leaf to the last non-header entry.
-    # Index offsets, not raw messages (a single tool result can contain media).
+def _pi_content(msg):
+    content = msg.get("content")
+    if isinstance(content, list):
+        return "\n".join(text_blocks(content))
+    return as_text(content)
+
+
+def _pi_text(msg):
+    return _PI_NONWORD_RE.sub("", _pi_content(msg).lower())
+
+
+def _pi_navigation_text(rows):
+    return "".join(rows).removesuffix(
+        "thisprojectisnottrustedprojectpiresourcesandpackagesareignoreduse"
+        "trusttosaveatrustdecisionthenrestartpi"
+    )
+
+
+def _pi_tree_leaves(path, recent):
+    from itertools import accumulate
+
+    # Pi's /tree without a summary changes the active leaf in memory only.
+    marker = "navigatedtoselectedpoint"
+    if marker not in recent:
+        return set()
+    rows = recent[: len(recent) - recent[::-1].index(marker) - 1]
+    screen = _pi_navigation_text(rows)
+    summary = "branchbranchsummaryctrlotoexpand"
+    summarized = screen.endswith(summary)
+    screen = screen.removesuffix(summary)
+    boundaries = list(accumulate(map(len, rows), initial=0))
+    edges = set(boundaries)
+    rows = rows[: boundaries.index(len(screen))] if len(screen) in edges else []
+    prompts, matches, summaries = {}, set(), {}
+    tip = None
     with open(path, "rb") as stream:
-        nodes, sequential = {}, []
-        leaf = None
-        while True:
-            offset = stream.tell()
-            line = stream.readline()
-            if not line:
-                break
+        for row in map(_json_row, stream):
+            if not isinstance(row.get("id"), str):
+                continue
+            key, parent = row["id"], row.get("parentId")
+            if parent is not None and not isinstance(parent, str):
+                continue
+            tip = key
+            if row.get("type") == "branch_summary":
+                if summarized:
+                    if parent in matches:
+                        summaries[key] = parent
+                elif isinstance(row.get("summary"), str):
+                    text = _PI_NONWORD_RE.sub("", row["summary"].lower())
+                    if (len(screen) >= 32 and text.endswith(screen)) or (
+                        text and screen.endswith("branchbranchsummary" + text)
+                    ):
+                        summaries[key] = parent
+                continue
+            msg = row.get("message")
+            if row.get("type") != "message" or not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "user":
+                text = _pi_text(msg)
+                if text and text in screen:
+                    prompts[key] = text
+            elif (
+                msg.get("role") == "bashExecution"
+                and rows
+                and _pi_shell_matches(msg, rows, edges, True)
+            ):
+                matches.add(key)
+            elif msg.get("role") == "assistant":
+                prompt = prompts.get(parent)
+                reply = _pi_text(msg)
+                end = len(screen) - len(reply)
+                if len(screen) >= 32 and reply.endswith(screen):
+                    matches.add(key)
+                elif (
+                    prompt
+                    and reply
+                    and end in edges
+                    and end - len(prompt) in edges
+                    and screen.endswith(prompt + reply)
+                ):
+                    matches.add(key)
+    if summarized:
+        matches = set(summaries)
+    elif tip in summaries and matches == {summaries[tip]}:
+        return {tip}
+    else:
+        matches.update(summaries)
+    return matches
+
+
+def _pi_row_ends(screen, edges, value):
+    for start in edges:
+        end = start + len(value)
+        if end in edges and screen.startswith(value, start):
+            yield end
+
+
+def pi_visible_turn(paths, recent, copies, resumed):
+    from itertools import accumulate
+
+    if not recent or not paths:
+        return None, False
+    screen = _pi_navigation_text(recent) if resumed else "".join(recent)
+    edges = set(accumulate(map(len, recent), initial=0))
+    tail_size = min(65536, (8 * 1024 * 1024) // len(paths))
+    matches = set()
+    latest = 0
+
+    def record(path, end):
+        nonlocal latest
+        if end > latest:
+            latest = end
+            matches.clear()
+        if end == latest:
+            matches.add(path)
+
+    for path in paths:
+        reply = None
+        compacted = False
+        for line in reversed(_tail_bytes(path, tail_size).splitlines()):
             try:
                 row = json.loads(line)
             except ValueError:
+                break
+            if not isinstance(row, dict):
                 continue
-            if not isinstance(row, dict) or row.get("type") == "session":
+            if row.get("type") == "compaction" and reply is None and not compacted:
+                compacted = True
+                summary = row.get("summary")
+                if (
+                    isinstance(summary, str)
+                    and len(screen) >= 32
+                    and _PI_NONWORD_RE.sub("", summary.lower()).endswith(screen)
+                ):
+                    record(path, len(screen))
+                    break
+            if row.get("type") != "message":
                 continue
+            msg = row.get("message")
+            if (
+                reply is None
+                and isinstance(msg, dict)
+                and msg.get("role") == "bashExecution"
+            ):
+                if _pi_shell_matches(
+                    msg, recent, edges, path == PREV_PATH and not resumed
+                ):
+                    record(path, len(screen))
+                    break
+                # Pi appends the shell result on completion, even after a later chat turn.
+                command = _PI_NONWORD_RE.sub("", _pi_shell(msg)[0].lower())
+                if command and any(
+                    end < len(screen) for end in _pi_row_ends(screen, edges, command)
+                ):
+                    continue
+                break
+            expected = "assistant" if reply is None else "user"
+            if not isinstance(msg, dict) or msg.get("role") != expected:
+                break
+            value = _pi_text(msg)
+            if not value:
+                break
+            if reply is None:
+                if len(screen) >= 32 and value.endswith(screen):
+                    record(path, len(screen))
+                    break
+                reply = value
+                parent = row.get("parentId")
+                continue
+            if parent and row.get("id") != parent:
+                break
+            # Both messages can wrap, but their boundaries must still be whole terminal rows.
+            for end in _pi_row_ends(screen, edges, value + reply):
+                if end - len(reply) in edges:
+                    record(path, end)
+            break
+    if candidates := matches.intersection(copies):
+        ancestors = set()
+        for child in candidates:
+            while child in copies and copies[child] not in ancestors:
+                child = copies[child]
+                ancestors.add(child)
+        matches = candidates - ancestors
+    return (next(iter(matches)) if len(matches) == 1 else None), len(matches) > 1
+
+
+def _pi_info_leaf(path, info):
+    # /session counts every saved message across branches in this Pi process.
+    # Another terminal can have appended beyond that in-memory snapshot.
+    total = users = assistants = 0
+    key = None
+    with open(path, "rb") as stream:
+        for row in map(_json_row, stream):
+            msg = row.get("message")
+            if row.get("type") != "message" or not isinstance(msg, dict):
+                continue
+            if total == info["total"]:
+                return isinstance(key, str), key
             key = row.get("id")
-            if isinstance(key, str) and "parentId" in row:
-                nodes[key] = (offset, row.get("parentId"))
-                leaf = key
-            elif leaf is None:
-                sequential.append(offset)
-        if leaf is None:
-            offsets = sequential  # Pi v1 logs were linear.
-        else:
-            offsets, visited = [], set()
-            while isinstance(leaf, str) and leaf in nodes and leaf not in visited:
-                visited.add(leaf)
-                offset, leaf = nodes[leaf]
-                offsets.append(offset)
-            offsets.reverse()
-        for offset in offsets:
-            stream.seek(offset)
-            yield json.loads(stream.readline())
+            total += 1
+            users += msg.get("role") == "user"
+            assistants += msg.get("role") == "assistant"
+            if total == info["total"] and (
+                users != info["users"] or assistants != info["assistants"]
+            ):
+                return False, None
+    return total == info["total"], None
 
 
 def local_json(path):
@@ -3794,8 +3897,6 @@ def pi_goal_summary(goal):
 def pi_progress(sid, source):
     if not isinstance(source, dict) or source.get("sessionId") != sid:
         return {}
-    import hashlib
-    from pathlib import Path
 
     goal_id = source.get("goalId")
     files = []
@@ -3808,6 +3909,7 @@ def pi_progress(sid, source):
         suffix = re.sub(r"[^a-zA-Z0-9_-]", "_", goal_id)[:80]
         for folder, prefix in [(root, "active_goal_"), (root / "archived", "goal_")]:
             if not folder.is_symlink():
+                _EXTRA_WATCH_PATHS.append(folder)
                 files.extend(
                     ("goal", p)
                     for p in sorted(
@@ -3817,7 +3919,6 @@ def pi_progress(sid, source):
     runs = source.get("runs") or []
     calls = source.get("calls") or []
     if runs or calls:
-        import tempfile
         from urllib.parse import quote
 
         custom = PI_PROGRESS_ENV.get("PI_SUBAGENTS_TEMP_ROOT")
@@ -3858,12 +3959,13 @@ def pi_progress(sid, source):
                 )
             ):
                 segment = "~sha256-" + hashlib.sha256(call.encode()).hexdigest()
-            for marker in (base / ".active-runs" / "tool-calls" / segment).glob("*"):
+            active = base / ".active-runs" / "tool-calls" / segment
+            terminal = base / ".terminal-runs" / "@tool-calls" / segment
+            _EXTRA_WATCH_PATHS.extend((active, terminal))
+            for marker in active.glob("*"):
                 if re.fullmatch(r"[\w-]{1,160}", marker.name):
                     run_ids[marker.name] = None
-            for marker in (base / ".terminal-runs" / "@tool-calls" / segment).glob(
-                "*.json"
-            ):
+            for marker in terminal.glob("*.json"):
                 rid = local_json(marker).get("runId")
                 if isinstance(rid, str) and re.fullmatch(r"[\w-]{1,160}", rid):
                     run_ids[rid] = None
@@ -3874,10 +3976,9 @@ def pi_progress(sid, source):
         ]
     readable = []
     for kind, p in files:
-        try:
+        _EXTRA_WATCH_PATHS.append(p)
+        with suppress(OSError):
             readable.append((kind, p, rev_for_file(p)))
-        except OSError:
-            pass
     stamp = hashlib.sha256(
         json.dumps([(str(p), rev) for _, p, rev in readable]).encode()
     ).hexdigest()
@@ -3904,9 +4005,7 @@ def pi_progress(sid, source):
             steps = [
                 {"agent": value.get("mode") or "Subagent", "status": value.get("state")}
             ]
-        for step in steps:
-            if not isinstance(step, dict):
-                continue
+        for step in object_rows(steps):
             members.append(
                 {
                     "name": short(
@@ -3924,171 +4023,292 @@ def pi_progress(sid, source):
     return {"progressRev": stamp, "progress": {"goal": goal, "members": members}}
 
 
-def _pi_step(
-    o, state, source, model, provider, thinking_lvl, legacy_goal, sync_members
-):
-    t = o.get("type")
-    if t == "custom":
-        data = o.get("data")
-        if isinstance(data, dict) and o.get("customType") == "pi-goal-focus":
-            source["goalId"] = data.get("focusedGoalId")
-            source["storageRoot"] = (
-                data.get("storageRoot")
-                if isinstance(data.get("storageRoot"), str)
-                else None
-            )
-            legacy_goal = None
-        elif (
-            isinstance(data, dict)
-            and o.get("customType") == "pi-goal-state"
-            and "goalId" not in source
+def _pi_shell(msg):
+    command = msg.get("command")
+    output = msg.get("output")
+    code = msg.get("exitCode")
+    status = "returned"
+    if msg.get("cancelled"):
+        status = "interrupted"
+    elif type(code) is int:
+        status = "failed" if code else "completed"
+    return (
+        as_text(command).strip(),
+        as_text(output),
+        status,
+        code,
+    )
+
+
+def _pi_shell_matches(msg, rows, edges, previous):
+    command, output, status, code = _pi_shell(msg)
+    cmd = _PI_NONWORD_RE.sub("", command.lower())
+    if not cmd:
+        return False
+    path = msg.get("fullOutputPath")
+    if msg.get("truncated") and isinstance(path, str) and path:
+        marker = "outputtruncatedfulloutput" + _PI_NONWORD_RE.sub("", path.lower())
+        if len(marker) >= 32 and "".join(rows).endswith(marker):
+            return True
+    suffix = (
+        "cancelled"
+        if status == "interrupted"
+        else f"exit{code}"
+        if status == "failed"
+        else ""
+    )
+    if suffix:
+        if rows[-1] != suffix:
+            return False
+        rows = rows[:-1]
+    clipped = False
+    for size in range(1, min(3, len(rows)) + 1):
+        if re.fullmatch(
+            r"\d+morelines?ctrlotoexpand|ctrlotocollapse", "".join(rows[-size:])
         ):
-            legacy_goal = pi_goal_summary(data.get("goal"))
-    elif t == "model_change":
-        model = o.get("modelId") or model
-        provider = o.get("provider") or provider
-    elif t == "thinking_level_change":
-        thinking_lvl = o.get("thinkingLevel") or thinking_lvl
-    elif t == "compaction":
-        cur = state.ensure_cur(model, o.get("timestamp"))
-        notice(cur, "Context compacted", o.get("summary"))
-    elif t == "custom_message" and o.get("display") is True:
-        content = o.get("content")
-        detail = (
-            content
-            if isinstance(content, str)
-            else "\n".join(
-                b["text"]
-                for b in (content or [])
-                if isinstance(b, dict)
-                and b.get("type") == "text"
-                and isinstance(b.get("text"), str)
-            )
-        )
-        cur = state.ensure_cur(model, o.get("timestamp"))
-        cur["raw_blocks"].append(
-            {
-                "kind": "activity",
-                "item": {
-                    "kind": "notice",
-                    "title": str(o.get("customType") or "Session notice")[:100],
-                    "detail": detail[:1200],
-                },
-            }
-        )
-    elif t == "message":
-        msg = o.get("message") or {}
+            rows = rows[:-size]
+            clipped = True
+            break
+    text = _PI_NONWORD_RE.sub("", result_text(output).lower())
+    screen = "".join(rows)
+    if len(screen) >= 32 and text.endswith(screen):
+        return True
+    for start in _pi_row_ends(screen, edges, cmd):
+        tail = screen[start:]
+        if (tail or suffix or len(cmd) >= 32 or previous) and (
+            text.endswith(tail) if clipped and tail else text == tail
+        ):
+            return True
+    return False
+
+
+class PiState(TurnState):
+    def __init__(self, session, ckpt=None):
+        super().__init__(ckpt)
+        saved = ckpt or {}
+        self.model = saved.get("model")
+        self.provider = saved.get("provider")
+        self.thinking_lvl = saved.get("thinkingLvl")
+        self.legacy_goal = saved.get("legacyGoal")
+        self.sync_members = list(saved.get("syncMembers") or [])
+        self.source = dict(saved.get("source") or session)
+        for key in ("calls", "runs"):
+            self.source[key] = list(self.source.get(key) or [])
+
+    def record_subagent(self, call_id, details):
+        if not isinstance(details, dict):
+            return
+        rid = details.get("asyncId") or details.get("runId")
+        if isinstance(rid, str):
+            self.source["runs"].append(rid)
+            if call_id in self.source["calls"]:
+                self.source["calls"].remove(call_id)
+        if details.get("asyncId"):
+            return
+        for result in object_rows(details.get("results")):
+            code = result.get("exitCode")
+            if result.get("agent") and isinstance(code, int):
+                self.sync_members.append(
+                    {
+                        "name": short(result["agent"]),
+                        "detail": short(result.get("task"), 300),
+                        "status": "complete" if code == 0 else "failed",
+                    }
+                )
+
+    def step(self, o):
+        t = o.get("type")
+        if t == "custom":
+            data = o.get("data")
+            if isinstance(data, dict) and o.get("customType") == "pi-goal-focus":
+                self.source["goalId"] = data.get("focusedGoalId")
+                self.source["storageRoot"] = (
+                    data.get("storageRoot")
+                    if isinstance(data.get("storageRoot"), str)
+                    else None
+                )
+                self.legacy_goal = None
+            elif (
+                isinstance(data, dict)
+                and o.get("customType") == "pi-goal-state"
+                and "goalId" not in self.source
+            ):
+                self.legacy_goal = pi_goal_summary(data.get("goal"))
+        elif t == "model_change":
+            self.model = o.get("modelId") or self.model
+            self.provider = o.get("provider") or self.provider
+        elif t == "thinking_level_change":
+            self.thinking_lvl = o.get("thinkingLevel") or self.thinking_lvl
+        elif t in ("compaction", "branch_summary"):
+            title = "Branch summary" if t == "branch_summary" else "Context compacted"
+            notice(self.ensure_cur(), title, o.get("summary"))
+        elif t == "custom_message" and o.get("display") is True:
+            title = str(o.get("customType") or "Session notice")[:100]
+            notice(self.ensure_cur(), title, _pi_content(o))
+        elif t == "message" and isinstance(o.get("message"), dict):
+            self.message(o["message"], o.get("timestamp"))
+
+    def message(self, msg, timestamp):
         role = msg.get("role")
         c = msg.get("content")
-        if role == "user":
-            txt = (
-                c
-                if isinstance(c, str)
-                else "\n".join(
-                    b.get("text", "")
-                    for b in (c or [])
-                    if isinstance(b, dict) and b.get("type") == "text"
-                )
+        if role == "bashExecution":
+            command, output, status, code = _pi_shell(msg)
+            if not command:
+                return
+            excluded = msg.get("excludeFromContext")
+            self.add_user(("!!" if excluded else "!") + command)
+            shell_result(
+                self.ensure_cur(ts=timestamp),
+                output,
+                status,
+                code,
+                excluded,
+                msg.get("truncated"),
+                msg.get("fullOutputPath"),
             )
-            txt = txt.strip()
-            attachments = (
-                sum(1 for b in c if isinstance(b, dict) and b.get("type") == "image")
-                if isinstance(c, list)
-                else 0
-            )
+        elif role == "user":
+            txt = _pi_content(msg).strip()
+            attachments = sum(b.get("type") == "image" for b in object_rows(c))
             if txt or attachments:
-                state.add_user(
-                    txt, attachments=attachments, timestamp=o.get("timestamp")
-                )
+                self.add_user(txt, attachments=attachments, timestamp=timestamp)
         elif role == "toolResult":
-            if msg.get("toolName") == "subagent" and isinstance(
-                msg.get("details"), dict
-            ):
-                details = msg["details"]
-                rid = details.get("asyncId") or details.get("runId")
-                if isinstance(rid, str):
-                    source["runs"].append(rid)
-                    if msg.get("toolCallId") in source["calls"]:
-                        source["calls"].remove(msg["toolCallId"])
-                for result in details.get("results") or []:
-                    if (
-                        isinstance(result, dict)
-                        and not details.get("asyncId")
-                        and result.get("agent")
-                        and isinstance(result.get("exitCode"), int)
-                    ):
-                        sync_members.append(
-                            {
-                                "name": short(result["agent"]),
-                                "detail": short(result.get("task"), 300),
-                                "status": "complete"
-                                if result["exitCode"] == 0
-                                else "failed",
-                            }
-                        )
+            if msg.get("toolName") == "subagent":
+                self.record_subagent(msg.get("toolCallId"), msg.get("details"))
+            details = as_dict(msg.get("details"))
+            answers = details.get("answers") or details.get("answer")
+            if isinstance(answers, list) and any(isinstance(v, dict) for v in answers):
+                answers = {
+                    as_text(a.get("id")): a.get("label")
+                    for a in object_rows(answers)
+                    if a.get("id")
+                }
             attach_result(
-                state.get_pending(msg.get("toolCallId"), remove=True),
+                self.get_pending(msg.get("toolCallId"), remove=True),
                 c,
                 "failed" if msg.get("isError") else "returned",
+                answers,
             )
         elif role == "assistant":
-            model = msg.get("model") or model
-            provider = msg.get("provider") or provider
-            cur = state.ensure_cur(model, o.get("timestamp"))
+            self.model = msg.get("model") or self.model
+            self.provider = msg.get("provider") or self.provider
+            cur = self.ensure_cur(self.model, timestamp)
             if isinstance(c, str):
                 c = [{"type": "text", "text": c}]
-            for b in c if isinstance(c, list) else []:
-                if not isinstance(b, dict):
-                    continue
-                bt = b.get("type")
-                if bt == "thinking":
-                    th = (b.get("thinking") or "").strip()
-                    if th:
-                        cur["raw_blocks"].append(
-                            {
-                                "kind": "activity",
-                                "item": {
-                                    "kind": "thinking",
-                                    "title": "Thought",
-                                    "detail": th[:1200],
-                                },
-                            }
-                        )
-                elif bt == "toolCall":
-                    if b.get("name") == "subagent" and isinstance(b.get("id"), str):
-                        source["calls"].append(b["id"])
+            for block in object_rows(c):
+                if block.get("type") == "toolCall":
+                    if block.get("name") == "subagent" and isinstance(
+                        block.get("id"), str
+                    ):
+                        self.source["calls"].append(block["id"])
                     record_call(
                         cur,
-                        state.pending,
-                        b.get("id"),
-                        b.get("name", "tool"),
-                        b.get("arguments"),
+                        self.pending,
+                        block.get("id"),
+                        block.get("name", "tool"),
+                        block.get("arguments"),
                     )
-                elif bt == "text":
-                    txt = (b.get("text") or "").strip()
-                    if txt:
-                        cur["raw_blocks"].append({"kind": "markdown", "text": txt})
+                else:
+                    append_prose(cur, block)
             if msg.get("stopReason") == "error":
                 notice(cur, "Provider error", msg.get("errorMessage"), failed=True)
             elif msg.get("stopReason") == "aborted":
                 notice(cur, "Turn interrupted")
-    return model, provider, thinking_lvl, legacy_goal
+
+
+def _read_pi(path, session, leaf, use_ckpt, end):
+    state = PiState(session, use_ckpt)
+    if use_ckpt:
+        leaf_id = use_ckpt.get("leafId")
+        pi_v1 = bool(use_ckpt.get("piV1"))
+        offset = use_ckpt["offset"]
+        lines, new_offset, tail_hex = _read_jsonl(path, offset, end)
+        for o in map(_json_row, lines):
+            if not o or o.get("type") == "session":
+                continue
+            key = o.get("id")
+            if isinstance(key, str) and "parentId" in o:
+                if (leaf_id is not None and o.get("parentId") != leaf_id) or pi_v1:
+                    raise AbortIncremental()
+                leaf_id = key
+            else:
+                if leaf_id is not None:
+                    raise AbortIncremental()
+                pi_v1 = True
+            state.step(o)
+        return state, new_offset, tail_hex, leaf_id, pi_v1
+
+    with open(path, "rb") as stream:
+        nodes, sequential = {}, []
+        leaf_id = None
+        linear = not leaf
+        new_offset = 0
+        while (off := stream.tell()) < end:
+            raw_line = stream.readline(end - off)
+            if not raw_line:
+                raise OSError("Session changed while reading history")
+            new_offset = off + len(raw_line) if raw_line.endswith(b"\n") else 0
+            row = _json_row(raw_line)
+            if not row or row.get("type") == "session":
+                continue
+            key = row.get("id")
+            if isinstance(key, str) and "parentId" in row:
+                parent_id = row.get("parentId")
+                if linear and (
+                    sequential
+                    or key in nodes
+                    or (leaf_id is None and parent_id is not None)
+                    or (leaf_id is not None and parent_id != leaf_id)
+                ):
+                    linear = False
+                nodes[key] = (off, parent_id)
+                leaf_id = key
+            elif leaf_id is None:
+                sequential.append(off)
+            else:
+                continue
+            if linear:
+                state.step(row)
+        if leaf:
+            leaf_id = leaf
+        pi_v1 = leaf_id is None
+        if not linear:
+            state = PiState(session)
+            if pi_v1:
+                offsets = sequential
+            else:
+                offsets, visited = [], set()
+                cur_leaf = leaf_id
+                while (
+                    isinstance(cur_leaf, str)
+                    and cur_leaf in nodes
+                    and cur_leaf not in visited
+                ):
+                    visited.add(cur_leaf)
+                    off, cur_leaf = nodes[cur_leaf]
+                    offsets.append(off)
+                offsets.reverse()
+            for off in offsets:
+                stream.seek(off)
+                o = json.loads(stream.readline(end - off))
+                state.step(o)
+    return state, new_offset, _tail_hex(path, new_offset), leaf_id, pi_v1
 
 
 def run_pi():
-    import hashlib
-
-    paths, started_ms, resumed, preferred, has_selector = pi_sources()
-    paths = paths_after_reset(paths, os.path.basename)
+    headers, started_ms, resumed, preferred, has_selector = pi_sources()
+    interactive_resume = bool(REQ.get("piResumed"))
+    info = REQ.get("piInfo") if not SEL_ID else None
+    previous_id = REQ.get("lastResolvedSession") or (PREV_SID if PREV_PATH else None)
+    paths = paths_after_reset(list(headers), basename)
     stats = {p: os.stat(p) for p in paths}
     paths.sort(key=lambda p: (stats[p].st_mtime, p), reverse=True)
     if not paths:
-        return {"ok": False, "noSession": True, "error": "no pi sessions"}
+        return no_session("no pi sessions")
 
     cands = [
         {
-            "id": os.path.basename(p),
-            "title": os.path.basename(p).split("_")[-1].replace(".jsonl", "")[:12],
+            "id": basename(p),
+            "title": basename(p).split("_")[-1].replace(".jsonl", "")[:12],
             "updated": int(stats[p].st_mtime),
         }
         for p in paths[:8]
@@ -4096,7 +4316,22 @@ def run_pi():
     samples = [
         s for s in REQ.get("piScreen", []) if isinstance(s, str) and len(s) >= 18
     ]
-    keep_prev = bool(REQ.get("keepPrevOnStreaming")) and not RESET_AT
+    recent = [s for s in REQ.get("piRecent", []) if isinstance(s, str) and s]
+    moving = bool(REQ.get("piTree"))
+    display_change = recent and recent[-1] in {
+        "tooloutputexpanded",
+        "tooloutputcollapsed",
+        "thinkingblockshidden",
+        "thinkingblocksvisible",
+    }
+    if display_change:
+        marker = recent.pop()
+        samples = [s for s in samples if s != marker]
+    keep_prev = bool(display_change or REQ.get("keepPrevOnStreaming")) and not (
+        RESET_AT or interactive_resume or moving or SEL_ID
+    )
+    prior = REQ.get("progressSource") or {}
+    navigation = prior.get("navigation")
     # Unchanged screen, process and candidate revisions mean the same answer.
     stamps = {p: f"{s.st_ino}:{s.st_mtime_ns}:{s.st_size}" for p, s in stats.items()}
     digest = hashlib.sha256(
@@ -4106,12 +4341,18 @@ def run_pi():
                 CWD,
                 SEL_ID,
                 resumed,
+                interactive_resume,
+                info,
+                previous_id,
                 started_ms,
                 preferred,
                 has_selector,
                 MAX_TURNS,
                 stamps,
                 samples,
+                recent,
+                moving,
+                navigation,
                 FPS,
                 keep_prev,
             ]
@@ -4127,270 +4368,166 @@ def run_pi():
             "sessionId": previous[3],
             **pi_progress(previous[3], REQ.get("progressSource")),
         }
-        if (
-            PREV_PATH
-            and os.path.basename(PREV_PATH) == previous[3]
-            and os.path.isfile(PREV_PATH)
-        ):
+        if PREV_PATH and basename(PREV_PATH) == previous[3] and isfile(PREV_PATH):
             res["sessionPath"] = PREV_PATH
-            res["sessionDir"] = os.path.dirname(PREV_PATH)
+            res["sessionDir"] = dirname(PREV_PATH)
         return res
-    path = pi_session_match(
-        paths,
-        samples,
-        started_ms,
-        preferred,
-        has_selector,
-        prev_path=PREV_PATH,
-    )
+    info_leaf = None
+    if info:
+        selected = [p for p in paths if headers[p][0] == info["id"]]
+        if len(selected) != 1 or not info["total"]:
+            return no_session("no unique pi session ID", ambiguous=bool(info["total"]))
+        path = selected[0]
+        valid, info_leaf = _pi_info_leaf(path, info)
+        if not valid:
+            return no_session("pi session counts differ", ambiguous=True)
+        ambiguous = False
+    else:
+        path, ambiguous = pi_session_match(
+            paths,
+            samples,
+            started_ms,
+            None if interactive_resume else preferred,
+            has_selector or interactive_resume,
+            prev_path=PREV_PATH,
+        )
+    tree_match = None
+    if not path and not SEL_ID and not interactive_resume:
+        # /tree moves within the open file. The same turn can be the last one in a different copy.
+        if moving:
+            known = [p for p in paths if basename(p) == previous_id]
+            if len(known) == 1:
+                path = known[0]
+            elif (
+                not previous_id
+                and sum(st.st_size for st in stats.values()) <= 32 * 1024 * 1024
+            ):
+                # After a reload, a selected branch can end before every file's tail.
+                candidates = [
+                    (p, key) for p in paths for key in _pi_tree_leaves(p, recent)
+                ]
+                if len(candidates) == 1:
+                    path, tree_match = candidates[0]
+        elif (
+            navigation
+            and PREV_PATH in stats
+            and prior.get("path") == PREV_PATH
+            and navigation["stamp"] == stamps[PREV_PATH]
+        ):
+            path = PREV_PATH
+    if not path and not SEL_ID and not moving:
+        notice = recent[-1] if interactive_resume and recent else None
+        copied = notice in {"clonedtonewsession", "forkedtonewsession"}
+        if copied or notice == "resumedsession":
+            recent.pop()
+        copies = {
+            p: headers[p][2]
+            for p in paths
+            if headers[p][2] in stats
+            and headers[p][2] != p
+            and (
+                (copied and stats[p].st_mtime * 1000 >= started_ms - 5000)
+                or (not interactive_resume and previous_id == basename(p))
+            )
+        }
+        path, tied = pi_visible_turn(paths, recent, copies, interactive_resume)
+        ambiguous |= tied
     if not path and keep_prev and PREV_PATH in stats:
         path = PREV_PATH
     # Startup text can match archived tool output before Pi saves its first turn.
     # Check the winner, not the pool: pruning could make a sibling a singleton.
     if not path or (
-        not resumed and not SEL_ID and stats[path].st_mtime * 1000 < started_ms - 5000
+        not resumed
+        and not info
+        and not interactive_resume
+        and not SEL_ID
+        and basename(path) != previous_id
+        and stats[path].st_mtime * 1000 < started_ms - 5000
     ):
-        return {"ok": False, "noSession": True, "error": "no active pi session"}
+        return no_session("no active pi session", ambiguous=ambiguous)
 
-    sid = os.path.basename(path)
-    spath, sdir = str(path), os.path.dirname(str(path))
+    sid = basename(path)
+    spath = str(path)
+    leaf = info_leaf
+    if navigation and prior.get("path") == spath and not interactive_resume:
+        if navigation["stamp"] == stamps[path]:
+            leaf = navigation["id"]
+        else:
+            moving = False
+    if moving:
+        matches = {tree_match} if tree_match else _pi_tree_leaves(path, recent)
+        if len(matches) != 1:
+            return no_session("no unique pi branch")
+        leaf = next(iter(matches))
     # A redraw can change the matching evidence without changing the file.
     # Reconfirm ownership above, then skip replay and the large wire response.
     history = hashlib.sha256(
-        json.dumps([PID, path, stamps[path], MAX_TURNS, cands]).encode()
+        json.dumps([PID, path, stamps[path], leaf, MAX_TURNS, cands]).encode()
     ).hexdigest()
     rev = ":".join(("pi", digest, history, sid))
     if len(previous) == 4 and previous[0] == "pi" and previous[2:] == [history, sid]:
-        return {
-            "ok": True,
-            "unchanged": True,
-            "rev": rev,
-            "historyRev": history,
-            "sessionId": sid,
-            "sessionPath": spath,
-            "sessionDir": sdir,
+        return unchanged(
+            rev,
+            sid,
+            path,
+            historyRev=history,
             **pi_progress(sid, REQ.get("progressSource")),
-        }
+        )
 
     st = stats[path]
-    prev_ckpt, cpath = _load_ckpt("pi", path, st)
+    owner, cwd, _ = headers[path]
+    session = {"sessionId": sid, "owner": owner, "path": spath, "cwd": cwd}
+    prev_ckpt, cpath = (None, None) if leaf else _load_ckpt("pi", path, st)
     for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
         try:
-            if use_ckpt:
-                state = TurnState(use_ckpt)
-                model = use_ckpt.get("model")
-                provider = use_ckpt.get("provider")
-                thinking_lvl = use_ckpt.get("thinkingLvl")
-                source = dict(use_ckpt.get("source") or {})
-                source["runs"] = list(source.get("runs") or [])
-                source["calls"] = list(source.get("calls") or [])
-                legacy_goal = use_ckpt.get("legacyGoal")
-                sync_members = list(use_ckpt.get("syncMembers") or [])
-                leaf_id = use_ckpt.get("leafId")
-                pi_v1 = bool(use_ckpt.get("piV1"))
-                offset = use_ckpt["offset"]
-                lines, new_offset, tail_hex = _read_complete_lines(
-                    path, offset, as_bytes=True
-                )
-                for raw_line in lines:
-                    try:
-                        o = json.loads(raw_line)
-                    except ValueError:
-                        continue
-                    if not isinstance(o, dict) or o.get("type") == "session":
-                        continue
-                    key = o.get("id")
-                    if isinstance(key, str) and "parentId" in o:
-                        if (
-                            leaf_id is not None and o.get("parentId") != leaf_id
-                        ) or pi_v1:
-                            raise AbortIncremental()
-                        leaf_id = key
-                    else:
-                        if leaf_id is not None:
-                            raise AbortIncremental()
-                        pi_v1 = True
-                    model, provider, thinking_lvl, legacy_goal = _pi_step(
-                        o,
-                        state,
-                        source,
-                        model,
-                        provider,
-                        thinking_lvl,
-                        legacy_goal,
-                        sync_members,
-                    )
-            else:
-                state = TurnState()
-                model = provider = thinking_lvl = legacy_goal = None
-                sync_members = []
-                with open(path, "rb") as stream:
-                    try:
-                        header = json.loads(stream.readline())
-                    except ValueError:
-                        header = {}
-                    stream.seek(0)
-                    source = {
-                        "sessionId": sid,
-                        "owner": header.get("id")
-                        if isinstance(header, dict) and header.get("type") == "session"
-                        else None,
-                        "path": spath,
-                        "cwd": header.get("cwd") if isinstance(header, dict) else CWD,
-                        "runs": [],
-                        "calls": [],
-                    }
-                    nodes, sequential = {}, []
-                    leaf_id = None
-                    linear = True
-                    new_offset = 0
-                    while True:
-                        off = stream.tell()
-                        raw_line = stream.readline()
-                        if not raw_line:
-                            break
-                        if raw_line.endswith(b"\n"):
-                            new_offset = off + len(raw_line)
-                        try:
-                            row = json.loads(raw_line)
-                        except ValueError:
-                            continue
-                        if not isinstance(row, dict) or row.get("type") == "session":
-                            continue
-                        key = row.get("id")
-                        if isinstance(key, str) and "parentId" in row:
-                            parent_id = row.get("parentId")
-                            if linear and (
-                                sequential
-                                or key in nodes
-                                or (leaf_id is None and parent_id is not None)
-                                or (leaf_id is not None and parent_id != leaf_id)
-                            ):
-                                linear = False
-                            nodes[key] = (off, parent_id)
-                            leaf_id = key
-                        elif leaf_id is None:
-                            sequential.append(off)
-                        else:
-                            continue
-                        if linear:
-                            model, provider, thinking_lvl, legacy_goal = _pi_step(
-                                row,
-                                state,
-                                source,
-                                model,
-                                provider,
-                                thinking_lvl,
-                                legacy_goal,
-                                sync_members,
-                            )
-                    pi_v1 = leaf_id is None
-                    if not linear:
-                        state = TurnState()
-                        model = provider = thinking_lvl = legacy_goal = None
-                        sync_members = []
-                        source = {
-                            "sessionId": sid,
-                            "owner": header.get("id")
-                            if isinstance(header, dict)
-                            and header.get("type") == "session"
-                            else None,
-                            "path": spath,
-                            "cwd": header.get("cwd")
-                            if isinstance(header, dict)
-                            else CWD,
-                            "runs": [],
-                            "calls": [],
-                        }
-                        if pi_v1:
-                            offsets = sequential
-                        else:
-                            offsets, visited = [], set()
-                            cur_leaf = leaf_id
-                            while (
-                                isinstance(cur_leaf, str)
-                                and cur_leaf in nodes
-                                and cur_leaf not in visited
-                            ):
-                                visited.add(cur_leaf)
-                                off, cur_leaf = nodes[cur_leaf]
-                                offsets.append(off)
-                            offsets.reverse()
-                        for off in offsets:
-                            stream.seek(off)
-                            o = json.loads(stream.readline())
-                            model, provider, thinking_lvl, legacy_goal = _pi_step(
-                                o,
-                                state,
-                                source,
-                                model,
-                                provider,
-                                thinking_lvl,
-                                legacy_goal,
-                                sync_members,
-                            )
-                tail_hex = _tail_hex(path, new_offset)
-            source_ckpt = {
-                **source,
-                "runs": list(source["runs"]),
-                "calls": list(source["calls"]),
-            }
-            source_out = dict(source)
+            state, new_offset, tail_hex, leaf_id, pi_v1 = _read_pi(
+                path, session, leaf, use_ckpt, st.st_size
+            )
+            source_out = dict(state.source)
+            if leaf:
+                source_out["navigation"] = {"stamp": stamps[path], "id": leaf}
             for key in ("calls", "runs"):
                 values = source_out[key]
                 if isinstance(values, list):
                     source_out[key] = list(dict.fromkeys(values))[-48:]
-            ckpt_meta = (
-                {
-                    "offset": new_offset,
-                    "tailHex": tail_hex,
-                    "leafId": leaf_id,
-                    "piV1": pi_v1,
-                    "model": model,
-                    "provider": provider,
-                    "thinkingLvl": thinking_lvl,
-                    "source": source_ckpt,
-                    "legacyGoal": legacy_goal,
-                    "syncMembers": sync_members[-32:],
-                }
-                if cpath
-                else None
+            ckpt_meta = _checkpoint(
+                new_offset,
+                tail_hex,
+                state.model,
+                leafId=leaf_id,
+                piV1=pi_v1,
+                provider=state.provider,
+                thinkingLvl=state.thinking_lvl,
+                source=state.source,
+                legacyGoal=state.legacy_goal,
+                syncMembers=state.sync_members[-32:],
             )
             page = _finish_page_and_ckpt(
                 state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta
             )
             disp_model = (
-                f"{model} • {thinking_lvl}" if (model and thinking_lvl) else model
+                f"{state.model} • {state.thinking_lvl}"
+                if (state.model and state.thinking_lvl)
+                else state.model
             )
-            title = (
-                state.first_user["text"][:48]
-                if state.first_user and state.first_user.get("text")
-                else sid[:12]
-            )
-            res = {
-                "ok": True,
-                "unchanged": False,
-                "agent": "pi",
-                "progressSource": source_out,
-                "legacyGoal": legacy_goal,
-                "syncMembers": sync_members[-32:],
+            return transcript(
+                sid,
+                path,
+                rev,
+                page,
+                cands,
+                progressSource=source_out,
+                legacyGoal=state.legacy_goal,
+                syncMembers=state.sync_members[-32:],
                 **pi_progress(sid, source_out),
-                "sessionId": sid,
-                "sessionPath": spath,
-                "sessionDir": sdir,
-                "title": title,
-                "model": disp_model,
-                "modelId": model,
-                "provider": provider,
-                "thinkingLevel": thinking_lvl,
-                "context": None,
-                "rev": rev,
-                "historyRev": history,
-                **page,
-            }
-            if not page.get("delta"):
-                res["candidates"] = cands
-            return res
+                title=state.title(sid[:12]),
+                model=disp_model,
+                modelId=state.model,
+                provider=state.provider,
+                thinkingLevel=state.thinking_lvl,
+                context=None,
+                historyRev=history,
+            )
         except AbortIncremental:
             continue
 
