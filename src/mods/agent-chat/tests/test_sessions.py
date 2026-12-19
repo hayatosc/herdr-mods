@@ -514,6 +514,44 @@ class SessionTests(unittest.TestCase):
             [q["answers"] for q in group["questions"]], [["Red"], ["作業の履歴"]]
         )
 
+    def test_opencode_question_answers_preserve_multiple_selections_in_order(self):
+        folder = self.home / ".local/share/opencode"
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / "opencode.db")) as db:
+            db.executescript("""
+                CREATE TABLE session (id, title, directory, time_updated);
+                CREATE TABLE message (id, session_id, time_created, data);
+                CREATE TABLE part (id, message_id, time_created, data);
+                INSERT INTO session VALUES ('s', 'Chat', '/repo', 1);
+                INSERT INTO message VALUES ('m', 's', 1, '{"role":"assistant"}');
+            """)
+            state = {
+                "input": {
+                    "questions": [
+                        {
+                            "header": "tools",
+                            "question": "Which tools?",
+                            "multiple": True,
+                        },
+                        {"header": "other", "question": "Other?"},
+                    ]
+                },
+                "metadata": {"answers": [["First", "Second"], ["自由記入"]]},
+                "status": "completed",
+                "output": "User has answered.",
+            }
+            db.execute(
+                "INSERT INTO part VALUES ('p', 'm', 1, ?)",
+                (json.dumps({"type": "tool", "tool": "question", "state": state}),),
+            )
+            db.commit()
+        block = self.extract("opencode")["messages"][0]["blocks"][0]
+        self.assertFalse(block["pending"])
+        self.assertEqual(
+            [q["answers"] for q in block["questions"]],
+            [["First", "Second"], ["自由記入"]],
+        )
+
     def test_grok_questions_keep_updates_multiple_picks_and_typed_answers(self):
         sid = str(uuid4())
         cid = "ask"
@@ -3960,6 +3998,34 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("result", items[1])
         self.assertNotIn("result", items[2])
 
+    def test_opencode_matches_the_windows_project_across_path_formats(self):
+        folder = self.home / ".local/share/opencode"
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / "opencode.db")) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                CREATE TABLE session (id, title, directory, time_updated);
+                CREATE TABLE message (id, session_id, time_created, data);
+                CREATE TABLE part (id, message_id, time_created, data);
+                INSERT INTO session_v2 VALUES ('v2','Windows','C:/Users/Été/開発/',1),
+                    ('other','Other','C:/Users/Été/開発-old',3), ('posix','Case','/repo/src',1);
+                INSERT INTO session_message VALUES ('one','v2','user',1,1,'{"text":"exact project"}');
+                INSERT INTO session VALUES ('v1','Share','//server/share/Project',2);
+                INSERT INTO message VALUES ('m','v1',1,'{"role":"user"}');
+                INSERT INTO part VALUES ('p','m',1,'{"type":"text","text":"on share"}');
+            """)
+        for cwd, sid in (
+            (r"C:\Users\Été\開発", "v2"),
+            ("c:/users/été/開発", "v2"),
+            (r"\\server\share\project", "v1"),
+        ):
+            with self.subTest(cwd=cwd):
+                result = self.extract("opencode", cwd=cwd)
+                self.assertEqual(result.get("sessionId"), sid, result)
+        for cwd in [r"C:\Users\Été", r"D:\Users\Été\開発", "/repo/SRC", r"/repo\src"]:
+            self.assertTrue(self.extract("opencode", cwd=cwd)["noSession"], cwd)
+
     def test_opencode_legacy_schema_and_error_output(self):
         folder = self.home / ".local/share/opencode"
         folder.mkdir(parents=True)
@@ -4005,6 +4071,70 @@ class SessionTests(unittest.TestCase):
             updated["messages"][0]["blocks"][0]["items"][0]["result"]["text"],
             "Found after retry",
         )
+
+    def test_opencode_keeps_the_command_and_response_when_error_data_is_text(self):
+        root = self.home / ".local/share/opencode"
+        root.mkdir(parents=True)
+        dbfile = root / "opencode.db"
+        with closing(sqlite3.connect(dbfile)) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                INSERT INTO session_v2 VALUES ('s','Main','/repo',1);
+                INSERT INTO session_message VALUES ('q','s','user',1,1,'{"text":"/review"}');
+            """)
+            response = {
+                "content": [
+                    {"type": "reasoning", "text": "Reading"},
+                    {"type": "text", "text": "First result"},
+                ],
+                "error": {"name": "APIError", "data": "Unexpected end of JSON input"},
+            }
+            db.execute(
+                "INSERT INTO session_message VALUES ('a','s','assistant',2,2,?)",
+                (json.dumps(response),),
+            )
+            db.commit()
+        result = self.extract("opencode")
+        self.assertTrue(result["ok"], result)
+        user, answer = result["messages"]
+        self.assertEqual(user["text"], "/review")
+        thinking, prose, errors = answer["blocks"]
+        self.assertEqual(thinking["items"][0]["kind"], "thinking")
+        self.assertEqual(prose["text"], "First result")
+        notice = errors["items"][0]
+        self.assertEqual(notice["title"], "Provider error")
+        self.assertEqual(notice["result"]["text"], "Unexpected end of JSON input")
+
+    def test_opencode_keeps_valid_messages_and_parts_around_an_interrupted_command(
+        self,
+    ):
+        root = self.home / ".local/share/opencode"
+        root.mkdir(parents=True)
+        dbfile = root / "opencode.db"
+        with closing(sqlite3.connect(dbfile)) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                CREATE TABLE session_part (id, session_id, message_id, ordinal, data);
+                INSERT INTO session_v2 VALUES ('s','Main','/repo',1);
+                INSERT INTO session_message VALUES
+                    ('bad','s','user',1,1,'{"text":{"pending":true}}'),
+                    ('q','s','user',2,2,'{"text":"/review 追記","files":false}'),
+                    ('a','s','assistant',3,3,'{"error":{"type":"aborted"}}');
+                INSERT INTO session_part VALUES
+                    ('first','s','a',0,'{"type":"text","text":"Start"}'),
+                    ('partial','s','a',1,'{"type":"tool"'),
+                    ('last','s','a',2,'{"type":"text","text":"Last"}');
+            """)
+            db.commit()
+        result = self.extract("opencode")
+        self.assertTrue(result["ok"], result)
+        user, answer = result["messages"]
+        self.assertEqual(user["text"], "/review 追記")
+        self.assertEqual(user["attachments"], 0)
+        self.assertEqual(answer["blocks"][0]["text"], "Start\n\nLast")
+        self.assertEqual(answer["blocks"][-1]["items"][0]["title"], "Turn interrupted")
 
     def test_opencode_v2_history_uses_user_boundaries_and_native_results(self):
         root = self.home / "xdg data/opencode"
@@ -4054,6 +4184,26 @@ class SessionTests(unittest.TestCase):
                             "error": {"type": "denied", "message": "Denied"},
                         },
                     },
+                    {
+                        "type": "tool",
+                        "name": "write",
+                        "state": {
+                            "input": {"path": "note.md", "content": "example"},
+                            "status": "error",
+                            "error": {
+                                "type": "aborted",
+                                "message": "The user declined this tool call",
+                            },
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "name": "read",
+                        "state": {
+                            "status": "error",
+                            "error": {"type": "aborted", "message": "Interrupted"},
+                        },
+                    },
                 ],
             )
             entry(32, "compaction", status="completed", summary="Summary")
@@ -4061,6 +4211,7 @@ class SessionTests(unittest.TestCase):
                 33,
                 "assistant",
                 content=[],
+                time={"created": 33, "completed": 2751},
                 error={"type": "aborted", "message": "Interrupted"},
             )
             db.commit()
@@ -4077,6 +4228,7 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(result["firstUser"]["text"].endswith("Z"))
         self.assertNotIn("do not send", json.dumps(result))
         latest = result["messages"][0]
+        self.assertEqual(latest["timestamp"], 2751)
         self.assertEqual(
             latest["blocks"][0]["text"].split("\n\n"), list(map(str, range(4, 31)))
         )
@@ -4088,8 +4240,11 @@ class SessionTests(unittest.TestCase):
                 {"status": "failed", "text": "Denied"},
             ],
         )
+        self.assertEqual(items[2]["category"], "edit")
+        self.assertEqual(items[2]["result"]["status"], "rejected")
+        self.assertEqual(items[3]["result"]["status"], "interrupted")
         self.assertEqual(
-            [i["title"] for i in items[2:]], ["Context compacted", "Turn interrupted"]
+            [i["title"] for i in items[4:]], ["Context compacted", "Turn interrupted"]
         )
         earlier = self.extract("opencode", prevRev=result["rev"], maxTurns=10, **opts)
         self.assertFalse(earlier["hasEarlier"])
@@ -4110,6 +4265,86 @@ class SessionTests(unittest.TestCase):
                 "noSession"
             ]
         )
+
+    def test_opencode_shell_history_preserves_exit_state_and_output_pages(self):
+        folder = self.home / ".local/share/opencode"
+        folder.mkdir(parents=True)
+        long = "なでしこ\n" * 3000
+        with closing(sqlite3.connect(folder / "opencode.db")) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                INSERT INTO session_v2 VALUES ('s','Main','/repo',1);
+            """)
+            records = [
+                (
+                    "shell",
+                    {
+                        "command": "echo a",
+                        "status": "exited",
+                        "exit": 0,
+                        "output": {"output": long, "truncated": True},
+                        "time": {"completed": 502},
+                    },
+                ),
+                (
+                    "shell",
+                    {
+                        "command": "false",
+                        "status": "exited",
+                        "exit": 1,
+                        "output": {"output": ""},
+                    },
+                ),
+                ("shell", {"status": "running"}),
+                ("user", {"text": "!echo literal"}),
+                ("assistant", {"content": [{"type": "text", "text": "echo reply"}]}),
+                ("shell", {"command": "sleep 15", "status": "killed"}),
+                ("shell", {"command": "sleep 30", "status": "running"}),
+            ]
+            for i, (kind, data) in enumerate(records):
+                db.execute(
+                    "INSERT INTO session_message VALUES (?, 's', ?, ?, ?, ?)",
+                    (str(i), kind, i, i, json.dumps(data)),
+                )
+            db.commit()
+        data = self.extract("opencode")
+        messages = data["messages"]
+        self.assertEqual(
+            [m["text"] for m in messages[::2]],
+            ["$ echo a", "$ false", "!echo literal", "$ sleep 15", "$ sleep 30"],
+        )
+        self.assertEqual(
+            messages[5]["blocks"], [{"kind": "markdown", "text": "echo reply"}]
+        )
+        first, failed, killed, running = [
+            messages[i]["blocks"][0]["items"][0] for i in (1, 3, 7, 9)
+        ]
+        self.assertEqual(first["title"], "Shell command · output truncated")
+        self.assertEqual(first["result"]["status"], "completed")
+        self.assertEqual(messages[1]["durationMs"], 502)
+        self.assertEqual(failed["title"], "Shell command · exit 1")
+        self.assertEqual(failed["result"]["status"], "failed")
+        self.assertEqual(killed["result"]["status"], "interrupted")
+        self.assertEqual(running["result"]["status"], "running")
+        self.assertIsNone(messages[9]["timestamp"])
+        self.assertNotIn("durationMs", messages[9])
+        page = self.extract("opencode", maxTurns=2)
+        self.assertEqual(page["messages"], messages[-2:])
+        self.assertEqual(page["firstUser"]["text"], "$ echo a")
+        out = self.extract(
+            "opencode",
+            outputPage={
+                "sessionId": "s",
+                "messageId": messages[1]["id"],
+                "block": 0,
+                "item": 0,
+                "ref": first["result"]["ref"],
+                "offset": 4096,
+            },
+        )
+        self.assertTrue(out["ok"])
+        self.assertIn("なでしこ", out["outputPage"]["text"])
 
     def test_opencode_staged_undo_hides_persisted_turns_until_redo(self):
         folder = self.home / ".local/share/opencode"
@@ -4264,6 +4499,9 @@ class SessionTests(unittest.TestCase):
                     ('last','s','user',2,3,'{"text":"Continue"}');
                 INSERT INTO session_part VALUES ('a','s',1,'{"type":"text","text":"stream marker"}'),
                     ('a','s',0,'{"type":"reasoning","text":"Observe first"}');
+                PRAGMA wal_checkpoint(TRUNCATE);
+                UPDATE session_part SET data='{"type":"text","text":"stream marker A"}' WHERE ordinal=1;
+                PRAGMA wal_checkpoint(RESTART);
             """)
             request = {"fingerprint": ["stream marker"]}
             first = self.extract("opencode", **request)
@@ -4272,16 +4510,24 @@ class SessionTests(unittest.TestCase):
                 [b["kind"] for b in first["messages"][1]["blocks"]],
                 ["activities", "markdown"],
             )
-            self.assertEqual(first["messages"][1]["blocks"][1]["text"], "stream marker")
-            self.assertTrue(
-                self.extract("opencode", prevRev=first["rev"], **request)["unchanged"]
+            self.assertEqual(
+                first["messages"][1]["blocks"][1]["text"], "stream marker A"
             )
+            opts = {**request}
+            paths = self.watch_session("opencode", first, opts)
+            wal = folder / "opencode.db-wal"
+            self.assertIn(str(wal), paths)
+            before = wal.stat()
             db.execute(
                 "UPDATE session_part SET data=? WHERE ordinal=1",
                 (json.dumps({"type": "text", "text": "stream marker complete"}),),
             )
             db.commit()
-            second = self.extract("opencode", prevRev=first["rev"], **request)
+            # Committed frames can change after the last observable WAL write.
+            self.assertEqual(wal.stat().st_size, before.st_size)
+            os.utime(wal, ns=(before.st_atime_ns, before.st_mtime_ns))
+            second = self.extract("opencode", **opts)
+            self.assertFalse(second.get("idle"))
             self.assertEqual(
                 second["messages"][1]["blocks"][1]["text"], "stream marker complete"
             )
@@ -4292,6 +4538,164 @@ class SessionTests(unittest.TestCase):
             )
             self.assertEqual([m["id"] for m in archive["messages"]], ["a-a"])
             self.assertEqual(archive["matchContext"]["a-a"]["text"], "Question")
+
+    def test_opencode_uses_the_last_visible_question_to_resolve_identical_replies(self):
+        folder = self.home / ".local/share/opencode"
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / "opencode.db")) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated, revert);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                CREATE TABLE session (id, title, directory, time_updated);
+                CREATE TABLE message (id, session_id, time_created, data);
+                CREATE TABLE part (id, message_id, time_created, data);
+                INSERT INTO session_v2 VALUES ('s','One','/repo',1,'{"messageID":"hidden"}');
+                INSERT INTO session_message VALUES
+                    ('u','s','user',0,1,'{"text":"QA-882 新規セッション"}'),
+                    ('a','s','assistant',1,2,'{"content":[{"type":"text","text":"And a second item"}]}'),
+                    ('hidden','s','user',2,3,'{"text":"別の質問"}');
+                INSERT INTO session VALUES ('other','Two','/repo',5);
+                INSERT INTO message VALUES ('u2','other',4,'{"role":"user"}'), ('a2','other',5,'{"role":"assistant"}');
+                INSERT INTO part VALUES ('p','u2',4,'{"type":"text","text":"別の質問"}'),
+                    ('r','a2',5,'{"type":"text","text":"And a second item"}');
+            """)
+        opts = {"fingerprint": ["- And a second item"], "prevSessionId": "other"}
+        ambiguous = self.extract("opencode", **opts)
+        self.assertTrue(ambiguous["noSession"])
+        self.assertTrue(ambiguous["ambiguous"])
+        for title, expected in [("One", "s"), ("Tw…", "other")]:
+            self.assertEqual(
+                self.extract("opencode", openCodeTitle=title, **opts)["sessionId"],
+                expected,
+            )
+        self.assertTrue(
+            self.extract("opencode", openCodeTitle="Stale title", **opts)["ambiguous"]
+        )
+        for hint, expected in [("QA-882 新規\nセッション", "s"), ("別の質問", "other")]:
+            found = self.extract("opencode", conversationHint=hint, **opts)
+            self.assertEqual(found["sessionId"], expected)
+        self.assertTrue(
+            self.extract("opencode", conversationHint="not visible", **opts)[
+                "noSession"
+            ]
+        )
+
+    def test_opencode_scroll_matches_visible_questions_in_order_beyond_the_latest_six_rows(
+        self,
+    ):
+        folder = self.home / ".local/share/opencode"
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / "opencode.db")) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated, revert);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                CREATE TABLE session (id, title, directory, time_updated);
+                CREATE TABLE message (id, session_id, time_created, data);
+                CREATE TABLE part (id, message_id, time_created, data);
+                INSERT INTO session_v2 VALUES ('s','Shared','/repo',1,'{"messageID":"hidden"}');
+                INSERT INTO session_message VALUES
+                    ('u','s','user',0,1,'{"text":"Earlier question"}'),
+                    ('u2','s','user',1,2,'{"text":"再開後の質問"}'),
+                    ('hidden','s','user',20,22,'{"text":"staged"}');
+                INSERT INTO session VALUES ('other','Shared','/repo',5);
+                INSERT INTO message VALUES ('a','other',3,'{"role":"user"}'), ('b','other',4,'{"role":"user"}'),
+                    ('c','other',5,'{"role":"assistant"}');
+                INSERT INTO part VALUES ('one','a',3,'{"type":"text","text":"再開後の質問"}'),
+                    ('two','b',4,'{"type":"text","text":"Earlier question"}'),
+                    ('answer','c',5,'{"type":"text","text":"Identical reply"}');
+            """)
+            for i in range(2, 12):
+                db.execute(
+                    "INSERT INTO session_message VALUES (?, 's', 'user', ?, ?, ?)",
+                    (f"q{i}", i, i + 1, json.dumps({"text": f"later {i}"})),
+                )
+            db.commit()
+
+        def lookup(*questions):
+            return self.extract(
+                "opencode",
+                createdMs=20000000,
+                openCodeHistory=list(questions),
+                openCodeTitle="Shared",
+                conversationHint=questions[-1] if questions else None,
+                fingerprint=["Identical reply"],
+            )
+
+        self.assertEqual(lookup("Earlier question", "再開後\nの質問")["sessionId"], "s")
+        self.assertEqual(
+            lookup("再開後の質問", "Earlier question")["sessionId"], "other"
+        )
+        for prompts in [[], ["再開後の質問"], ["Earlier question"] * 2, ["staged"]]:
+            self.assertTrue(lookup(*prompts)["ambiguous"], prompts)
+
+    def test_opencode_stream_and_final_rows_disambiguate_identical_prefixes(self):
+        folder = self.home / ".local/share/opencode"
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / "opencode.db")) as db:
+            db.executescript("""
+                CREATE TABLE session_v2 (id, title, directory, time_updated);
+                CREATE TABLE session_message (id, session_id, type, seq, time_created, data);
+                CREATE TABLE session_part (message_id, session_id, ordinal, data);
+                INSERT INTO session_v2 VALUES ('s','One','/repo',1), ('long','Two','/repo',2), ('short','Three','/repo',3);
+                INSERT INTO session_message VALUES
+                    ('u','s','user',1,1,'{"text":"QA interrupted"}'),
+                    ('a','s','assistant',2,2,'{"content":[]}'),
+                    ('u2','long','user',1,3,'{"text":"Full reply"}'),
+                    ('a2','long','assistant',2,4,'{"content":[]}'),
+                    ('u3','short','user',1,5,'{"text":"Other prompt"}'),
+                    ('a3','short','assistant',2,6,'{"content":[]}');
+                INSERT INTO session_part VALUES
+                    ('a','s',0,'{"type":"text","text":""}'),
+                    ('a2','long',0,'{"type":"text","text":"Streaming 18. Streaming 19. Streaming 20."}'),
+                    ('a3','short',0,'{"type":"text","text":"Streaming 18. Streaming 19."}');
+            """)
+            active = self.extract(
+                "opencode",
+                conversationHint="QA interrupted",
+                openCodeStreaming=True,
+                fingerprint=["Streaming 20"],
+            )
+            self.assertEqual(active["sessionId"], "s")
+            db.execute(
+                """UPDATE session_message SET data='{"error":{"type":"aborted"}}' WHERE id='a'"""
+            )
+            db.execute(
+                """UPDATE session_part SET data='{"type":"text","text":"Streaming 18. **Streaming 19**."}' WHERE message_id='a'"""
+            )
+            db.commit()
+        opts = {"fingerprint": ["Streaming 19", "Streaming 18"]}
+        self.assertTrue(
+            self.extract("opencode", openCodeTitle="T…", **opts)["ambiguous"]
+        )
+        self.assertTrue(self.extract("opencode", **opts)["noSession"])
+        for interrupted, expected in [(True, "s"), (False, "short")]:
+            result = self.extract(
+                "opencode",
+                openCodeEnd={"tail": "Streaming 19", "interrupted": interrupted},
+                **opts,
+            )
+            self.assertEqual(result["sessionId"], expected)
+            joined = self.extract(
+                "opencode",
+                openCodeEnd={
+                    "tail": "Streaming 18.              Streaming 19.",
+                    "interrupted": interrupted,
+                },
+                fingerprint=["Streaming 17.              Streaming 18."],
+            )
+            self.assertEqual(joined["sessionId"], expected)
+            if interrupted:
+                self.assertEqual(
+                    result["messages"][-1]["blocks"][-1]["items"][0]["title"],
+                    "Turn interrupted",
+                )
+        self.assertTrue(
+            self.extract(
+                "opencode",
+                openCodeEnd={"tail": "Streaming 18", "interrupted": False},
+                **opts,
+            )["noSession"]
+        )
 
     def test_opencode_matches_screen_text_rendered_from_markdown(self):
         folder = self.home / ".local/share/opencode"

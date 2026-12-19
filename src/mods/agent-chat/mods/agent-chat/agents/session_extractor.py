@@ -2823,19 +2823,29 @@ def run_grok():
 
 
 def opencode_activity(block):
-    state = block.get("state") or {}
-    item = tool_activity(
-        block.get("tool") or block.get("name") or "tool", state.get("input")
-    )
+    state = as_dict(block.get("state"))
+    name = block.get("tool") or block.get("name") or "tool"
+    item = tool_activity(name, state.get("input"))
+    if name in ("edit", "write"):
+        item["category"] = "edit"
     if state.get("status") in ("completed", "error"):
         failed = state["status"] == "error"
+        status = "failed" if failed else "completed"
         output = (
             state.get("error") if failed else state.get("content", state.get("output"))
         )
         if isinstance(output, dict):
+            if failed and output.get("type") == "aborted":
+                status = (
+                    "rejected"
+                    if output.get("message") == "The user declined this tool call"
+                    else "interrupted"
+                )
             output = output.get("message")
-        attach_result(item, output, "failed" if failed else "completed")
-    return {"kind": "activity", "item": item}
+        attach_result(
+            item, output, status, as_dict(state.get("metadata")).get("answers")
+        )
+    return activity(item)
 
 
 def antigravity_answers(event, count):
@@ -5443,17 +5453,18 @@ def run_codex():
             continue
 
 
-def opencode_user(mid, ts, data, parts, v2):
-    if v2:
-        text = data.get("text") or ""
-        files = data.get("files") or []
+def opencode_user(mid, ts, data, parts, v2, kind):
+    if kind == "shell":
+        command = data.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        text, files = "$ " + command, []
+    elif v2:
+        text = as_text(data.get("text"))
+        files = as_list(data.get("files"))
     else:
         visible = [p for p in parts if not p.get("synthetic") and not p.get("ignored")]
-        text = "\n".join(
-            p["text"]
-            for p in visible
-            if p.get("type") == "text" and isinstance(p.get("text"), str)
-        )
+        text = "\n".join(text_blocks(visible))
         files = [p for p in visible if p.get("type") == "file"]
     if text.strip() or files:
         return {
@@ -5465,25 +5476,58 @@ def opencode_user(mid, ts, data, parts, v2):
         }
 
 
+def opencode_shell(mid, ts, data):
+    end = as_dict(data.get("time")).get("completed")
+    shell = ensure_assistant(None, native_id=mid)
+    if type(end) is int and end >= ts:
+        shell.update(timestamp=end, durationMs=end - ts)
+    code = data.get("exit")
+    status = {
+        "running": "running",
+        "killed": "interrupted",
+        "exited": "completed" if code == 0 else "failed",
+        "failed": "failed",
+    }.get(data.get("status"), "returned")
+    output = as_dict(data.get("output"))
+    shell_result(
+        shell,
+        output.get("output"),
+        status,
+        code,
+        truncated=output.get("truncated") is True,
+    )
+    return shell
+
+
 def run_opencode():
     import sqlite3
-    from pathlib import Path
 
-    data_home = profile_setting("XDG_DATA_HOME") or os.path.join(
+    data_home = profile_setting("XDG_DATA_HOME") or join(
         profile_home(), ".local", "share"
     )
     database = profile_setting("OPENCODE_DB") or "opencode.db"
-    db = os.path.join(data_home, "opencode", database)
-    if database == ":memory:" or not os.path.isfile(db):
-        return {"ok": False, "noSession": True, "error": "no on-disk opencode session"}
+    db = join(data_home, "opencode", database)
+    if database == ":memory:" or not isfile(db):
+        return no_session("no on-disk opencode session")
     # Stamp before starting the snapshot: a write racing the read causes a refresh next poll.
-    stamp = history_revision(db)
-    try:
-        stamp += ":" + rev_for_file(db + "-wal")
-    except FileNotFoundError:
-        pass
-    con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
+    _EXTRA_WATCH_PATHS.append(db + "-wal")
+    stamp = history_revision(db) + ":" + _watch_sig([db + "-wal"])
+    with closing(
+        sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+    ) as con:
+        con.row_factory = sqlite3.Row
+        return opencode_session(con, db, stamp)
+
+
+def opencode_interrupted(error):
+    return isinstance(error, dict) and (
+        error.get("type") == "aborted" or error.get("name") == "MessageAbortedError"
+    )
+
+
+def opencode_session(con, db, stamp):
+    import ntpath
+
     con.execute("PRAGMA busy_timeout=500")
     con.execute("BEGIN")
     tables = {
@@ -5491,6 +5535,17 @@ def run_opencode():
     }
     sessions = []
     launch_session = REQ.get("openCodeLaunchSession") if not RESET_AT else None
+    directory = "rtrim(directory, '/')=rtrim(?, '/') AND directory<>''"
+    if ntpath.splitdrive(CWD)[0]:
+        # OpenCode stores Windows directories with slashes. SQLite NOCASE only folds ASCII.
+        def winpath(path):
+            if isinstance(path, str) and path:
+                return ntpath.normcase(ntpath.normpath(path))
+            return None
+
+        con.create_function("winpath", 1, winpath, deterministic=True)
+        directory = "winpath(directory)=winpath(?)"
+
     for table, required in (
         ("session_v2", {"session_v2", "session_message"}),
         ("session", {"session", "message", "part"}),
@@ -5509,7 +5564,7 @@ def run_opencode():
                 "NOT EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id=session.id)"
             )
         if CWD:
-            conditions.append("rtrim(directory, '/')=rtrim(?, '/') AND directory<>''")
+            conditions.append(directory)
             args.append(CWD)
         if SEL_ID:
             conditions.append("id=?")
@@ -5529,17 +5584,13 @@ def run_opencode():
         )
     sessions.sort(key=lambda s: s[1]["time_updated"] or 0, reverse=True)
     if not sessions:
-        return {"ok": False, "noSession": True, "error": "no opencode sessions"}
+        return no_session("no opencode sessions")
 
     def visible_history(candidate):
         v2, row = candidate
         sid = row["id"]
         if row["revert"]:
-            try:
-                marker = json.loads(row["revert"])
-            except (ValueError, TypeError):
-                marker = None
-            mid = marker.get("messageID") if isinstance(marker, dict) else None
+            mid = _json_row(row["revert"]).get("messageID")
             if isinstance(mid, str) and mid:
                 # Staging /undo leaves the messages on disk for /redo. Look up
                 # the actual position: native IDs or equal timestamps alone do
@@ -5559,6 +5610,62 @@ def run_opencode():
                         (sid, *boundary),
                     )
         return "session_id=?", (sid,)
+
+    def rows(candidate, descending, users_only=False):
+        use_v2, session = candidate
+        sid = session["id"]
+        visible, visible_params = visible_history(candidate)
+        direction = "DESC" if descending else "ASC"
+        start = ""
+        params = list(visible_params)
+        if OUTPUT_PAGE:
+            mid = str(OUTPUT_PAGE.get("messageId", ""))[2:]
+            if use_v2:
+                start = " AND seq >= (SELECT seq FROM session_message WHERE session_id=? AND id=?)"
+            else:
+                start = " AND (time_created,id) >= (SELECT time_created,id FROM message WHERE session_id=? AND id=?)"
+            params.extend((sid, mid))
+        if use_v2:
+            types = (
+                "('user','shell')"
+                if users_only
+                else "('user','assistant','compaction','shell')"
+            )
+            sql = f"SELECT id, type, time_created, data FROM session_message WHERE {visible} AND type IN {types}{start} ORDER BY seq {direction}"
+        else:
+            sql = f"SELECT id, time_created, data FROM message WHERE {visible}{start} ORDER BY time_created {direction}, id {direction}"
+        for row in con.execute(sql, params):
+            data = _json_row(row["data"])
+            if not isinstance(row["id"], str):
+                continue
+            kind = row["type"] if use_v2 else data.get("role")
+            if users_only and kind not in ("user", "shell"):
+                continue
+            if use_v2:
+                parts = list(object_rows(data.get("content")))
+                if kind == "assistant" and "session_part" in tables:
+                    stored = con.execute(
+                        "SELECT data FROM session_part WHERE message_id=? AND session_id=? ORDER BY ordinal",
+                        (row["id"], sid),
+                    )
+                    # Current OpenCode writes streaming blocks separately. Older
+                    # messages can still contain the entire ordered content inline.
+                    parts = [part for p in stored if (part := _json_row(p[0]))] or parts
+            else:
+                parts = [
+                    part
+                    for p in con.execute(
+                        "SELECT data FROM part WHERE message_id=? ORDER BY time_created, id",
+                        (row["id"],),
+                    )
+                    if (part := _json_row(p[0]))
+                ]
+            user = (
+                opencode_user(row["id"], row["time_created"], data, parts, use_v2, kind)
+                if kind == "user" or (use_v2 and kind == "shell")
+                else None
+            )
+            yield row["id"], row["time_created"], kind, data, parts, user
 
     def plain(text):
         # The screen shows Markdown rendered and wrapped; the database keeps it raw.
@@ -5589,10 +5696,48 @@ def run_opencode():
         flat = plain(text)
         return sum(fp in flat for fp in plain_fps)
 
+    title_hint = REQ.get("openCodeTitle")
+    scrolled = REQ.get("openCodeHistory")
+
+    def matching_titles(pool):
+        if not title_hint:
+            return []
+        prefix = title_hint.removesuffix("…")
+        return [
+            s
+            for s in pool
+            if s[1]["title"] == title_hint
+            or (
+                prefix
+                and title_hint != prefix
+                and (s[1]["title"] or "").startswith(prefix)
+            )
+        ]
+
     if len(sessions) == 1 and (
         not launch_session or sessions[0][1]["id"] == launch_session
     ):
         chosen = sessions[0]
+    elif scrolled is not None and not OUTPUT_PAGE:
+        # These are older turns. The last question and reply of a different
+        # session can match the visible rows better than this one's tail.
+        named = matching_titles(sessions)
+        questions = ["".join(q.split()) for q in reversed(scrolled)]
+
+        def shows_questions(candidate):
+            prompts = (
+                "".join(user["text"].split())
+                for *_, user in rows(candidate, True, True)
+                if user
+            )
+            return all(q in prompts for q in questions)
+
+        matches = (
+            [s for s in named or sessions if shows_questions(s)] if questions else named
+        )
+        if len(matches) != 1:
+            return no_session("no unique scrolled opencode session", ambiguous=True)
+        chosen = matches[0]
     else:
         ranked = [(score(s), s) for s in sessions]
         best = max(n for n, _ in ranked)
@@ -5601,12 +5746,60 @@ def run_opencode():
             if best
             else [s for s in sessions if not FPS and s[1]["id"] == launch_session]
         )
+        streaming = REQ.get("openCodeStreaming")
+        if (streaming or len(matched) != 1) and HINT and not OUTPUT_PAGE:
+            # Narrow terminals wrap a single prompt across multiple boxed lines.
+            question = "".join(REQ["conversationHint"].split())
+
+            def matches_question(candidate):
+                user = next(
+                    (entry[-1] for entry in rows(candidate, True, True) if entry[-1]),
+                    None,
+                )
+                return user and "".join(user["text"].split()) == question
+
+            # Streaming parts may still be empty while another log already contains the visible text.
+            pool = sessions if streaming else matched or sessions
+            matched = [s for s in pool if matches_question(s)]
+        ending = REQ.get("openCodeEnd")
+        if (
+            (len(matched) > 1 or (not matched and not HINT))
+            and isinstance(ending, dict)
+            and not OUTPUT_PAGE
+        ):
+            tail = plain(ending.get("tail") or "")
+
+            def matches_end(candidate):
+                reply = next(rows(candidate, True), None)
+                if not reply or reply[2] != "assistant":
+                    return False
+                _, _, _, meta, parts, _ = reply
+                if opencode_interrupted(meta.get("error")) != ending.get("interrupted"):
+                    return False
+                last = next(
+                    (
+                        part["text"]
+                        for part in reversed(parts)
+                        if part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                        and part["text"].strip()
+                        and not part.get("ignored")
+                        and not part.get("synthetic")
+                    ),
+                    "",
+                )
+                return plain(last).endswith(tail)
+
+            if len(tail) >= 8:
+                matched = [s for s in matched or sessions if matches_end(s)]
+        if title_hint and (len(matched) > 1 or (not matched and not FPS and not HINT)):
+            by_title = matching_titles(matched or sessions)
+            if by_title:
+                matched = by_title
         if len(matched) != 1:
-            return {
-                "ok": False,
-                "noSession": True,
-                "error": "no matching opencode session",
-            }
+            return no_session(
+                "no matching opencode session", ambiguous=len(matched) > 1
+            )
         chosen = matched[0]
 
     use_v2, session = chosen
@@ -5615,21 +5808,14 @@ def run_opencode():
         CREATED_MS
         and not IS_RESUMED
         and sid != launch_session
+        and not scrolled
         and (session["time_updated"] or 0) < int(CREATED_MS) - 5000
         and not score(chosen)
     ):
-        return {"ok": False, "noSession": True, "error": "stale opencode session"}
+        return no_session("stale opencode session")
     rev = f"{sid}:{use_v2}:{stamp}"
-    sdir = os.path.dirname(db)
     if PREV_REV == rev:
-        return {
-            "ok": True,
-            "unchanged": True,
-            "rev": rev,
-            "sessionId": sid,
-            "sessionPath": db,
-            "sessionDir": sdir,
-        }
+        return unchanged(rev, sid, db)
     cands = [
         {
             "id": r["id"],
@@ -5656,75 +5842,23 @@ def run_opencode():
 
     # Walk back to a *displayed* user boundary. A single turn can contain any
     # number of tool steps, and synthetic messages must not consume page slots.
-    visible, visible_params = visible_history(chosen)
-
-    def rows(descending, users_only=False):
-        direction = "DESC" if descending else "ASC"
-        start = ""
-        params = list(visible_params)
-        if OUTPUT_PAGE:
-            mid = str(OUTPUT_PAGE.get("messageId", ""))[2:]
-            if use_v2:
-                start = " AND seq >= (SELECT seq FROM session_message WHERE session_id=? AND id=?)"
-            else:
-                start = " AND (time_created,id) >= (SELECT time_created,id FROM message WHERE session_id=? AND id=?)"
-            params.extend((sid, mid))
-        if use_v2:
-            types = "('user')" if users_only else "('user','assistant','compaction')"
-            sql = f"SELECT id, type, time_created, data FROM session_message WHERE {visible} AND type IN {types}{start} ORDER BY seq {direction}"
-        else:
-            sql = f"SELECT id, time_created, data FROM message WHERE {visible}{start} ORDER BY time_created {direction}, id {direction}"
-        for row in con.execute(sql, params):
-            try:
-                data = json.loads(row["data"])
-                if not isinstance(data, dict):
-                    continue
-                kind = row["type"] if use_v2 else data.get("role")
-                if users_only and kind != "user":
-                    continue
-                if use_v2:
-                    parts = data.get("content") or []
-                    if kind == "assistant" and "session_part" in tables:
-                        stored = con.execute(
-                            "SELECT data FROM session_part WHERE message_id=? AND session_id=? ORDER BY ordinal",
-                            (row["id"], sid),
-                        )
-                        # Current OpenCode writes streaming blocks separately. Older
-                        # messages can still contain the entire ordered content inline.
-                        parts = [json.loads(p[0]) for p in stored] or parts
-                else:
-                    parts = [
-                        json.loads(p[0])
-                        for p in con.execute(
-                            "SELECT data FROM part WHERE message_id=? ORDER BY time_created, id",
-                            (row["id"],),
-                        )
-                    ]
-                parts = [p for p in parts if isinstance(p, dict)]
-                user = (
-                    opencode_user(row["id"], row["time_created"], data, parts, use_v2)
-                    if kind == "user"
-                    else None
-                )
-            except (ValueError, TypeError):
-                continue
-            yield row["id"], row["time_created"], kind, data, parts, user
-
     recent = []
     users = 0
-    for entry in rows(not OUTPUT_PAGE):
-        if OUTPUT_PAGE and entry[-1]:
+    for entry in rows(chosen, not OUTPUT_PAGE):
+        if OUTPUT_PAGE and entry[-1] and (recent or entry[2] != "shell"):
             break
         recent.append(entry)
         if entry[-1]:
             users += 1
-            if users > MAX_TURNS and not REQ.get("searchHistory"):
+            if users > MAX_TURNS and not SEARCH:
                 break
     turns, cur = [], None
     for mid, ts, kind, data, parts, user in recent if OUTPUT_PAGE else reversed(recent):
         if user:
             finalize_assistant(turns, cur)
             turns.append(user)
+            if kind == "shell":
+                finalize_assistant(turns, opencode_shell(mid, ts, data))
             cur = None
             continue
         compact = kind == "compaction" or any(
@@ -5732,9 +5866,7 @@ def run_opencode():
         )
         if kind != "assistant" and not compact:
             continue
-        if (
-            data.get("summary") is True
-        ):  # Legacy assistant summary following a compaction marker.
+        if data.get("summary") is True:
             continue
         native_model = data.get("model")
         mid_model = (
@@ -5742,6 +5874,9 @@ def run_opencode():
             if isinstance(native_model, dict)
             else data.get("modelID")
         )
+        completed = as_dict(data.get("time")).get("completed")
+        if isinstance(completed, (float, int)) and completed >= ts:
+            ts = completed
         cur = ensure_assistant(cur, mid_model or model, ts)
         cur.setdefault("id", "a-" + mid)
         if compact:
@@ -5757,44 +5892,26 @@ def run_opencode():
         for b in parts:
             if b.get("ignored") or b.get("synthetic"):
                 continue
-            bt = b.get("type")
-            if bt == "reasoning" and (b.get("text") or "").strip():
-                cur["raw_blocks"].append(
-                    {
-                        "kind": "activity",
-                        "item": {
-                            "kind": "thinking",
-                            "title": "Thought",
-                            "detail": b["text"].strip()[:1200],
-                        },
-                    }
-                )
-            elif bt == "tool":
+            if b.get("type") == "tool":
                 cur["raw_blocks"].append(opencode_activity(b))
-            elif bt == "text" and (b.get("text") or "").strip():
-                cur["raw_blocks"].append(
-                    {"kind": "markdown", "text": b["text"].strip()}
-                )
-        err = data.get("error")
-        if isinstance(err, dict):
-            detail = err.get("message") or (err.get("data") or {}).get("message")
-            if err.get("type") == "aborted" or err.get("name") == "MessageAbortedError":
-                notice(cur, "Turn interrupted")
             else:
-                notice(cur, "Provider error", detail, failed=True)
+                append_prose(cur, b)
+        err = data.get("error")
+        if opencode_interrupted(err):
+            notice(cur, "Turn interrupted")
+        elif isinstance(err, dict):
+            completion_error(cur, err.get("message") or err.get("data"))
     finalize_assistant(turns, cur)
     first = (
-        next((entry[-1] for entry in rows(False, True) if entry[-1]), None)
-        if users > MAX_TURNS and not REQ.get("searchHistory")
+        next((entry[-1] for entry in rows(chosen, False, True) if entry[-1]), None)
+        if users > MAX_TURNS and not SEARCH
         else None
     )
     return {
         "ok": True,
         "unchanged": False,
         "agent": "opencode",
-        "sessionId": sid,
-        "sessionPath": db,
-        "sessionDir": sdir,
+        **session_info(sid, db),
         "title": title
         or next((t["text"][:64] for t in turns if t["role"] == "user"), None),
         "model": model,
