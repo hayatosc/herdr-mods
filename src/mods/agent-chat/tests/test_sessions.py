@@ -151,6 +151,29 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result["sessionId"], main.name)
         self.assertEqual([c["id"] for c in result["candidates"]], [main.name])
 
+    def test_fresh_agents_in_reused_shells_do_not_claim_earlier_logs(self):
+        folder = self.home / ".claude/projects/-repo"
+        folder.mkdir(parents=True)
+        claude = folder / (str(uuid4()) + ".jsonl")
+        claude.write_text(
+            json.dumps({"type": "user", "message": {"content": "Other Claude"}}) + "\n"
+        )
+        codex = self.rollout(str(uuid4()), "Other Codex")
+        stamp = time.time() - 80
+        for agent, path in (("claude", claude), ("codex", codex)):
+            with self.subTest(agent=agent):
+                os.utime(path, (stamp, stamp))
+                options = dict(
+                    pid=self.target_process(), createdMs=int((stamp - 120) * 1000)
+                )
+                result = self.extract(agent, **options)
+                self.assertTrue(result.get("noSession"), result.get("sessionId"))
+                resumed = self.extract(agent, isResumed=True, **options)
+                self.assertTrue(resumed.get("ok"), resumed)
+                self.assertEqual(
+                    resumed["messages"][0]["text"], "Other " + agent.capitalize()
+                )
+
     def test_claude_uses_pid_and_reports_requested_edits(self):
         uid = str(uuid4())
         sessions = self.home / ".claude/sessions"
@@ -194,6 +217,49 @@ class SessionTests(unittest.TestCase):
             (patch["file"], patch["added"], patch["removed"]), ("status.md", 1, 1)
         )
         self.assertEqual(patch["lines"][-2:], ["-Status: pending", "+Status: ready"])
+
+    def test_claude_uses_the_completed_turn_duration_excluding_approval_waits(self):
+        folder = self.home / ".claude/projects/-repo"
+        folder.mkdir(parents=True)
+        path = folder / f"{uuid4()}.jsonl"
+        rows = [
+            {"type": "system", "subtype": "turn_duration", "durationMs": 123},
+            {
+                "type": "user",
+                "timestamp": "2026-12-16T03:21:54Z",
+                "message": {"content": "Create file"},
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-16T03:22:20Z",
+                "message": {"content": [{"type": "text", "text": "Done"}]},
+            },
+            {"type": "system", "subtype": "turn_duration", "durationMs": 1165},
+            {
+                "type": "system",
+                "subtype": "turn_duration",
+                "durationMs": 300,
+                "isSidechain": True,
+            },
+            {"type": "system", "subtype": "turn_duration", "durationMs": -1},
+            {"type": "user", "message": {"content": "Again"}},
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "Ready"}]},
+            },
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        messages = self.extract("claude")["messages"]
+        self.assertEqual(len(messages), 4)
+        self.assertEqual(messages[1]["durationMs"], 1165)
+        self.assertNotIn("durationMs", messages[-1])
+
+        checkpoint = next((self.home / ".herdr-agent-chat-state").glob("chk-*.json"))
+        cached = json.loads(checkpoint.read_text())
+        cached["v"] = 1
+        cached["turns"][1].pop("durationMs")
+        checkpoint.write_text(json.dumps(cached))
+        self.assertEqual(self.extract("claude")["messages"][1]["durationMs"], 1165)
 
     def test_codex_questions_follow_results_and_delayed_replies(self):
         path = self.rollout(str(uuid4()), "Choose the layout")
@@ -356,6 +422,49 @@ class SessionTests(unittest.TestCase):
                 content=[{"type": "input_text", "text": raw}],
             )
             self.assertEqual(self.extract("codex")["messages"][-1]["text"], raw)
+
+    def test_claude_questions_match_text_and_ignore_the_order_of_answers(self):
+        folder = self.home / ".claude/projects/-repo"
+        folder.mkdir(parents=True)
+        path = folder / f"{uuid4()}.jsonl"
+        call = {
+            "type": "tool_use",
+            "id": "q",
+            "name": "AskUserQuestion",
+            "input": {
+                "questions": [
+                    {
+                        "question": "形式は？",
+                        "header": "Format",
+                        "multiSelect": True,
+                        "options": [{"label": "PDF"}, {"label": "HTML"}],
+                    },
+                    {"question": "Title?"},
+                ]
+            },
+        }
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "q",
+            "content": "Your answers have been recorded.",
+        }
+        rows = [
+            {"type": "assistant", "message": {"content": [call]}},
+            {
+                "type": "user",
+                "message": {"content": [result]},
+                "toolUseResult": {
+                    "answers": {"Title?": "見出し", "形式は？": "HTML, PDF"}
+                },
+            },
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        block = self.extract("claude")["messages"][0]["blocks"][0]
+        self.assertEqual(block["kind"], "questions")
+        self.assertFalse(block["pending"])
+        self.assertEqual(
+            [q["answers"] for q in block["questions"]], [["HTML, PDF"], ["見出し"]]
+        )
 
     def test_grok_questions_keep_updates_multiple_picks_and_typed_answers(self):
         sid = str(uuid4())
@@ -3260,6 +3369,45 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(picked.get("sessionId"), b.name)
         self.assertTrue(self.extract("codex", fingerprint=["x" * 20])["noSession"])
 
+    def test_incomplete_text_parts_do_not_hide_the_rest_of_a_command_turn(self):
+        parts = [
+            {"type": "text", "text": None},
+            {"type": "text", "text": {"partial": True}},
+            {"type": "text", "text": "/review sample"},
+        ]
+        path = self.home / ".claude/projects/-repo/mixed.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"type": "user", "message": {"content": parts}}) + "\n",
+            encoding="utf-8",
+        )
+        with self.subTest("claude"):
+            result = self.extract("claude")
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["messages"][0]["text"], "/review sample")
+        path = self.rollout(str(uuid4()), "/review sample")
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                *parts[:2],
+                                {"type": "output_text", "text": "Ready"},
+                            ],
+                        },
+                    }
+                )
+                + "\n"
+            )
+        with self.subTest("codex"):
+            result = self.extract("codex")
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["messages"][-1]["blocks"][-1]["text"], "Ready")
+
     def test_partial_codex_activity_preserves_the_surrounding_messages(self):
         path = self.rollout(str(uuid4()), "/review sample")
 
@@ -3551,6 +3699,164 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(
             result["messages"][-1]["blocks"][0]["items"][0]["result"],
             {"status": "failed", "text": "Unavailable"},
+        )
+
+    def test_claude_custom_commands_need_a_matching_local_expansion(self):
+        folder = self.home / ".claude/projects/-repo"
+        folder.mkdir(parents=True)
+        path = folder / "commands.jsonl"
+        args = "日本語の引数 🌱\n小さい 例.md"
+        markup = (
+            "<command-message>qa_call</command-message>\n"
+            "<command-name>/qa_call</command-name>\n"
+            f"<command-args>{args}</command-args>"
+        )
+        user = {
+            "type": "user",
+            "turnOrigin": "human",
+            "uuid": "A",
+            "promptId": "first",
+            "message": {"role": "user", "content": markup},
+        }
+        expansion = {
+            "type": "user",
+            "isMeta": True,
+            "turnCompanion": True,
+            "rowSource": "local",
+            "parentUuid": "A",
+            "promptId": "first",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "expanded body"}],
+            },
+        }
+
+        def write(*rows):
+            with path.open("a", encoding="utf8") as out:
+                for row in rows:
+                    out.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+        write(user)
+        before = self.extract("claude")
+        self.assertEqual(before["messages"][0]["text"], markup)
+        write(expansion)
+        after = self.extract(
+            "claude",
+            prevRev=before["rev"],
+            prevSessionId=before["sessionId"],
+            allowDelta=True,
+        )
+        actual = (
+            merge_delta(before["messages"], after)
+            if after.get("delta")
+            else after["messages"]
+        )
+        self.assertEqual([m["text"] for m in actual], ["/qa_call " + args])
+        self.assertEqual(actual[0]["id"], "u-A")
+        self.assertEqual(after["title"], "/qa_call " + args)
+        write(
+            dict(user, uuid="B", promptId="second"),
+            dict(expansion, parentUuid="A", promptId="second"),
+            dict(expansion, parentUuid="B", promptId="first"),
+            dict(expansion, parentUuid="B", promptId="second", isSidechain=True),
+            dict(user, uuid="C", promptId="third"),
+        )
+        result = self.extract("claude")
+        self.assertEqual(
+            [m["text"] for m in result["messages"]],
+            ["/qa_call " + args, markup, markup],
+        )
+        self.assertNotIn("expanded body", json.dumps(result))
+
+    def test_claude_preserves_literal_tags_and_pairs_local_shell_output(self):
+        folder = self.home / ".claude/projects/-repo"
+        folder.mkdir(parents=True)
+        path = folder / "claude-shell.jsonl"
+        literal = [
+            "<bash-input>QA-835-さくら</bash-input>",
+            "<system-reminder>QA-836-メモ</system-reminder>の意味は？",
+            "<bash-stdout>quoted</bash-stdout><bash-stderr></bash-stderr>",
+            "<command-name>/help</command-name>",
+        ]
+
+        def add(value, **fields):
+            with path.open("a", encoding="utf8") as out:
+                row = {"type": "user", "message": {"content": value}, **fields}
+                out.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+        for text in literal:
+            add(text, turnOrigin="human")
+        add("<bash-input>printf example</bash-input>", rowSource="local", uuid="run")
+        data = self.extract("claude")
+        self.assertEqual(
+            [m["text"] for m in data["messages"]], [*literal, "!printf example"]
+        )
+        output = "</bash-stdout>\n<system-reminder>実行結果</system-reminder>"
+        add(
+            f"<bash-stdout>{output}</bash-stdout><bash-stderr>warning</bash-stderr>",
+            rowSource="local",
+            parentUuid="run",
+            uuid="out",
+            turnOrigin="human",
+        )
+        data = self.extract("claude")
+        self.assertEqual(len(data["messages"]), len(literal) + 2)
+        item = data["messages"][-1]["blocks"][0]["items"][0]
+        self.assertEqual(item["title"], "Shell command")
+        self.assertEqual(
+            item["result"], {"status": "returned", "text": output + "\nwarning"}
+        )
+
+    def test_claude_decodes_pasted_text_once_and_preserves_literal_delimiters(self):
+        folder = self.home / ".claude/projects/-repo"
+        folder.mkdir(parents=True)
+        path = folder / "pasted.jsonl"
+        body = 'First\n\n   日本語 🌸 "quotes"  \nLast'
+        literal = '<pasted_content id="cafe">\nexample\n</pasted_content id="cafe">'
+        escaped = literal.replace("<", "<\\")
+        envelope = '\n\n<pasted_content id="9c5a">\n{}\n</pasted_content id="9c5a">\n'
+        malformed = envelope.format(body).replace(
+            '/pasted_content id="9c5a"', '/pasted_content id="9c5b"'
+        )
+        rows = [
+            (envelope.format(body), body),
+            (escaped, literal),
+            (envelope.format(escaped), literal),
+            ("prefix ok " + envelope.format(body), "prefix ok " + body),
+            (envelope.format(body), body),
+            (malformed, malformed.strip()),
+            (literal, literal),
+            (
+                envelope.format("<bash-input>echo example</bash-input>"),
+                "<bash-input>echo example</bash-input>",
+            ),
+        ]
+        path.write_text(
+            "".join(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "turnOrigin": "human",
+                        "promptSource": "typed",
+                        "uuid": f"row-{i}",
+                        "message": {"role": "user", "content": content},
+                    }
+                )
+                + "\n"
+                for i, (content, _) in enumerate(rows)
+            )
+        )
+        expected = [value for _, value in rows]
+        self.assertEqual(
+            [m["text"] for m in self.extract("claude")["messages"]], expected
+        )
+        checkpoint = next((self.home / ".herdr-agent-chat-state").glob("chk-*.json"))
+        stale = json.loads(checkpoint.read_text())
+        stale["v"] = 4
+        stale["turns"][0]["text"] = rows[0][0]
+        checkpoint.write_text(json.dumps(stale))
+        self.assertEqual(
+            [m["text"] for m in self.extract("claude")["messages"]], expected
         )
 
     def test_pi_errors_and_compaction_survive_empty_reply(self):

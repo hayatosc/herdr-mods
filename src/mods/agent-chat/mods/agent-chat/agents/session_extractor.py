@@ -17,6 +17,7 @@ from os.path import (
     join,
     normcase,
     normpath,
+    splitext,
 )
 from pathlib import Path
 
@@ -357,6 +358,7 @@ def process_start_ms(pid):
 AGENT = REQ.get("agent")
 CHECKPOINT_VERSION = {
     "codex": 9,
+    "claude": 7,
     "grok": 6,
     "copilot": 7,
     "antigravity": 4,
@@ -1784,11 +1786,6 @@ def ensure_assistant(cur, model=None, ts=None, native_id=None):
     return cur
 
 
-def clean_user_text(s):
-    s = re.sub(r"<system-reminder>[\s\S]*?</system-reminder>", "", s)
-    return s.strip()
-
-
 def claude_input(text):
     # Claude persists shell output and background notifications in user records.
     if text.startswith("<task-notification>") or re.fullmatch(
@@ -3050,6 +3047,119 @@ def append_prose(cur, block, *, api_error=False):
         cur["raw_blocks"].append(markdown(text))
 
 
+def claude_user(o, state, model, seen_prompts):
+    t, entry_id = o.get("type"), o.get("uuid")
+    prompt_id = entry_id
+    if t == "attachment":
+        # A prompt delivered during a tool turn may exist only as
+        # this attachment. Queue-operation rows also cover inputs
+        # that the user took back before delivery.
+        queued = o.get("attachment")
+        if (
+            not isinstance(queued, dict)
+            or queued.get("type") != "queued_command"
+            or queued.get("commandMode") != "prompt"
+        ):
+            return
+        author = as_dict(queued.get("origin")).get("kind")
+        if (
+            (
+                author != "human"
+                and not (author is None and queued.get("typedByPerson") is True)
+            )
+            or queued.get("isMeta")
+            or queued.get("promptRewritten")
+        ):
+            return
+        c = queued.get("prompt")
+        prompt_id = queued.get("source_uuid") or entry_id
+    else:
+        c = as_dict(o.get("message")).get("content")
+    txt = as_text(c)
+    attachments = 0
+    if isinstance(c, list):
+        parts = []
+        for block in object_rows(c):
+            kind = block.get("type")
+            if kind in ("image", "document"):
+                attachments += 1
+            elif kind == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif t == "user" and kind == "tool_result":
+                status = {
+                    "interrupted": "interrupted",
+                    "user-rejected": "rejected",
+                }.get(o.get("toolDenialKind"))
+                attach_result(
+                    state.get_pending(block.get("tool_use_id"), remove=True),
+                    block.get("content"),
+                    status or ("failed" if block.get("is_error") else "returned"),
+                    as_dict(o.get("toolUseResult")).get("answers"),
+                )
+        txt = "\n".join(parts)
+    literal = t == "attachment" or (
+        o.get("turnOrigin") == "human" and not o.get("rowSource")
+    )
+    if literal and "pasted_content" in txt:
+        # Claude wraps a paste after escaping any delimiters typed by the user.
+        txt = re.sub(
+            r'\n\n<pasted_content id="([0-9a-f]{4})">\n(.*?)\n</pasted_content id="\1">\n',
+            r"\2",
+            txt,
+            flags=re.S,
+        )
+        txt = re.sub(r"<\\(?=/?pasted_content\b)", "<", txt)
+    txt = txt.strip()
+    if not literal and not txt.startswith("<bash-"):
+        txt = re.sub(r"<system-reminder>[\s\S]*?</system-reminder>", "", txt).strip()
+    if (
+        not literal
+        and not attachments
+        and txt
+        in (
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        )
+    ):
+        cur = state.ensure_cur(model, o.get("timestamp"), entry_id)
+        notice(cur, "Turn interrupted")
+        return
+    if not literal:
+        output = re.fullmatch(
+            r"<bash-stdout>(.*)</bash-stdout>\s*<bash-stderr>(.*)</bash-stderr>",
+            txt,
+            re.S,
+        )
+        if output:
+            parent = o.get("parentUuid")
+            prev = state.turns[-1] if state.turns else {}
+            if (
+                prev.get("role") == "user"
+                and prev.get("text", "").startswith("!")
+                and (not parent or prev.get("id") == f"u-{parent}")
+            ):
+                shell_result(
+                    state.ensure_cur(model, o.get("timestamp"), entry_id),
+                    "\n".join(s for s in output.groups() if s),
+                )
+            return
+        txt = claude_input(txt)
+    if not txt and not attachments:
+        return
+    row_id = None
+    if isinstance(prompt_id, str) and prompt_id:
+        if prompt_id in seen_prompts:
+            return
+        seen_prompts.add(prompt_id)
+        row_id = "u-" + prompt_id
+    state.add_user(
+        txt,
+        attachments=attachments,
+        timestamp=o.get("timestamp"),
+        explicit_id=row_id,
+    )
+
+
 def _claude_step(
     o, state, model, title, custom_title, context, seen_entries, seen_prompts
 ):
@@ -3076,162 +3186,63 @@ def _claude_step(
     elif t == "system" and o.get("subtype") == "compact_boundary":
         cur = state.ensure_cur(model, o.get("timestamp"), entry_id)
         notice(cur, "Context compacted")
+    elif t == "system" and o.get("subtype") == "turn_duration":
+        duration = o.get("durationMs")
+        if (
+            state.cur
+            and not o.get("isSidechain")
+            and type(duration) is int
+            and duration >= 0
+        ):
+            state.cur["durationMs"] = duration
     elif t in ("user", "attachment"):
-        prompt_id = entry_id
-        if t == "attachment":
-            # A prompt delivered during a tool turn may exist only as
-            # this attachment. Queue-operation rows also cover inputs
-            # that the user took back before delivery.
-            queued = o.get("attachment")
-            if (
-                not isinstance(queued, dict)
-                or queued.get("type") != "queued_command"
-                or queued.get("commandMode") != "prompt"
-            ):
-                return model, title, custom_title, context
-            origin = queued.get("origin")
-            author = origin.get("kind") if isinstance(origin, dict) else None
-            if (
-                (
-                    author != "human"
-                    and not (author is None and queued.get("typedByPerson") is True)
-                )
-                or queued.get("isMeta")
-                or queued.get("promptRewritten")
-            ):
-                return model, title, custom_title, context
-            c = queued.get("prompt")
-            prompt_id = queued.get("source_uuid") or entry_id
-        else:
-            c = (o.get("message") or {}).get("content")
-        txt = ""
-        attachments = 0
-        if isinstance(c, str):
-            txt = clean_user_text(c)
-        elif isinstance(c, list):
-            attachments = sum(
-                1
-                for b in c
-                if isinstance(b, dict) and b.get("type") in ("image", "document")
-            )
-            for b in c:
-                if (
-                    t == "user"
-                    and isinstance(b, dict)
-                    and b.get("type") == "tool_result"
-                ):
-                    item = state.get_pending(b.get("tool_use_id"), remove=True)
-                    status = {
-                        "interrupted": "interrupted",
-                        "user-rejected": "rejected",
-                    }.get(o.get("toolDenialKind"))
-                    attach_result(
-                        item,
-                        b.get("content"),
-                        status or ("failed" if b.get("is_error") else "returned"),
-                    )
-            parts = [
-                b.get("text", "")
-                for b in c
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            txt = clean_user_text("\n".join(parts))
-        if txt or attachments:
-            if not attachments and txt in (
-                "[Request interrupted by user]",
-                "[Request interrupted by user for tool use]",
-            ):
-                cur = state.ensure_cur(model, o.get("timestamp"), entry_id)
-                notice(cur, "Turn interrupted")
-                return model, title, custom_title, context
-            txt = claude_input(txt)
-            if not txt and not attachments:
-                return model, title, custom_title, context
-            row_id = None
-            if isinstance(prompt_id, str) and prompt_id:
-                if prompt_id in seen_prompts:
-                    return model, title, custom_title, context
-                seen_prompts.add(prompt_id)
-                row_id = "u-" + prompt_id
-            state.add_user(
-                txt,
-                attachments=attachments,
-                timestamp=o.get("timestamp"),
-                explicit_id=row_id,
-            )
+        claude_user(o, state, model, seen_prompts)
     elif t == "assistant":
-        msg = o.get("message") or {}
+        msg = as_dict(o.get("message"))
         if msg.get("model") and msg["model"] != "<synthetic>":
             model = msg["model"]
         cur = state.ensure_cur(model, o.get("timestamp"), entry_id)
-        c = msg.get("content")
-        if isinstance(c, list):
-            for b in c:
-                if not isinstance(b, dict):
-                    continue
-                bt = b.get("type")
-                if bt == "thinking":
-                    th = (b.get("thinking") or "").strip()
-                    if th:
-                        cur["raw_blocks"].append(
-                            {
-                                "kind": "activity",
-                                "item": {
-                                    "kind": "thinking",
-                                    "title": "Thought",
-                                    "detail": th[:1200],
-                                },
-                            }
-                        )
-                elif bt == "tool_use":
-                    record_call(
-                        cur,
-                        state.pending,
-                        b.get("id"),
-                        b.get("name", "tool"),
-                        b.get("input"),
-                    )
-                elif bt == "text":
-                    txt = (b.get("text") or "").strip()
-                    if txt:
-                        if o.get("isApiErrorMessage"):
-                            notice(cur, "Provider error", txt, failed=True)
-                        else:
-                            cur["raw_blocks"].append({"kind": "markdown", "text": txt})
+        for block in object_rows(msg.get("content")):
+            if block.get("type") == "tool_use":
+                record_call(
+                    cur,
+                    state.pending,
+                    block.get("id"),
+                    block.get("name", "tool"),
+                    block.get("input"),
+                )
+            else:
+                append_prose(cur, block, api_error=o.get("isApiErrorMessage"))
     return model, title, custom_title, context
 
 
 def run_claude():
-    config = profile_setting("CLAUDE_CONFIG_DIR") or os.path.join(
-        profile_home(), ".claude"
-    )
-    base = os.path.join(config, "projects")
+    config = profile_setting("CLAUDE_CONFIG_DIR") or join(profile_home(), ".claude")
+    base = join(config, "projects")
     session_id = SEL_ID
     if PID and not session_id:
-        try:
-            with open(os.path.join(config, "sessions", f"{PID}.json")) as f:
+        with suppress(OSError, ValueError):
+            with open(join(config, "sessions", f"{PID}.json")) as f:
                 owner = json.load(f)
             if str(owner.get("pid")) == str(PID):
                 session_id = owner.get("sessionId")
-        except (OSError, ValueError):
-            pass
 
     def claude_id(p):
-        return os.path.splitext(os.path.basename(p))[0].lower()
+        return splitext(basename(p))[0].lower()
 
     path = None
     cands = None
-    pdir = os.path.join(base, re.sub(r"[^A-Za-z0-9]", "-", CWD)) if CWD else None
+    pdir = join(base, re.sub(r"[^A-Za-z0-9]", "-", CWD)) if CWD else None
     if (
         PID
         and not SEL_ID
         and not RESET_AT
         and session_id
         and PREV_PATH
-        and os.path.isfile(PREV_PATH)
+        and isfile(PREV_PATH)
     ):
         if claude_id(PREV_PATH) == session_id.lower() and (
-            not pdir or os.path.dirname(PREV_PATH) == pdir
+            not pdir or dirname(PREV_PATH) == pdir
         ):
             path = PREV_PATH
 
@@ -3241,26 +3252,22 @@ def run_claude():
         paths = []
         if pdir:
             if os.path.isdir(pdir):
-                paths = glob.glob(os.path.join(pdir, "*.jsonl"))
+                paths = glob.glob(join(pdir, "*.jsonl"))
         else:
-            paths = glob.glob(os.path.join(base, "*/*.jsonl"))
+            paths = glob.glob(join(base, "*/*.jsonl"))
         if LAUNCH_ID and not RESET_AT:
             paths = list(
-                set(paths).union(
-                    glob.glob(os.path.join(base, "*", LAUNCH_ID + ".jsonl"))
-                )
+                set(paths).union(glob.glob(join(base, "*", LAUNCH_ID + ".jsonl")))
             )
-        paths = paths_after_reset(
-            paths, lambda p: os.path.splitext(os.path.basename(p))[0]
-        )
-        paths.sort(key=os.path.getmtime, reverse=True)
+        paths = paths_after_reset(paths, lambda p: splitext(basename(p))[0])
+        paths.sort(key=getmtime, reverse=True)
         if not paths:
-            return {"ok": False, "noSession": True, "error": "no claude sessions"}
+            return no_session("no claude sessions")
         cands = [
             {
-                "id": os.path.splitext(os.path.basename(p))[0],
-                "title": os.path.splitext(os.path.basename(p))[0][:12],
-                "updated": int(os.path.getmtime(p)),
+                "id": splitext(basename(p))[0],
+                "title": splitext(basename(p))[0][:12],
+                "updated": int(getmtime(p)),
             }
             for p in paths[:8]
         ]
@@ -3270,129 +3277,66 @@ def run_claude():
             else launch_match(paths, claude_id, require_match=len(paths) > 1)
         )
     if not path or not os.path.exists(path):
-        return {"ok": False, "noSession": True, "error": "no active claude session"}
+        return no_session("no active claude session")
     st = os.stat(path)
     if is_fresh_stale(st.st_mtime, path):
-        return {"ok": False, "noSession": True, "error": "no active claude session"}
+        return no_session("no active claude session")
 
-    sid = os.path.splitext(os.path.basename(path))[0]
-    rev = f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
-    sdir = os.path.dirname(path)
-    if PREV_REV == rev:
-        return {
-            "ok": True,
-            "unchanged": True,
-            "rev": rev,
-            "sessionId": sid,
-            "sessionPath": path,
-            "sessionDir": sdir,
-        }
+    sid = splitext(basename(path))[0]
     if cands is None:
         cands = [{"id": sid, "title": sid[:12], "updated": int(st.st_mtime)}]
 
-    prev_ckpt, cpath = _load_ckpt("claude", path, st)
-    for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
-        try:
-            if use_ckpt:
-                state = TurnState(use_ckpt)
-                model = use_ckpt.get("model")
-                title = use_ckpt.get("title")
-                custom_title = use_ckpt.get("customTitle")
-                context = use_ckpt.get("context")
-                seen_entries = set(use_ckpt.get("seenEntries") or [])
-                seen_prompts = set(use_ckpt.get("seenPrompts") or [])
-                offset = use_ckpt["offset"]
-            else:
-                state = TurnState()
-                model = title = custom_title = context = None
-                seen_entries = set()
-                seen_prompts = set()
-                offset = 0
-            lines, new_offset, tail_hex = _read_complete_lines(path, offset)
-            for line in lines:
-                try:
-                    o = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(o, dict):
-                    model, title, custom_title, context = _claude_step(
-                        o,
-                        state,
-                        model,
-                        title,
-                        custom_title,
-                        context,
-                        seen_entries,
-                        seen_prompts,
-                    )
-            snap_state = (
-                state.snapshot_for_ckpt(freeze=True)
-                if (
-                    not OUTPUT_PAGE
-                    and not REQ.get("searchHistory")
-                    and new_offset < st.st_size
-                    and offset == 0
-                )
-                else None
+    def read(events, state, saved, model, context):
+        title, custom_title = saved.get("title"), saved.get("customTitle")
+        seen_entries = set(saved.get("seenEntries") or [])
+        seen_prompts = set(saved.get("seenPrompts") or [])
+        prompt = saved.get("humanPrompt")
+        for event in events:
+            # Claude also marks literal XML and skill invocations as human input.
+            # Only the local expansion identifies a command, sometimes on the next read.
+            if (
+                event.get("turnCompanion")
+                and event.get("isMeta")
+                and event.get("rowSource") == "local"
+                and not event.get("isSidechain")
+                and prompt
+                and event.get("promptId") == prompt
+                and state.turns
+            ):
+                row = state.turns[-1]
+                text = row.get("text", "")
+                if row["id"] == f"u-{event.get('parentUuid')}" and text.startswith(
+                    "<command-message>"
+                ):
+                    state.turns[-1] = dict(row, text=claude_input(text) or text)
+                    if (state.first_user or {}).get("id") == row["id"]:
+                        state.first_user = state.turns[-1]
+            if event.get("turnOrigin") == "human" and not event.get("isSidechain"):
+                prompt = event.get("promptId")
+            model, title, custom_title, context = _claude_step(
+                event,
+                state,
+                model,
+                title,
+                custom_title,
+                context,
+                seen_entries,
+                seen_prompts,
             )
-            if snap_state is not None:
-                with open(path, "rb") as f:
-                    f.seek(new_offset)
-                    try:
-                        o = json.loads(f.read().decode("utf-8", "replace"))
-                        if isinstance(o, dict):
-                            model, title, custom_title, context = _claude_step(
-                                o,
-                                state,
-                                model,
-                                title,
-                                custom_title,
-                                context,
-                                seen_entries,
-                                seen_prompts,
-                            )
-                    except Exception:
-                        pass
-            ckpt_meta = (
-                {
-                    "offset": new_offset,
-                    "tailHex": tail_hex,
-                    "model": model,
-                    "title": title,
-                    "customTitle": custom_title,
-                    "context": context,
-                    "seenEntries": list(seen_entries),
-                    "seenPrompts": list(seen_prompts),
-                }
-                if cpath
-                else None
-            )
-            page = _finish_page_and_ckpt(
-                state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state
-            )
-            resolved_title = (
-                custom_title
-                or title
-                or (state.first_user["text"][:64] if state.first_user else None)
-            )
-            res = {
-                "ok": True,
-                "unchanged": False,
-                "agent": "claude",
-                "sessionId": sid,
-                "sessionPath": path,
-                "sessionDir": sdir,
-                "title": resolved_title,
-                "model": model,
-                "context": context,
-                "rev": rev,
-                **page,
-            }
-            if not page.get("delta"):
-                res["candidates"] = cands
-            return res
-        except AbortIncremental:
-            continue
+        return (
+            model,
+            context,
+            custom_title or title or state.title(),
+            {
+                "title": title,
+                "customTitle": custom_title,
+                "seenEntries": list(seen_entries),
+                "seenPrompts": list(seen_prompts),
+                "humanPrompt": prompt,
+            },
+        )
+
+    return jsonl_history(sid, path, st, read, cands)
 
 
 PI_PROGRESS_ENV = {}
