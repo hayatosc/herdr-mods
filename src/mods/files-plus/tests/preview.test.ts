@@ -4,10 +4,85 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FETCH_SH, decodeBase64, fitSize, imageInfo, parseFetch, previewKind, svgInfo } from "../mods/files-plus/preview.ts";
+import { field } from "../../../shared/decode.ts";
+import { HEAD_BYTES, HEAD_SH, parseHead } from "../../../shared/text-head.ts";
+import {
+  APPEND_SH,
+  FETCH_SH,
+  decodeBase64,
+  fitSize,
+  imageInfo,
+  parseFetch,
+  readImage,
+  previewKind,
+  svgInfo,
+  previewChanged,
+  formatJsonPreview,
+} from "../mods/files-plus/preview.ts";
 import { inspectHint } from "../mods/files-plus/inspect.ts";
 const INSPECT_PY = readFileSync(new URL("../mods/files-plus/file_preview.py", import.meta.url), "utf8");
 import { languageFor } from "../mods/files-plus/languages.ts";
+
+await test("text previews stop before partial UTF-8 characters and preserve complete replacement characters", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "files-head-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "-日本語 'file.txt");
+  const read = (text: string) => {
+    writeFileSync(path, text);
+    const r = spawnSync("sh", ["-c", HEAD_SH, "head", path], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const head = parseHead(r.stdout);
+    assert.equal(head.size, Buffer.byteLength(text));
+    return head;
+  };
+  for (const character of ["a", "é", "語", "🌻"]) {
+    for (let bytes = 0; bytes < Buffer.byteLength(character); bytes++) {
+      const before = "a".repeat(HEAD_BYTES - 3 - bytes) + "�";
+      const head = read(before + character + " end");
+      assert.equal(head.bytes, HEAD_BYTES - bytes);
+      assert.ok(head.text === before);
+    }
+  }
+  for (const text of ["", "end\n\n", "語".repeat(10), "a".repeat(HEAD_BYTES - 4) + "🌻"]) {
+    assert.ok(read(text).text === text);
+  }
+  assert.throws(() => parseHead("512"), /preview header/);
+});
+
+await test("an open preview refreshes for a changed file, a replaced folder or a coalesced root event", () => {
+  const file = "/repo/src/app.ts";
+  assert.ok(previewChanged(file, ["/repo/other", file]));
+  assert.ok(previewChanged(file, ["/repo/src"]));
+  assert.ok(previewChanged(file, ["/repo/"]));
+  assert.ok(previewChanged("C:\\repo/src/app.ts", ["c:\\Repo\\src\\app.ts"]));
+  assert.ok(!previewChanged(file, ["/repo/src/app.ts.bak", "/repo/s", "/repo/src/App.ts"]));
+});
+
+await test("minified JSON with a trailing line ending is formatted, while multiline and incomplete text stay intact", () => {
+  for (const end of ["", "\n", "\r\n"]) assert.equal(formatJsonPreview('{"x":1}' + end), '{\n  "x": 1\n}');
+  for (const text of ['{"a":1}\n{"b":2}\n', '{\n"x":1\n}', '{"x":']) assert.equal(formatJsonPreview(text), text);
+});
+
+await test("the JSON preview preserves number literals, duplicate names, field order and string escapes", () => {
+  const line = '{"9":9007199254740993,"2":[1e+120,-0,{},[]],"2":"\\u0041 \\"x\\" {},:[]\\\\"}';
+  assert.equal(
+    formatJsonPreview(line),
+    [
+      "{",
+      '  "9": 9007199254740993,',
+      '  "2": [',
+      "    1e+120,",
+      "    -0,",
+      "    {},",
+      "    []",
+      "  ],",
+      '  "2": "\\u0041 \\"x\\" {},:[]\\\\"',
+      "}",
+    ].join("\n"),
+  );
+  const nested = "[".repeat(2000) + "]".repeat(2000);
+  assert.equal(formatJsonPreview(nested), nested);
+});
 
 const FIXTURES = String.raw`
 import gzip, io, json, sqlite3, struct, sys, tarfile, wave, zipfile, zlib
@@ -42,6 +117,8 @@ with gzip.open(f"{d}/notes.txt.gz", "wb") as f:
 con = sqlite3.connect(f"{d}/app.db")
 con.execute("create table users (id integer primary key, name text, avatar blob)")
 con.execute("insert into users (name, avatar) values ('ann', x'0102')")
+con.execute("create view orphan as select * from deleted")
+con.execute("create view visible as select name from users")
 con.commit(); con.close()
 json.dump({"metadata": {"language_info": {"name": "python"}}, "cells": [
     {"cell_type": "markdown", "source": ["# Notebook\n"]},
@@ -56,6 +133,10 @@ head = (b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
 stream = b"4 0 obj << /Length " + str(len(packed)).encode() + b" /Filter /FlateDecode >>\nstream\n" + packed + b"\nendstream\nendobj\n"
 tail = b"5 0 obj << /Title (My Paper) >> endobj\ntrailer << /Root 1 0 R /Info 5 0 R >>\n%%EOF\n"
 open(f"{d}/doc.pdf", "wb").write(head + stream + tail)
+bitmap = zlib.compress(b"BT (pixels should never be shown) Tj ET")
+image = b"5 0 obj << /Subtype /Image /Filter /FlateDecode /DecodeParms << /Columns 2 >> >>\nstream\n"+bitmap+b"\nendstream\nendobj\n"
+more = b"6 0 obj << /Length 30 >>\nstream\nBT (Room \\8\\9\\061) Tj ET\nendstream\nendobj\n"
+open(f"{d}/scan.pdf", "wb").write(head + image + stream + more + tail)
 name_records = [(3, 1, 0x409, 1, "Test Sans"), (3, 1, 0x409, 2, "Bold")]
 strings = b"".join(s.encode("utf-16-be") for *_, s in name_records)
 recs, off = b"", 0
@@ -70,6 +151,8 @@ for tag, data in tables:
 open(f"{d}/font.ttf", "wb").write(struct.pack(">IHHHH", 0x00010000, len(tables), 0, 0, 0) + dirs + body)
 with wave.open(f"{d}/tone.wav", "wb") as w:
     w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 800)
+with wave.open(f"{d}/stereo.wav", "wb") as w:
+    w.setnchannels(2); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b"\0\0\0\0" * 4410)
 open(f"{d}/program.bin", "wb").write(b"\x7fELF" + bytes(range(60)))
 `;
 
@@ -112,6 +195,9 @@ await describe("preview fixtures", () => {
     const db = inspect("app.db", "sqlite").markdown;
     assert.match(db, /## users/);
     assert.match(db, /\| 1 \| ann \| <2 bytes> \|/);
+    assert.match(db, /1 table, 2 views/);
+    assert.match(db, /## orphan \(view\)[\s\S]*Cannot read rows: no such table[\s\S]*## visible \(view\)[\s\S]*\| ann \|/);
+    assert.doesNotMatch(db, /Binary file/);
     const nb = inspect("nb.ipynb", "notebook").markdown;
     assert.match(nb, /# Notebook/);
     assert.match(nb, /```python\nprint\('x'\)\n```\n\n```\nx\n```/);
@@ -132,9 +218,55 @@ await describe("preview fixtures", () => {
     assert.match(bin, /00000000  7f 45 4c 46/);
   });
 
+  void test("PDF text excludes image pixels and decodes only octal digits as octal escapes", () => {
+    const doc = inspect("scan.pdf", "pdf");
+    assert.match(doc.markdown, /Hello PDF\nSec ond\nRoom 891/);
+    assert.doesNotMatch(doc.markdown, /pixels|Cannot read|Binary file/);
+  });
+
+  void test("large document and video thumbnails leave room for the remote exec envelope", () => {
+    const fakeRenderer = String.raw`
+import json, os, re, shutil, subprocess, sys, types
+tool = os.environ["QA_RENDERER"]
+shutil.which = lambda exe: exe if exe == tool or (exe == "ffprobe" and tool == "ffmpeg") else None
+def draw(args, **kwargs):
+    if args[0] == "ffprobe":
+        result = json.dumps({"streams":[{"codec_type":"video","codec_name":"png","width":1080,"height":2400}]}).encode()
+    elif args[0] == "ffmpeg":
+        scale = args[args.index("-vf")+1]
+        result = b"v" * (1080*2400*3 if "ih" not in scale else 1080*720*3)
+    else:
+        mupdf = args[0]=="mutool"
+        size = int(args[args.index("-w" if mupdf else "-scale-to")+1])
+        height = int(args[args.index("-h")+1]) if mupdf and "-h" in args else size*3 if mupdf else size
+        output = args[args.index("-o")+1] if mupdf else args[-1]+".png"
+        with open(output,"wb") as f:
+            f.write(b"p"*(size*height*3))
+        result=b""
+    return types.SimpleNamespace(returncode=0,stdout=result)
+subprocess.run=draw
+`;
+    for (const renderer of ["pdftoppm", "mutool", "ffmpeg"]) {
+      const r = spawnSync(
+        "python3",
+        ["-I", "-B", "-X", "utf8", "-c", fakeRenderer + INSPECT_PY, join(dir, "doc.pdf"), renderer === "ffmpeg" ? "media" : "pdf"],
+        {
+          env: { ...process.env, QA_RENDERER: renderer },
+          encoding: "utf8",
+          maxBuffer: 32 * 1024 * 1024,
+        },
+      );
+      assert.equal(r.status, 0, r.stderr);
+      const encoded = field(JSON.parse(r.stdout), "image", "base64");
+      assert.ok(typeof encoded === "string" && encoded.length > 0, renderer);
+      assert.ok(Buffer.from(r.stdout).toString("base64").length + 1024 < 8 * 1024 * 1024, renderer);
+    }
+  });
+
   void test("media shows streams through ffprobe, or says how to get them", () => {
     const media = inspect("tone.wav", "media").markdown;
-    assert.match(media, /WAV|Install ffmpeg/);
+    assert.match(media, /WAV[\s\S]*8000 Hz, 1 channel\b|Install ffmpeg/);
+    assert.match(inspect("stereo.wav", "media").markdown, /44100 Hz, 2 channels\b|Install ffmpeg/);
   });
 
   void test("images cross exec as base64 with a stamp, and their headers give size and format", () => {
@@ -164,6 +296,62 @@ await describe("preview fixtures", () => {
       height: 12,
     });
     assert.equal(imageInfo(Uint8Array.from([1, 2, 3])), null);
+  });
+
+  void test("a large image arrives intact in pieces below the exec limit", async () => {
+    const path = join(dir, "large image.svg");
+    const bytes = Buffer.alloc(7 * 1024 * 1024 + 1);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+    writeFileSync(path, bytes);
+    const pieces = [];
+    for (let i = 0; i < 2; i++) {
+      const r = spawnSync("sh", ["-c", FETCH_SH, "fetch", path, String(i)], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+      assert.equal(r.status, 0, r.stderr);
+      pieces.push({ code: r.status, stdout: r.stdout, stderr: r.stderr });
+    }
+    const [first, second] = pieces;
+    assert.ok(first && second);
+    const live = () => true;
+    const image = await readImage(async (i) => (i === 0 ? first : second), live);
+    assert.ok(image);
+    assert.equal(bytes.compare(image.bytes), 0);
+    await assert.rejects(
+      readImage(async () => ({ ...first, stdout: first.stdout.slice(0, 4096) }), live),
+      /Incomplete/,
+    );
+    await assert.rejects(
+      readImage(async (i) => (i === 0 ? first : { ...second, stdout: "new-" + second.stdout }), live),
+      /changed/,
+    );
+    let current = true;
+    assert.equal(
+      await readImage(
+        async (i) => {
+          assert.equal(i, 0);
+          current = false;
+          return first;
+        },
+        () => current,
+      ),
+      null,
+    );
+    writeFileSync(path, Buffer.alloc(16 * 1024 * 1024 + 1));
+    const over = spawnSync("sh", ["-c", FETCH_SH, "fetch", path, "0"], { encoding: "utf8" });
+    assert.equal(over.status, 4);
+    assert.equal(parseFetch(over.stdout).base64, "");
+    await assert.rejects(
+      readImage(async () => ({ code: 4, stdout: over.stdout, stderr: over.stderr }), live),
+      /16 MiB preview limit/,
+    );
+  });
+
+  void test("the local image cache joins binary parts without interpreting the path", () => {
+    const file = join(dir, "cache '& $.png");
+    writeFileSync(file, Buffer.from([0, 255, 13]));
+    writeFileSync(file + ".part", Buffer.from([10, 128, 0]));
+    const r = spawnSync("sh", ["-c", APPEND_SH, "append", file], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(readFileSync(file), Buffer.from([0, 255, 13, 10, 128, 0]));
   });
 });
 await test("base64 decoding ignores line breaks and padding", () => {

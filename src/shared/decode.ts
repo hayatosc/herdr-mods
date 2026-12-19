@@ -1,5 +1,14 @@
 export type Fields = Record<string, unknown>;
 
+export function parseResponse(raw: string, source: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new Error(`Invalid or incomplete ${source} response.`, { cause: error });
+  }
+}
+
 export function isRecord(value: unknown): value is Fields {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }

@@ -93,12 +93,17 @@ def run(argv, timeout=20):
         return None
 
 
-def png(data):
-    return (
-        {"base64": base64.b64encode(data).decode("ascii"), "ext": "png"}
-        if data
-        else None
-    )
+def thumbnail(render, edge, markdown):
+    # Remote exec base64-encodes the entire JSON response inside an 8 MiB envelope.
+    available = 6 * 1024 * 1024 - 4096 - len(json.dumps(markdown[:LIMIT]))
+    capacity = available // 4 * 3
+    for size in (edge, int((capacity // 4) ** 0.5)):
+        data = render(size)
+        if not data:
+            return None
+        if len(data) <= capacity:
+            return {"base64": base64.b64encode(data).decode("ascii"), "ext": "png"}
+    return None
 
 
 SIGNATURES = [
@@ -154,8 +159,6 @@ def hexdump(label, data, size):
         label, human(size), fence("\n".join(rows)), more
     )
 
-
-# Archives and documents inside a ZIP container.
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -349,9 +352,6 @@ def compressed(kind):
     )
 
 
-# Databases, notebooks and tables.
-
-
 def database():
     con = sqlite3.connect(
         "file:" + quote(os.path.abspath(path)) + "?mode=ro", uri=True, timeout=1
@@ -359,16 +359,25 @@ def database():
     objects = con.execute(
         "select type, name, sql from sqlite_master where type in ('table', 'view') and name not like 'sqlite_%' order by type, name"
     ).fetchall()
-    out = [f"**SQLite database** · {len(objects)} tables and views"]
+    tables = sum(kind == "table" for kind, _, _ in objects)
+    views = len(objects) - tables
+    out = [
+        f"**SQLite database** · {tables} table{'s' if tables != 1 else ''}, {views} view{'s' if views != 1 else ''}"
+    ]
     for kind, name, sql in objects[:30]:
-        cur = con.execute('select * from "{}" limit 10'.format(name.replace('"', '""')))
-        header = [d[0] for d in cur.description]
+        try:
+            cur = con.execute(
+                'select * from "{}" limit 10'.format(name.replace('"', '""'))
+            )
+            rows = table([d[0] for d in cur.description], cur.fetchall())
+        except sqlite3.Error as error:
+            rows = f"_Cannot read rows: {cell(error)}_"
         out.append(
             "## {}{}\n\n{}\n\n{}".format(
                 name,
                 " (view)" if kind == "view" else "",
                 fence(sql or "", "sql"),
-                table(header, cur.fetchall()),
+                rows,
             )
         )
     if len(objects) > 30:
@@ -438,8 +447,6 @@ def delimited(tsv):
     )
 
 
-# PDF: the first page through poppler or mupdf when installed, and text from simple fonts.
-
 PDF_TOKEN = re.compile(
     rb"\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>|-?\d*\.?\d+|T[dDj*J]|'|\"|\[|\]"
 )
@@ -455,7 +462,7 @@ def pdf_string(tok):
             rb"\\([0-7]{1,3}|[\s\S])",
             lambda m: (
                 bytes([int(m.group(1), 8) & 255])
-                if m.group(1)[:1].isdigit()
+                if m.group(1)[:1] in b"01234567"
                 else ESCAPES.get(
                     m.group(1), b"" if m.group(1) in b"\r\n" else m.group(1)
                 )
@@ -471,19 +478,29 @@ def pdf_string(tok):
 
 def pdf_text(data):
     out, total = [], 0
-    for m in re.finditer(rb"stream\r?\n", data):
+    cursor, remaining = 0, 32 * 1024 * 1024
+    stream = re.compile(rb"\bstream\r?\n")
+    while remaining > 0:
+        m = stream.search(data, cursor)
+        if not m:
+            break
         end = data.find(b"endstream", m.end())
         if end < 0:
             break
-        head = data[data.rfind(b"<<", 0, m.start()) : m.start()]
+        obj = data.rfind(b"obj", cursor, m.start())
+        head = data[obj + 3 if obj >= 0 else cursor : m.start()]
+        cursor = end + len(b"endstream")
+        if re.search(rb"/Subtype\s*/Image\b", head):
+            continue
         raw = data[m.end() : end]
         if b"/FlateDecode" in head:
             try:
-                raw = zlib.decompressobj().decompress(raw)
+                raw = zlib.decompressobj().decompress(raw, remaining)
             except zlib.error:
                 continue
         elif b"/Filter" in head:
             continue
+        remaining -= len(raw)
         for block in re.finditer(rb"BT([\s\S]*?)ET", raw):
             line, pending = [], []
             for tok in PDF_TOKEN.findall(block.group(1)):
@@ -515,64 +532,70 @@ def pdf():
         data = f.read(32 * 1024 * 1024)
     pages = len(re.findall(rb"/Type\s*/Page(?![A-Za-z])", data))
     title = re.search(rb"/Title\s*(\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>)", data)
-    image = None
-    tmp = tempfile.mkdtemp()
-    try:
-        poppler, mupdf = which("pdftoppm"), which("mutool")
-        if poppler:
-            run(
-                [
-                    poppler,
-                    "-png",
-                    "-f",
-                    "1",
-                    "-l",
-                    "1",
-                    "-scale-to",
-                    "1400",
-                    "-singlefile",
-                    path,
-                    os.path.join(tmp, "page"),
-                ]
-            )
-        elif mupdf:
-            run(
-                [
-                    mupdf,
-                    "draw",
-                    "-q",
-                    "-w",
-                    "1400",
-                    "-o",
-                    os.path.join(tmp, "page.png"),
-                    path,
-                    "1",
-                ]
-            )
-        if os.path.exists(os.path.join(tmp, "page.png")):
-            with open(os.path.join(tmp, "page.png"), "rb") as f:
-                image = png(f.read())
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    poppler, mupdf = which("pdftoppm"), which("mutool")
+
+    def render(size):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "page")
+            if poppler:
+                result = run(
+                    [
+                        poppler,
+                        "-png",
+                        "-f",
+                        "1",
+                        "-l",
+                        "1",
+                        "-scale-to",
+                        str(size),
+                        "-singlefile",
+                        path,
+                        page,
+                    ]
+                )
+            else:
+                result = run(
+                    [
+                        mupdf,
+                        "draw",
+                        "-q",
+                        "-w",
+                        str(size),
+                        "-h",
+                        str(size),
+                        "-o",
+                        page + ".png",
+                        path,
+                        "1",
+                    ]
+                )
+            if result is not None and os.path.exists(page + ".png"):
+                with open(page + ".png", "rb") as f:
+                    return f.read()
+        return None
+
     out = [
         f"**PDF** · {pages} page{'' if pages == 1 else 's'} · {human(os.path.getsize(path))}"
     ]
     if title:
         out[0] += " · " + cell(pdf_string(title.group(1)))
-    if not image:
-        out.append(
-            "_Install poppler-utils (pdftoppm) or mupdf (mutool) on this machine to see the first page._"
-        )
     text = pdf_text(data)
     out.append(
         fence(text)
         if text
         else "_No extractable text (scanned pages or embedded font encodings)._"
     )
+    image = None
+    if poppler or mupdf:
+        image = thumbnail(render, 1400, "\n\n".join(out))
+        if not image:
+            out.insert(1, "_Could not render the first page._")
+    else:
+        out.insert(
+            1,
+            "_Install poppler-utils (pdftoppm) or mupdf (mutool) on this machine to see the first page._",
+        )
     emit("\n\n".join(out), image)
-
-
-# Audio and video through ffprobe/ffmpeg when installed.
 
 
 def media():
@@ -618,15 +641,15 @@ def media():
             if s.get("disposition", {}).get("attached_pic"):
                 detail += " cover art"
         elif kind == "audio":
-            detail = "{} Hz, {} channels".format(
-                s.get("sample_rate"), s.get("channels")
-            )
+            channels = s.get("channels")
+            detail = f"{s.get('sample_rate')} Hz, {channels} channel{'' if channels == 1 else 's'}"
         else:
             detail = ""
         lines.append(
             "- {}: {} {}".format(kind or "stream", s.get("codec_name", ""), detail)
         )
     image = None
+    markdown = "\n".join(lines)
     video = [s for s in streams if s.get("codec_type") == "video"]
     if ffmpeg and video:
         seek = (
@@ -634,8 +657,9 @@ def media():
             if video[0].get("disposition", {}).get("attached_pic") or not duration
             else ["-ss", f"{min(1.0, duration / 2):.2f}"]
         )
-        image = png(
-            run(
+
+        def render(size):
+            return run(
                 [ffmpeg, "-v", "error"]
                 + seek
                 + [
@@ -644,7 +668,9 @@ def media():
                     "-frames:v",
                     "1",
                     "-vf",
-                    "scale='min(1280,iw)':-2",
+                    f"scale='min({size},iw)':'min({size},ih)':force_original_aspect_ratio=decrease",
+                    "-pix_fmt",
+                    "rgb24",
                     "-f",
                     "image2pipe",
                     "-c:v",
@@ -652,11 +678,9 @@ def media():
                     "-",
                 ]
             )
-        )
-    emit("\n".join(lines), image)
 
-
-# Fonts: names and glyph count from the sfnt tables.
+        image = thumbnail(render, 1280, markdown)
+    emit(markdown, image)
 
 
 def sfnt(data, base=0):

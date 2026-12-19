@@ -1,22 +1,45 @@
 // Reading files for previews on the machine that holds them (this computer, WSL or a remote machine).
 import { exec, settings, window } from "herdr";
-import { FETCH_SH, fetchPowerShell, hashKey, parseFetch } from "./preview.ts";
+import * as fs from "fs/promises";
+import { parseResponse } from "../../../../shared/decode.ts";
+import { HEAD_SH, parseHead } from "../../../../shared/text-head.ts";
+import { APPEND_SH, appendPowerShell, FETCH_SH, fetchPowerShell, hashKey, readImage } from "./preview.ts";
 import INSPECT_PY from "./file_preview.py";
 import { BAT_ARGS, BAT_SH } from "./bat.ts";
 
 type Machine = string | null;
 const nativeWindows = (on: Machine) => !on && window()?.platform === "windows" && !settings()?.wsl;
 
-/** The file's bytes as base64 with a change stamp, or `{ tooLarge, size }`. */
-export async function fetchImage(path: string, on: Machine) {
-  const r = nativeWindows(on)
-    ? await exec("powershell", ["-NoProfile", "-Command", fetchPowerShell(path)], { on, timeout: 30000 })
-    : await exec("sh", ["-c", FETCH_SH, "fetch", path], { on, timeout: 30000 });
-  if (r.code === 3) throw new Error("This file is no longer available");
-  const fetched = parseFetch(r.stdout);
-  if (r.code === 4) return { tooLarge: true, size: fetched.size };
-  if (r.code !== 0) throw new Error((r.stderr || "Cannot read this file").trim());
-  return fetched;
+export function fetchImage(path: string, on: Machine, live: () => boolean) {
+  const windows = nativeWindows(on);
+  return readImage(
+    (index) =>
+      windows
+        ? exec("powershell", ["-NoProfile", "-Command", fetchPowerShell(path, index)], { on })
+        : exec("sh", ["-c", FETCH_SH, "fetch", path, String(index)], { on }),
+    live,
+  );
+}
+
+// Each fs.writeFile accepts up to 8 MiB. The cache belongs to the desktop even for remote previews.
+const WRITE_LIMIT = 8 * 1024 * 1024;
+export async function writeImage(file: string, bytes: Uint8Array) {
+  await fs.writeFile(file, bytes.subarray(0, WRITE_LIMIT));
+  if (bytes.length <= WRITE_LIMIT) return;
+  const part = file + ".part";
+  try {
+    // The host reads from the start of the backing buffer even when a view has a byte offset.
+    await fs.writeFile(part, bytes.slice(WRITE_LIMIT));
+    const r = nativeWindows(null)
+      ? await exec("powershell", ["-NoProfile", "-Command", appendPowerShell(file)])
+      : await exec("sh", ["-c", APPEND_SH, "append", file]);
+    if (r.code !== 0) throw new Error((r.stderr || "Cannot save image preview").trim());
+  } catch (e) {
+    await fs.unlink(file).catch(() => {});
+    throw e;
+  } finally {
+    await fs.unlink(part).catch(() => {});
+  }
 }
 
 /** bat's colored output for the first `bytes` of a file, or null without bat. */
@@ -29,13 +52,11 @@ export async function highlightFile(path: string, on: Machine, bytes: number) {
   return r?.code === 0 ? r.stdout : null;
 }
 
-/** The first `bytes` of a file readTextFile refused (over 1 MiB): `{ text, size }`, or null. */
-export async function readHead(path: string, on: Machine, bytes: number) {
+export async function readHead(path: string, on: Machine) {
   if (nativeWindows(on)) return null;
-  const r = await exec("sh", ["-c", 'wc -c < "$1" && head -c "$2" -- "$1"', "head", path, String(bytes)], { on, timeout: 15000 });
+  const r = await exec("sh", ["-c", HEAD_SH, "head", path], { on, timeout: 15000 });
   if (r.code !== 0) return null;
-  const newline = r.stdout.indexOf("\n");
-  return { size: Number(r.stdout.slice(0, newline).trim()), text: r.stdout.slice(newline + 1) };
+  return parseHead(r.stdout);
 }
 
 // Herdr wraps another command around argv when it launches WSL, so a long
@@ -101,7 +122,7 @@ export async function inspectFile(path: string, hint: string, on: Machine) {
     if (r.code === 127) throw new Error(`Python 3 is needed on ${on ?? "this computer"} for this preview`);
   }
   if (r.code !== 0) throw new Error((r.stderr || "Cannot preview this file").trim().split("\n").pop());
-  const result: unknown = JSON.parse(r.stdout);
+  const result = parseResponse(r.stdout, "preview");
   if (!result || typeof result !== "object" || !("markdown" in result) || typeof result.markdown !== "string")
     throw new Error("Invalid preview response");
   const image = "image" in result ? result.image : null;

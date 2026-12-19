@@ -28,8 +28,8 @@ import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 import { languageFor, wantsBat } from "./languages.ts";
 import { longestLine, parseAnsi } from "./bat.ts";
-import { decodeBase64, extensionOf, fitSize, formatBytes, hashKey, imageInfo, previewKind, svgInfo } from "./preview.ts";
-import { fetchImage, highlightFile, inspectFile, readHead } from "./remote.ts";
+import { decodeBase64, extensionOf, fitSize, formatBytes, hashKey, previewImageInfo, previewKind, formatJsonPreview } from "./preview.ts";
+import { fetchImage, highlightFile, inspectFile, readHead, writeImage } from "./remote.ts";
 
 // Optional handoff to the Agent Chat mod, which owns these keys (agent-chat chat/files.js).
 const CHAT_KEY = "agent-chat.chat";
@@ -336,16 +336,16 @@ export default class Files extends View {
     if (file) fs.unlink(file).catch(() => {});
   }
 
-  /** Writes image bytes under the app home and returns what image() and the layout need. */
   async cacheImage(bytes: Uint8Array, ext: string, key: string, vector: boolean) {
+    const info = previewImageInfo(bytes, vector);
     const dir = `${appHome()}/${CACHE}`;
     const name = `${Date.now()}-${this.instance}-${hashKey(key)}.${ext}`;
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(`${dir}/${name}`, bytes);
+    await writeImage(`${dir}/${name}`, bytes);
     return {
       src: `${CACHE}/${name}`,
       file: `${dir}/${name}`,
-      info: vector ? svgInfo(bytes) : imageInfo(bytes),
+      info,
       bytes: bytes.length,
       vector,
     };
@@ -386,10 +386,10 @@ export default class Files extends View {
       text = await readTextFile(abs, { on });
     } catch {
       // readTextFile reads UTF-8 up to 1 MiB; show the start of anything larger.
-      const head = await readHead(abs, on, HEAD_BYTES);
+      const head = await readHead(abs, on);
       if (!head) throw new Error("Cannot preview this file (too large or unreadable)");
       text = head.text;
-      truncated = head.size > HEAD_BYTES;
+      truncated = head.size > head.bytes;
     }
     if (!live()) return;
     if (text === null) throw new Error("This file is no longer available");
@@ -397,14 +397,8 @@ export default class Files extends View {
       Object.assign(preview, { kind: "rich", hint: "auto", source: false });
       return this.loadRich(preview, abs, on, live);
     }
-    if (languageFor(preview.path) === "json" && text.length < 4000000 && !text.slice(0, 2000).includes("\n")) {
-      try {
-        text = JSON.stringify(JSON.parse(text), null, 2);
-      } catch {
-        /* Not one JSON document (JSON Lines, a fragment). */
-      }
-    }
-    preview.text = text.length > TEXT_LIMIT ? text.slice(0, TEXT_LIMIT) : text;
+    if (languageFor(preview.path) === "json") text = formatJsonPreview(text);
+    preview.text = text.length > TEXT_LIMIT ? text.slice(0, TEXT_LIMIT).replace(/[\uD800-\uDBFF]$/u, "") : text;
     preview.truncated = truncated || text.length > TEXT_LIMIT;
     await this.loadColors(preview, abs, on);
     if (!live()) return;
@@ -416,11 +410,14 @@ export default class Files extends View {
   }
 
   async loadImage(preview: Preview, abs: string, on: Machine, live: () => boolean) {
-    const fetched = await fetchImage(abs, on);
-    if (!live()) return;
-    if ("tooLarge" in fetched) throw new Error(`Image too large to preview (${formatBytes(fetched.size)})`);
-    const bytes = decodeBase64(fetched.base64);
-    const image = await this.cacheImage(bytes, extensionOf(preview.path), JSON.stringify([on, abs, fetched.stamp]), preview.kind === "svg");
+    const fetched = await fetchImage(abs, on, live);
+    if (!fetched || !live()) return;
+    const image = await this.cacheImage(
+      fetched.bytes,
+      extensionOf(preview.path),
+      JSON.stringify([on, abs, fetched.stamp]),
+      preview.kind === "svg",
+    );
     if (live()) preview.image = image;
     else fs.unlink(image.file).catch(() => {});
   }

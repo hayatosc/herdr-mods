@@ -1,3 +1,5 @@
+import { displayColumns } from "../../../../shared/text-columns.ts";
+
 // Highlighting by bat (https://github.com/sharkdp/bat), whose syntect build
 // adds the syntaxes Herdr's lacks (TypeScript, TSX, Vue, Svelte, TOML, ...).
 // Its `base16` theme writes the 16 terminal colors, so the output follows the
@@ -87,17 +89,12 @@ export function parseAnsi(output: string) {
   return { lines, colored };
 }
 
-const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}ᄀ-ᅟ⺀-꓏가-힣︐-︙︰-﹯！-｠￠-￦]/gu;
-
 /** The widest line in monospace columns, counting wide glyphs as two. */
 export function longestLine(lines: Run[][]): number {
   let longest = 0;
   for (const line of lines) {
     let columns = 0;
-    for (const [, text] of line) {
-      columns += text.length;
-      for (const glyph of text.match(wideGlyph) ?? []) if (glyph.length === 1) columns++;
-    }
+    for (const [, text] of line) columns += displayColumns(text);
     if (columns > longest) longest = columns;
   }
   return longest;
