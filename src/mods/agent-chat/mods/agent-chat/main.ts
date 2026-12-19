@@ -11,7 +11,15 @@ type Editor = ReturnType<typeof TextareaState.new>;
 type Answer = Scope & { address: string; editor: Editor };
 type Mention = NonNullable<ReturnType<typeof parseFileMention>>;
 type Suggestion = ReturnType<typeof matchingFiles>[number];
-type FileIndex = { paths: string[]; loading: boolean; expires?: number; query?: string; items?: Suggestion[] | null; error?: string };
+type FileIndex = {
+  paths: string[];
+  loading: boolean;
+  searching?: boolean;
+  expires?: number;
+  query?: string;
+  items?: Suggestion[] | null;
+  error?: string;
+};
 type OwnedReceipt = Receipt & { owner: ReturnType<Conversation["capture"]> | null };
 type OutputTarget = {
   addr: string;
@@ -121,6 +129,7 @@ import {
 import { ComposerState } from "./chat/composer-state.ts";
 import { terminalResetBaseline } from "./screen/terminal-parser.ts";
 import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.ts";
+import { nextFilePage } from "./agents/python-helper.ts";
 import { foregroundProgram } from "./agents/agent-detect.ts";
 import { icon, programIcon, actionButton, chatButton } from "./ui.ts";
 import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.ts";
@@ -1333,13 +1342,13 @@ export default class AgentChat extends View {
     return dismissed?.start === draft.start && dismissed.query === draft.query ? null : draft;
   }
 
-  fileIndexFor(target: Target, cx: Context): FileIndex {
+  fileIndexFor(target: Target, cx: Context, refresh: boolean): FileIndex {
     const cwd = target?.cwd;
     if (!cwd) return { paths: [], loading: false, error: "No project folder for this terminal" };
     const on = machineOf(target.address);
     const key = JSON.stringify([on, cwd]);
     let entry = this.fileIndexes.get(key);
-    if (entry?.loading || (entry && Date.now() < (entry.expires ?? 0)) || !cx || checking()) {
+    if (entry?.loading || (!refresh && entry && Date.now() < (entry.expires ?? 0)) || !cx || checking()) {
       return entry ?? { paths: [], loading: false };
     }
     for (const [otherKey, other] of this.fileIndexes) {
@@ -1351,9 +1360,11 @@ export default class AgentChat extends View {
     cx.timer.after(0, (cx) =>
       cx.spawn(async (cx) => {
         try {
-          entry.paths = await projectFiles(exec, cwd, on);
+          entry.paths = await projectFiles(exec, cwd, on, nextFilePage, () => cx.sleep(1));
           entry.items = null;
         } catch (err) {
+          entry.paths = [];
+          entry.items = null;
           entry.error = String(err instanceof Error ? err.message : err);
         } finally {
           entry.expires = Date.now() + (entry.error ? 15000 : 60000);
@@ -1365,14 +1376,35 @@ export default class AgentChat extends View {
     return entry;
   }
 
-  suggestions(target: Target, draft: Mention, cx: Context) {
-    const index = this.fileIndexFor(target, cx);
-    if (index.loading && !index.paths.length) return { items: [], loading: true };
-    if (index.query !== draft.query || !index.items) {
-      index.query = draft.query;
-      index.items = matchingFiles(index.paths, draft.query);
+  suggestions(target: Target, draft: Mention, cx: Context, refresh = false) {
+    const index = this.fileIndexFor(target, cx, refresh);
+    if (index.loading && !index.paths.length) return { index, items: [], loading: true };
+    const { query } = draft;
+    if (index.query !== query || !index.items) {
+      const paths = index.paths;
+      index.query = query;
+      const batch = 1024;
+      index.searching = paths.length > batch;
+      if (!index.searching) index.items = matchingFiles(paths, query);
+      else {
+        const pending: Suggestion[] = [];
+        index.items = pending;
+        cx.timer.after(0, (cx) =>
+          cx.spawn(async (cx) => {
+            let best = pending;
+            for (let i = 0; i < paths.length; i += batch) {
+              if (i) await cx.sleep(1);
+              if (index.items !== pending) return;
+              best = matchingFiles([...best.map((item) => item.name), ...paths.slice(i, i + batch)], query);
+            }
+            index.items = best;
+            index.searching = false;
+            cx.notify();
+          }),
+        );
+      }
     }
-    return { items: index.items ?? [], loading: index.loading, error: index.error };
+    return { index, items: index.items, loading: index.loading || index.searching, error: index.error };
   }
 
   composerControls() {

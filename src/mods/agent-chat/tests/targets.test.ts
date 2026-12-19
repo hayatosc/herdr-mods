@@ -563,6 +563,50 @@ await test("a slow file refresh keeps the last project matches available while r
     view.suggestions(target, draft, cx).items.map((i) => i.name),
     ["a-new"],
   );
+  assert.equal(timers.length, 0);
+  fixture.exec = async () => ({ code: 0, stdout: "? a-renamed\0" });
+  assert.equal(view.suggestions(target, draft, cx, true).loading, true);
+  assert.equal(view.suggestions(target, { ...draft, query: "a-r" }, cx).loading, true);
+  assert.equal(timers.length, 1);
+  required(timers.shift())(cx);
+  await finish;
+  assert.deepEqual(
+    view.suggestions(target, draft, cx).items.map((i) => i.name),
+    ["a-renamed"],
+  );
+  assert.equal(timers.length, 0);
+});
+
+await test("large file menus yield outside render and a late search cannot replace a newer query", async () => {
+  const paths = Array.from({ length: 23000 }, (_, i) => "dir/item" + i + ".md");
+  paths.push("exact.md", "second.md");
+  const view = Object.assign(new Chat(), { fileIndexes: new Map() });
+  const target = { address: "t1", cwd: "/repo" };
+  view.fileIndexes.set(JSON.stringify([null, "/repo"]), { paths, expires: Date.now() + 60000 });
+  const timers: Tick[] = [];
+  const tasks: Promise<void>[] = [];
+  let yielded = 0;
+  const cx = {
+    timer: { after: (_ms: number, fn: Tick) => timers.push(fn) },
+    spawn: (fn: Task) => tasks.push(Promise.resolve(fn(cx))),
+    sleep: async () => {
+      yielded++;
+    },
+    notify() {},
+  };
+  const get = (query: string) => view.suggestions(target, { prefix: "@", query }, cx);
+  assert.equal(get("exact").loading, true);
+  required(timers.shift())(cx);
+  assert.equal(get("second").loading, true);
+  required(timers.shift())(cx);
+  await Promise.all(tasks);
+  assert.ok(yielded > 0);
+  assert.equal(get("second").loading, false);
+  assert.deepEqual(
+    get("second").items.map((item) => item.name),
+    ["second.md"],
+  );
+  assert.equal(timers.length, 0);
 });
 
 await test("a terminal action verifies against Herdr's in-process record and rejects a write once its status, turn or process moved on", async () => {
