@@ -4,11 +4,227 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 import { pickerRowAvailable, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
+import { copilotCommandBox, copilotPermissionLines, requestControls } from "../mods/agent-chat/screen/terminal-request.ts";
+import { terminalEditor } from "../../../shared/terminal-editor.ts";
 
 // Reduced from Copilot CLI 1.0.117 with two models on a local test provider.
 const rule = "─".repeat(64);
 const ready = " ← open sidebar · Interactive · Manual Approval · / commands · ? help · tab next tab      QA Third";
 const parse = (screen: string, extra = {}) => parseTerminalOutput(screen, { agentKey: "copilot", status: "idle", ...extra }).meta;
+const compact = " Interactive · Manual Approval · / commands · tab next tab         demo-qa";
+const editor = (value: string, footer = compact) => [rule, "❯ " + value, rule, footer].join("\n");
+const timeline = " ← use sidebar · → close sidebar · ? sidebar help           QA Third";
+const sideFrame = (input = "", footer = timeline) => ["╻" + "▄".repeat(48), "┃" + input, "╹" + "▀".repeat(48), footer];
+
+await test("Copilot can report a fresh conversation before its command editor is ready", () => {
+  const top = [" ● Started a fresh session. Execution mode carried forward: Interactive.", "", " /repo     Run on: This computer"];
+  for (const status of [" ● Loading: 3 skills", " ◉ Loading: 1 skill"]) {
+    const meta = parse([...top, ...sideFrame("", status)].join("\n"));
+    assert.ok(meta.fresh);
+    assert.equal(meta.picker?.kind, "terminal-only");
+    assert.equal(meta.picker?.title, "Loading Copilot");
+  }
+  const done = parse([...top, ...sideFrame("", compact)].join("\n"));
+  assert.ok(done.fresh);
+  assert.equal(done.picker, null);
+});
+
+await test("Copilot keeps Vim input, shell and navigation separate when the mode label no longer fits", () => {
+  for (const color of [true, false]) {
+    for (const status of ["-- INSERT -- ·  qa-copilot", "-- INSERT -- · Intera qa-copilot", "-- INSERT -- qa-copilot"]) {
+      const frame = (row: string) =>
+        color
+          ? ["╻" + "▄".repeat(27), "┃" + row, "╹" + "▀".repeat(27)]
+          : ["─".repeat(28), row.startsWith("!") ? row : "❯" + row, "─".repeat(28)];
+      const raw = (row: string) => [...frame(row), " " + status].join("\n");
+      assert.equal(terminalEditor(raw("").split("\n"), "copilot")?.value, "");
+      assert.equal(parse(raw("")).picker, null);
+      const draft = raw(" QA-入力保持");
+      assert.equal(parse(draft).picker?.terminalInput, true);
+      assert.doesNotMatch(JSON.stringify(parse(draft)), /QA-入力保持/);
+      const normal = draft.replace("INSERT", "NORMAL");
+      assert.equal(parse(normal).picker?.title, "Vim normal mode");
+      assert.doesNotMatch(JSON.stringify(parse(normal)), /QA-入力保持/);
+      const shell = raw(color ? " Execute shell command" : "! Execute shell command");
+      assert.ok(terminalEditor(shell.split("\n"), "copilot")?.shell);
+      assert.match(parse(shell).picker?.notice ?? "", /Backspace/);
+    }
+  }
+});
+
+await test("Copilot distinguishes independent timeline timestamps from dates in a prompt and keeps the model with tabs hidden", () => {
+  const stamp = "Dec 17, 2026, 6:50:40 PM";
+  const timing = "6:50:40 PM (140ms)";
+  const missingTabs = ready.replace(" · tab next tab", "");
+  for (const framed of [true, false]) {
+    const prefix = framed ? "  ❯ " : " ❯ ";
+    const indent = " ".repeat(prefix.length);
+    const prompt = [prefix + "Report", indent + stamp, "", indent + "    " + timing, indent + "    18:00:20"];
+    const input = framed ? sideFrame("", missingTabs) : [rule, "❯", rule, missingTabs];
+    const width = required(input[0]).length;
+    for (const timed of [true, false]) {
+      const turn = timed ? [...prompt, stamp.padStart(width - (framed ? 4 : 2))] : prompt;
+      const body = framed ? [" ▄▄▄▄▄▄▄▄", ...turn, " ▀▀▀▀▀▀▀▀"] : [...turn, ""];
+      const grid = [...body, " Reply OK", "", timed ? timing.padStart(width - 2) : "", ...input, "  first", "  second", "  last"].join(
+        "\n",
+      );
+      const meta = parse(grid, { copilotStatusLine: true });
+      assert.deepEqual(meta.visibleTurn, { prompt: "Report\n" + stamp + "\n\n    " + timing + "\n    18:00:20", reply: "Reply OK" });
+      assert.equal(meta.activeModel, "QA Third");
+      assert.doesNotMatch(meta.rawClean, /first|second|last/);
+    }
+  }
+});
+
+await test("Copilot's submitted prompt and response identify its visible sidebar session without box or time labels", () => {
+  const question = "A new Japanese question 🌸";
+  const answer = "A response in this tab";
+  const grid = [
+    " Current   Sessions   Issues",
+    " ● Started a new session. Execution mode carried forward: Interactive.",
+    " ● MCP Servers reloaded: 0 servers connected",
+    " " + "▄".repeat(62),
+    "  ❯ " + question + "         11:24",
+    "    more lines",
+    "",
+    "    last line",
+    " " + "▀".repeat(62),
+    " " + answer,
+    "",
+    " /tmp/my repo [⎇ main%]",
+    "╻" + "▄".repeat(63),
+    "┃",
+    "╹" + "▀".repeat(63),
+    ready,
+  ].join("\n");
+  const { meta, messages } = parseTerminalOutput(grid, { agentKey: "copilot", status: "done" });
+  assert.deepEqual(
+    messages.map((m) => [m.role, m.role === "user" ? m.text : m.markdown]),
+    [
+      ["user", question + "\nmore lines\n\nlast line"],
+      ["assistant", answer],
+    ],
+  );
+  assert.ok(meta.fingerprint.includes(question));
+  assert.ok(meta.fingerprint.includes(answer));
+  assert.ok(!meta.fresh);
+});
+
+await test("Copilot identifies both halves of a short exchange but never uses shell output as the answer", () => {
+  const frame = (reply: string) => [" ▄▄▄▄▄▄▄▄▄", "  ❯ はい       11:56", " ▀▀▀▀▀▀▀▀▀", " " + reply, "", editor("")].join("\n");
+  assert.deepEqual(parse(frame("了解")).visibleTurn, { prompt: "はい", reply: "了解" });
+  assert.equal(parse(frame("$ Shell true No Content")).visibleTurn?.reply, undefined);
+  assert.equal(parse(frame("│ 了解")).visibleTurn?.reply, undefined);
+});
+
+await test("Copilot's scrollbar and local shell output leave the visible prompt and root reply identifiable", () => {
+  const question = "A prompt before a command";
+  const answer = "An answer before a command 🌸";
+  const rows = [
+    " " + "▄".repeat(61),
+    "  ❯ " + question + "       16:41",
+    " " + "▀".repeat(61),
+    " " + answer,
+    "",
+    " $ Shell printf hello-one 1 line",
+    " │ hello-one",
+    " ✗ Shell printf hello-two; false 1 line",
+    " │ hello-two",
+    " $ Shell true No Content",
+    "",
+  ];
+  const screen = [
+    ...rows.map((line) => line.padEnd(63) + "┃"),
+    " /tmp/my repo [⎇ main%]",
+    "╻" + "▄".repeat(63),
+    "┃",
+    "╹" + "▀".repeat(63),
+    ready,
+  ];
+  const { meta, messages } = parseTerminalOutput(screen.join("\n"), { agentKey: "copilot", status: "done" });
+  assert.equal(meta.conversationHint, question);
+  assert.ok(meta.fingerprint.includes(question));
+  assert.ok(meta.fingerprint.includes(answer));
+  assert.doesNotMatch(JSON.stringify(messages), /[▀▄┃]|16:41/);
+});
+
+await test("Copilot's monochrome scrollbar and pending approval stay out of the conversation fingerprint", () => {
+  const content = [
+    " ❯ A previous message        11:01",
+    "",
+    " First answer",
+    "",
+    " ❯ Which command?      11:02",
+    "",
+    " ! Write fixture · awaiting approval",
+  ];
+  const raw = [
+    ...content.map((row, i) => row.padEnd(63) + (i < 1 ? "┃" : "█")),
+    "",
+    "╭──────────────╮",
+    "│ Allow this?  │",
+    "│ ❯ 1. Yes     │",
+    "│   2. No      │",
+    "╰──────────────╯",
+  ].join("\n");
+  const { meta, messages } = parseTerminalOutput(raw, { agentKey: "copilot", status: "blocked", statusKind: "permission" });
+  assert.deepEqual(meta.visibleTurn, { prompt: "Which command?" });
+  assert.doesNotMatch(JSON.stringify(messages), /[┃█]|11:02/u);
+});
+
+await test("a 28-column Copilot permission has one space before the clock on the wrapped prompt", () => {
+  const border = "─".repeat(26);
+  const body = [
+    "Write a file",
+    "╭" + "─".repeat(22) + "╮",
+    "│ printf '確認'       │",
+    "│ > file.txt           │",
+    "╰" + "─".repeat(22) + "╯",
+    "",
+    "Do you want to run this",
+    "command?",
+    "❯ 1. Yes",
+    "  2. Yes, and don't ask again for 'printf'",
+    "  3. No, and tell Copilot what to do differently (Esc to stop)",
+    "↑/↓ to navigate · enter to select · esc to cancel",
+  ];
+  const request = ["╭" + border + "╮", ...body.map((line) => "│ " + line + " │"), "╰" + border + "╯"];
+  for (const timeline of [
+    [" [Current]  Sessions  →", "", " ❯ QA-permission-pmo 19:28 ┃", "   no-PVDeny4".padEnd(27) + "█"],
+    [
+      " Current  Sessions  →",
+      "",
+      " " + "▄".repeat(25) + " ┃",
+      "  ❯ QA-permission- 19:28   ┃",
+      "    pmono-PVDeny4".padEnd(27) + "█",
+      " " + "▀".repeat(25) + " ┃",
+    ],
+  ]) {
+    const meta = parse([...timeline, "", ...request].join("\n"), { status: "blocked", statusKind: "permission" });
+    assert.equal(meta.visibleTurn?.prompt.replace("\n", ""), "QA-permission-pmono-PVDeny4");
+    assert.doesNotMatch(JSON.stringify(meta.fingerprint), /19:28|[┃█]/u);
+    assert.deepEqual(copilotCommandBox(meta.approvalLines)?.command, ["printf '確認'", "> file.txt"]);
+  }
+  assert.equal(parse([" ❯ typed 19:28", "", " Fine", editor("")].join("\n")).visibleTurn?.prompt, "typed 19:28");
+});
+
+await test("a short Copilot prompt is identifiable after a resume even when a model warning follows the reply", () => {
+  const prompt = [" ▄▄▄▄▄▄▄▄▄", "  ❯ 修正して       11:56", " ▀▀▀▀▀▀▀▀▀"];
+  const response = "A short response";
+  const warning = [
+    ' ! Model "custom" is not in the built-in catalog. Using defaults for: prompt tokens (COPILOT_PROVIDER_MAX_PROMPT_TOKENS). Run copilot help',
+    "   providers for configuration details.",
+  ];
+  const grid = [...prompt, response, ...warning, " ● MCP Servers reloaded: 0 servers connected", editor("")].join("\n");
+  const { meta, messages } = parseTerminalOutput(grid, { agentKey: "copilot", status: "done" });
+  assert.equal(meta.conversationHint, "修正して");
+  assert.ok(meta.fingerprint.includes(response));
+  assert.equal(messages[1]?.role, "assistant");
+  assert.equal(messages[1].markdown, response);
+  const truncated = prompt.slice(0, -1).concat(" This is not part of the question", editor("")).join("\n");
+  assert.equal(parse(truncated).conversationHint, null);
+});
+
 function modelScreen(selected = 0, scope = "Session only. Copilot Fusion chooses a model; it does not change Autopilot") {
   const row = (idx: number, label: string) => ((selected === idx ? " ❯ " : "   ") + label).padEnd(63) + "┃";
   return [
@@ -44,6 +260,18 @@ const permission = [
   "",
   "1-3 to select · ↑/↓ to navigate · enter to confirm · esc to cancel",
 ].join("\n");
+
+await test("Copilot highlights the selected permission scope separately from the current scope", () => {
+  const screen = permission.replace("❯ 1.", "  1.").replace(" ✓", " (current)").replace("  2.", "Highlighted: 2.");
+  const picker = parse(screen).picker;
+  assert.equal(picker?.kind, "copilot-permissions");
+  assert.equal(picker?.selectedOptionIdx, 1);
+  assert.equal(picker?.options[0]?.current, true);
+  assert.equal(parse(permission + "\ncustom status", { copilotStatusLine: true }).picker?.kind, "copilot-permissions");
+  const config =
+    " Configuration ❯ Theme\nMAINTENANCE     │ / search · enter edit · esc back\n ↑/↓ navigate · enter focus pane · / search · esc close";
+  assert.equal(parse(config, { copilotStatusLine: true }).picker?.title, "Copilot dialog");
+});
 
 function terminal(initial: string, move = () => initial) {
   let screen = initial;
@@ -133,6 +361,40 @@ await test("Copilot rechecks the chosen model after moving and never selects una
   assert.deepEqual(t.sent, []);
 });
 
+await test("Copilot's nested command border stays out of the choice list without changing the verified input", () => {
+  const edge = "─".repeat(196);
+  const lines = [
+    " Write QA",
+    " " + edge,
+    " ╭" + edge + "╮",
+    " │ printf 'hello │ 確認' > file.txt   │",
+    " │   continued   │",
+    " ╰" + edge + "╯",
+    "",
+    " Do you want to run this command?",
+    "",
+    " ❯ 1. Yes",
+    "   2. Yes, and don't ask again",
+    "   3. No, and tell Copilot what to do differently",
+    "",
+    " ↑/↓ to navigate · enter to select · esc to cancel",
+  ];
+  const raw = ["╭" + edge + "╮", ...lines.map((s) => "│" + s + " │"), "╰" + edge + "╯"].join("\n");
+  const prompt = parse(raw, { status: "blocked", statusKind: "permission" });
+  assert.equal(prompt.approvalKind, "menu");
+  const display = copilotPermissionLines(prompt.approvalLines);
+  assert.deepEqual(display.slice(1, 6), ["", "", "printf 'hello │ 確認' > file.txt", "  continued", ""]);
+  assert.deepEqual(prompt.approvalLines, lines);
+  for (const button of requestControls(prompt.approvalKind, prompt.approvalLines)) {
+    if (button.lineIndex != null) assert.equal(display[button.lineIndex], lines[button.lineIndex]);
+  }
+  const incomplete = lines.filter((line) => !line.startsWith(" ╰"));
+  assert.deepEqual(copilotPermissionLines(incomplete), incomplete);
+  assert.equal(copilotCommandBox(incomplete), null);
+  const other = lines.map((line) => line.replace("Do you want to run this command?", "Explanation only"));
+  assert.deepEqual(copilotPermissionLines(other), other);
+});
+
 await test("Copilot /permissions preserves choice consequences and sends only the live matching digit", async () => {
   const picker = parse(permission, { status: "blocked", statusKind: "permission" }).picker;
   assert.ok(picker);
@@ -217,6 +479,21 @@ await test("manual Copilot commands can put an idle terminal into a native dialo
     await assert.rejects(t.run({ kind: "message", text: "user draft" }), /changed/);
     assert.deepEqual(t.sent, []);
     assert.equal(parse(screen + "\n" + ready).picker, null);
+  }
+});
+
+await test("a wrapped Copilot screen reader selection occupies one completion slot", () => {
+  const rows = ["/add-dir", "/after", "/agent", "/ahp", "/allow-all", "/app"];
+  for (const [selected, name] of rows.entries()) {
+    const menu = [
+      ...rows.map((command, i) => (selected === i ? "Current          " + command + "\nselection:" : "  " + command)),
+      rule,
+      "Start of Prompt Indicator " + name,
+      rule,
+      " Interactive · Manual Approval · /help… qa-model",
+    ].join("\n");
+    assert.equal(parse(menu).picker?.selectedCommand, name);
+    assert.equal(parse(menu.replace("selection:", "other")).picker?.selectedCommand, undefined);
   }
 });
 

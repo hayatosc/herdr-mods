@@ -34,6 +34,25 @@ function trustScreen(folder = "/tmp/example work", selected = 0) {
 }
 const parse = (screen: string, options = {}) => parseTerminalOutput(screen, { agentKey: "copilot", status: "idle", ...options }).meta;
 
+await test("Copilot's screen reader preserves the exact folder, cursor and scopes without an outer frame", () => {
+  const reader = trustScreen("/tmp/demo", 1)
+    .split("\n")
+    .slice(2, -1)
+    .map((line) => line.slice(2, -2).trimEnd().replace(/^❯ /u, "Current selection: "))
+    .join("\n");
+  const picker = parse(reader).picker;
+  assert.equal(picker?.kind, "copilot-trust");
+  assert.equal(picker?.title, "Confirm folder trust · /tmp/demo");
+  assert.equal(picker?.selectedOptionIdx, 1);
+  for (const grid of [
+    reader.replace("Current selection: ", ""),
+    reader.replace("No (Esc)", "Yes"),
+    reader.replace("/tmp/demo", "/tmp/…"),
+    reader + "\nDialog closed",
+  ])
+    assert.notEqual(parse(grid).picker?.kind, "copilot-trust");
+});
+
 await test("Copilot's live idle trust menu identifies the exact directory and both trust scopes", () => {
   for (const folder of ["/tmp/example work", "C:\\Work Trees\\repo", "\\\\host\\share\\repo"]) {
     const grid = trustScreen(folder);

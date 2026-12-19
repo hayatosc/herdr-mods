@@ -1,6 +1,9 @@
-import type { Choice, Dialog, MenuBuilder } from "./types.ts";
+import type { Choice, Dialog } from "./types.ts";
+import { codexForm, inputPanel, modelMenu, nativeDialog } from "./dialog.ts";
+import { codexTranscript, terminalEditor } from "../../../../../shared/terminal-editor.ts";
 const claudePanelTitles = new Set([
   "Resume session",
+  "Switch model?",
   "Memory",
   "Hooks",
   "Effort",
@@ -38,27 +41,84 @@ const codexChoiceTitles = new Set([
   "How was this?",
 ]);
 
+const compact = (s: string) => s.replace(/\s/gu, "");
+const trustWarning = compact(
+  "Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved.",
+);
+const trustOptions = compact("1. Trust and continue 2. Back to Agent Command Center enter continue · esc back · ^c quit");
+
+function codexFolderAccess(setup: string) {
+  // Codex drops the key hints first, then clips the options or the warning to the visible rows.
+  const first = setup.lastIndexOf("1.Trust");
+  if (first >= 0) {
+    const options = setup.slice(first).replace("›", "");
+    if (options.endsWith("entercontinue·escback·^cquit") && options.includes("1.Trustandcontinue")) return true;
+    if (trustOptions.startsWith(options) && (setup.includes("›") || setup.includes("Trustthisfolder?"))) return true;
+  }
+  const question = setup.lastIndexOf("Trustthisfolder?");
+  if (question < 0 || !trustWarning.startsWith(setup.slice(question))) return false;
+  const heading = setup.slice(0, question);
+  return heading.includes("Folderaccess") || (heading.length >= 2 && "Folderaccess".startsWith(heading));
+}
+
 // These panels own the terminal input even while the harness reports idle.
-// Match both the native title and its last key hint before exposing controls.
-export function commandPanel(lines: string[], end: number, agent: string, menu: MenuBuilder): Dialog | null {
+export function commandPanel(lines: string[], end: number, agent: string, columns?: number): Dialog | null {
   if (!end) return null;
   const last = (lines[end - 1] ?? "").trim();
-  const panel = (start: number, title: string, notice: string, close = false) => ({
-    start,
-    picker: {
-      kind: close ? "command-panel" : "terminal-only",
-      title,
-      notice,
-      options: [],
-      lines: [],
-      selectedOptionIdx: -1,
-      cancelLabel: close ? "Close" : null,
-    },
-  });
+  const panel = (start: number, title: string, notice: string, close = false) => {
+    const dialog = nativeDialog(start, title, notice, close ? "command-panel" : "terminal-only");
+    dialog.picker.cancelLabel = close ? "Close" : null;
+    return dialog;
+  };
+  const transcript = (title: string, label: string, key?: "ctrl+o" | "q") => {
+    const result: Dialog = panel(0, title, "Open the terminal to read or search the transcript.", true);
+    result.privateFields = true;
+    result.picker.cancelLabel = label;
+    if (key) result.picker.cancelKey = key;
+    return result;
+  };
   if (agent === "claude") {
+    const tail = lines.slice(Math.max(0, end - 28), end);
+    const rule = tail.findLastIndex((line) => /^─{3,}$/u.test(line));
+    if (rule >= 0) {
+      const footer = tail
+        .slice(rule + 1)
+        .join("")
+        .replace(/\s/gu, "");
+      const hint = "Showingdetailedtranscript·ctrl+ototoggle";
+      const prefix = footer.split("…", 1)[0]?.replace(/^ver(?=Sho)/u, "") ?? "";
+      if (
+        footer.startsWith(hint) ||
+        (prefix.length >= 3 && hint.startsWith(prefix) && /…(?:ver)?bose$/u.test(footer)) ||
+        (footer.startsWith("q/ctrl+otoexit") && footer.includes("?toclose"))
+      )
+        return transcript("Detailed transcript", "Close transcript", "ctrl+o");
+      if (
+        tail[rule + 1]?.startsWith("  ⌕") &&
+        (footer.endsWith("esctocancel") ||
+          footer === "⌕Searchtranscript…" ||
+          (columns && columns <= 40 && !terminalEditor(lines, agent, { columns })))
+      )
+        return transcript("Search transcript", "Cancel search");
+    }
+    const setup = (title: string) => ({
+      ...panel(0, title, "Finish setting up Claude Code in the terminal."),
+      privateFields: true,
+    });
+    if (
+      last === "Enter to confirm · Esc to cancel" &&
+      lines.slice(Math.max(0, end - 14), end).some((line) => /^(?:ANTHROPIC_API_KEY:|Do you want to use this API key\?)/.test(line.trim()))
+    )
+      return setup("Claude Code API key");
+    if (
+      (/^Syntax theme:/i.test(last) && lines.some((line) => line.includes("To change this later, run /theme"))) ||
+      (last === "Press Enter to continue" && lines.some((line) => line.trim() === "Security notes:"))
+    )
+      return setup("Set up Claude Code");
     const frame = lines.slice(0, end).findLastIndex((line) => /^\s*▔{3,}\s*$/u.test(line));
     if (frame < 0) return null;
     const title = lines[frame + 1]?.trim() ?? "";
+    const exit = /\bEsc to (close|cancel|go back|clear)$/i.exec(last)?.[1]?.toLowerCase();
     if (title === "Get the Claude app on your phone") {
       const hints = lines
         .slice(frame + 2, end)
@@ -74,7 +134,7 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
         return panel(frame, title, "Open the terminal to scan the QR code.", true);
       }
     }
-    if (!/\bEsc to (?:close|cancel|go back)$/i.test(last)) return null;
+    if (!exit) return null;
     if (/^\/btw\s+\S/.test(title) && last === "c to copy · f to fork · Esc to close") {
       const answer = lines
         .slice(frame + 2, end - 1)
@@ -87,6 +147,12 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
     const tabs =
       /^(?:Settings\s+Status\s+Config\s+Usage\s+Stats|Help\s+General\s+Commands\s+Custom commands|Permissions\s+Recently blocked\b.*|Plugins\s+Discover\s+Installed\s+Marketplaces\s+Errors|Sandbox\s+Dependencies)$/i;
     if (!claudePanelTitles.has(title) && !tabs.test(title)) return null;
+    const search = lines.slice(frame + 2, frame + 5).find((line) => /^\s*⌕ /u.test(line));
+    if (search && /^(?:Settings\s|Skills$|Resume session$)/.test(title)) {
+      const label = exit === "clear" ? "Clear search" : exit === "go back" ? "Go back" : "Close";
+      return inputPanel(frame, title.startsWith("Settings") ? "Claude settings" : title, search, label);
+    }
+    if (exit === "clear") return null;
     if (/^Login$/i.test(title)) {
       return { ...panel(frame, "Claude sign-in", "Complete sign-in in the terminal."), privateFields: true };
     }
@@ -97,6 +163,19 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
       .slice(frame + 2, end - 1)
       .map((line) => line.trim())
       .filter(Boolean);
+    if (title === "Switch model?" && last === "Enter to confirm · Esc to cancel") {
+      const yes = content.at(-2)?.match(/^(❯\s+)?1\. (Yes, switch to \S.*)$/u);
+      const no = content.at(-1)?.match(/^(❯\s+)?2\. (No, go back)$/u);
+      if (yes?.[2] && no?.[2] && Boolean(yes[1]) !== Boolean(no[1]) && !content.slice(0, -2).some((line) => /^(?:❯|\d+\.\s)/u.test(line))) {
+        const options = [
+          { text: yes[2], selected: Boolean(yes[1]) },
+          { text: no[2], selected: Boolean(no[1]) },
+        ];
+        const picker = modelMenu("claude-choice", title, options, "enter", null, null, "Cancel");
+        picker.notice = content.slice(0, -2).join(" ");
+        return { start: frame, picker };
+      }
+    }
     if (title === "Effort") {
       const body = lines.slice(frame + 2, end - 1);
       const footer = body
@@ -118,7 +197,7 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
         );
         const options = levels.map((m) => ({ text: m[0], selected: column >= m.index && column < m.index + m[0].length }));
         if (options.some((o) => o.selected)) {
-          const picker = menu("claude-effort", title, options, confirm, null, null, "Cancel");
+          const picker = modelMenu("claude-effort", title, options, confirm, null, null, "Cancel");
           picker.notice = "Applies to this session.";
           return { start: frame, picker };
         }
@@ -131,19 +210,29 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
         if (row) options.push({ selected: Boolean(row[1]), text: row[2] ?? "", description: row[3] ?? "", ordinal: options.length + 1 });
       }
       if (options.length === 2 && options.filter((o) => o.selected).length === 1) {
-        return { start: frame, picker: menu("claude-choice", title, options, "enter", null, null, "Cancel") };
+        return { start: frame, picker: modelMenu("claude-choice", title, options, "enter", null, null, "Cancel") };
       }
     }
-    return panel(frame, title.replace(/\s{2,}/g, " · "), content.slice(0, 14).join("\n").slice(0, 1400), true);
+    const dialog = panel(frame, title.replace(/\s{2,}/g, " · "), content.slice(0, 14).join("\n").slice(0, 1400), true);
+    if (exit === "go back") dialog.picker.cancelLabel = "Go back";
+    return dialog;
   }
   if (agent !== "codex") return null;
+  const keys = last.replace(/ctrl\+/giu, "^");
+  const view = codexTranscript(lines, end, columns);
+  if (view === "details") return transcript("Transcript", "Close transcript", "q");
+  if (view === "search") return transcript("Search transcript", "Cancel search");
+  if (view === "match") return transcript("Transcript match", "Back to latest");
+  if (view === "browse") return transcript("Browse prompts", "Back");
   if (
-    /^← for agents · \? for shortcuts · Side from main thread · \^\/ to switch · \^c to close(?:\s+⚠\s*\d+ warnings? · f2 to view)?$/iu.test(
-      last,
-    )
+    /^(?:← for agents · )?(?:\? for shortcuts · )?Side(?: \d+\/\d+)? from main thread · \^\/ to (?:switch|cycle) · \^c to close(?:\s+⚠\s*\d+(?: warnings? · f2 to view)?)?$/iu.test(
+      keys,
+    ) ||
+    terminalEditor(lines, agent, { columns })?.value === "Ask a follow-up question"
   ) {
     return {
-      ...panel(end - 1, "Codex side chat", "Open the terminal to continue the side chat or switch back to the main thread."),
+      ...panel(0, "Codex side chat", "Open the terminal to continue the side chat or switch back to the main thread."),
+      privateFields: true,
       sideChat: true,
     };
   }
@@ -152,6 +241,53 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
     const index = lines.slice(0, end - 1).findLastIndex((line) => re.test(line.trim()));
     return index > previousFooter ? index : -1;
   };
+  if (last === "←/→ tabs · ↑/↓/j/k select · c copy all · esc close") {
+    const start = find(/^>_ Session status(?:\s+v\d+\.\d+\.\S+)?$/);
+    if (start >= 0 && find(/^Overview\s+Configuration\s+Session$/) > start) {
+      const details = lines
+        .slice(start + 1, end - 1)
+        .map((line) => line.trim().replace(/:\s+/, ": "))
+        .filter((line) => /^(?:Model|Token usage|Context window|Limits|Model provider|Permissions|Collaboration mode): /.test(line));
+      return {
+        ...panel(start, "Session status", details.join("\n") || "Open the terminal to inspect this session.", true),
+        privateFields: true,
+      };
+    }
+  }
+  const setup = compact(lines.slice(Math.max(0, end - 48), end).join("")).replace(/ctrl\+/giu, "^");
+  const directory = compact(
+    "Working directory · resume Session = latest cwd recorded in the resumed session Current = your current working directory",
+  );
+  const footer = compact("enter continue · esc use session · ^c quit");
+  const header = setup.lastIndexOf(compact("Working directory · resume Session ="));
+  const clipped = header >= 0 && (directory + footer).startsWith(setup.slice(header));
+  // Escape accepts the session directory. On small grids Codex clips the choices and even the footer.
+  if (
+    (setup.endsWith(footer) && (header >= 0 || /[12]\.Use(session|current)directory/u.test(setup))) ||
+    clipped ||
+    /›[1-4]\.(?:Use|Alwaysuse)(?:session|current)directory[^↓]*↓$/u.test(setup)
+  ) {
+    return {
+      ...panel(0, "Codex working directory", "Open the terminal to choose where to resume this session."),
+      privateFields: true,
+    };
+  }
+  if (codexFolderAccess(setup)) {
+    return {
+      ...panel(0, "Codex folder access", "Open the terminal to review the folder and choose whether to trust it."),
+      privateFields: true,
+    };
+  }
+  if (
+    (setup.endsWith("enterselect·escback") &&
+      (setup.includes("SetuptheCodexagentsandbox") || /[12]\.(?:Setupdefault|Usenon-admin)sandbox/u.test(setup))) ||
+    /^(?:›1\.Setupdefault\w*↓|↑›2\.Usenon-admin\w*↓|↑›3\.Quit)$/u.test(setup)
+  ) {
+    return {
+      ...panel(0, "Codex sandbox setup", "Open the terminal to review the Windows sandbox options."),
+      privateFields: true,
+    };
+  }
   for (const [title, footer] of [
     ["Keymap", /^(?:left\/right group · ).*\besc close$/],
     ["Experimental features", /^space toggle · enter save · esc cancel$/],
@@ -169,7 +305,7 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
     const start = find(/^New preset$/);
     if (start >= 0) return panel(start, "New preset", "Edit the preset prompt in the terminal.", true);
   }
-  if (/^k keep & next · esc dismiss & close · \^o copy · ←\/→ warning · ↓ scroll$/.test(last)) {
+  if (/^k keep & next · esc dismiss & close · \^o copy · ←\/→ warning · ↓ scroll$/.test(keys)) {
     const start = find(/^Warnings · \d+ of \d+ · /);
     if (start >= 0) return panel(start, (lines[start] ?? "").trim(), "Open the terminal to read or dismiss warnings.");
   }
@@ -184,10 +320,15 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
       if (start >= 0) return panel(start, "Presets", "Open the terminal to manage presets.", true);
     }
   }
-  if (last === "enter submit · esc back") {
-    const start = find(/^(?:Custom review instructions|Name thread)$/);
-    if (start >= 0) return panel(start, (lines[start] ?? "").trim(), "Continue editing in the terminal.", true);
-  }
+  const form = codexForm(lines, end);
+  if (form)
+    return inputPanel(
+      form.start,
+      form.title || "Codex input",
+      form.value,
+      form.title ? "Close" : null,
+      "Continue editing in the terminal.",
+    );
   if (/^enter select · esc back$/i.test(last)) {
     const logs = find(/^Include logs and session history\?$/);
     if (logs >= 0)
@@ -223,7 +364,7 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
       ) {
         return panel(access, "Enable full access?", "Review the permission scope in the terminal.");
       }
-      const picker = menu("codex-choice", "Enable full access?", options, "enter", null, null, "Go back");
+      const picker = modelMenu("codex-choice", "Enable full access?", options, "enter", null, null, "Go back");
       picker.notice = body
         .slice(
           0,
@@ -272,7 +413,7 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
       options.push({ text, description: detail.join(" "), ordinal, selected: Boolean(row[1]), current: /\(current\)$/.test(text) });
     }
     if (options.filter((row) => row.selected).length !== 1) return null;
-    const picker = menu("codex-choice", (lines[heading] ?? "").trim(), options, "enter", null, null, "Go back");
+    const picker = modelMenu("codex-choice", (lines[heading] ?? "").trim(), options, "enter", null, null, "Go back");
     if (notes.length) picker.notice = notes.join("\n");
     return { start: heading, picker };
   }
@@ -280,9 +421,15 @@ export function commandPanel(lines: string[], end: number, agent: string, menu: 
     const start = find(/^\/ D I F F \//);
     if (start >= 0) return panel(start, "Git diff", "Open the terminal to scroll through changes. Press q to close.");
   }
-  if (/↑\/↓ browse$/.test(last) && lines[end - 2]?.includes("enter resume") && lines[end - 2]?.includes("esc exit")) {
+  const resume = lines[end - 2] ?? "";
+  if (/↑\/↓ browse$/.test(last) && resume.includes("enter resume")) {
     const start = find(/^Resume a previous session$/);
-    if (start >= 0) return panel(start, "Resume a previous session", "Open the terminal to browse and resume a session.", true);
+    if (start >= 0) {
+      const title = "Resume a previous session";
+      if (resume.includes("esc exit")) return inputPanel(start, title, "", "Close");
+      const filter = lines.slice(start, end - 2).find((line) => /^\s*Search: /.test(line));
+      if (filter && resume.includes("esc clear search")) return inputPanel(start, title, filter, "Clear search");
+    }
   }
   if (last === "? help  esc back  ↑/↓ move  enter open  n new") {
     const start = find(/^Agent command center\s+Group:/i);

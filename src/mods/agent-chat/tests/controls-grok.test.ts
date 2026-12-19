@@ -6,6 +6,7 @@ import { launchSessionOptions } from "../mods/agent-chat/agents/launch-options.t
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
 import { requestControls } from "../mods/agent-chat/screen/terminal-request.ts";
+import { grokEditor } from "../../../shared/grok-editor.ts";
 
 // Grok Build 1.0.94, captured with two locally served catalog entries. Its
 // completion popup and /context dialog have different footer owners.
@@ -19,6 +20,149 @@ const frame = (text = "", title = "") => [
   "  ╰" + rule + " qa-first · auto-review ─╯",
 ];
 const parse = (text: string, extra = {}) => parseTerminalOutput(text, { agentKey: "grok", status: "idle", ...extra }).meta;
+await test("Grok distinguishes a session banner from a quoted ID and retains visible message text when the banner scrolls away", () => {
+  const id = "01a281d6-a131-76b1-82d7-38794dfcd9d5";
+  const banner = "     Session " + id + ", use /dashboard to switch between sessions";
+  const question = "A new question 🌸";
+  const answer = "A distinct answer 🍁";
+  const prompt = "     ❯ " + question + "              11:31 AM";
+  const grid = (lines: string[]) => [meter, "", ...lines, "", ...frame(), shortcuts].join("\n");
+  assert.equal(parse(grid([banner])).fresh, true);
+  for (const visible of [true, false]) {
+    const rows = [visible ? banner : "", prompt, "", "     " + answer + "           11:32 AM", "", "     Worked for 0.6s"];
+    const { meta, messages } = parseTerminalOutput(grid(rows), { agentKey: "grok", status: "idle" });
+    assert.equal(meta.conversationHint, visible ? id : null);
+    assert.ok(!meta.fresh);
+    assert.ok(meta.fingerprint.includes(question));
+    assert.ok(meta.fingerprint.includes(answer));
+    assert.equal(messages[0]?.role, "user");
+    assert.equal(messages[0]?.text, question);
+    assert.doesNotMatch(JSON.stringify(messages), /Dashboard|11:3|     /);
+  }
+  assert.ok(!parse(grid([prompt, banner])).fresh);
+  assert.equal(parse(grid([prompt, banner])).conversationHint, null);
+});
+
+await test("Grok uses the prompt and its answer for session matching when an automatic recap appears", () => {
+  const answer = "Reply f83ac / qa-grok 確認完了 🌱";
+  const prompt = "はい";
+  const raw = [
+    meter,
+    "",
+    "     ❯ " + prompt + "      5:14 PM",
+    "",
+    "     " + answer + "      5:14 PM",
+    "",
+    "     Worked for 0.5s",
+    "",
+    "  ┃  ◆ Recap",
+    "  ┃",
+    "  ┃  A private summary from the host",
+    "",
+    ...frame(),
+    shortcuts,
+  ].join("\n");
+  const { meta, messages } = parseTerminalOutput(raw, { agentKey: "grok", status: "done" });
+  assert.deepEqual(meta.visibleTurn, { prompt, reply: answer });
+  assert.equal(meta.conversationHint, null);
+  assert.deepEqual(meta.fingerprint, [answer]);
+  assert.doesNotMatch(JSON.stringify(messages), /private summary|◆ Recap/);
+});
+
+await test("Grok preserves both short replies and their Japanese prompts when the session banner scrolls off screen", () => {
+  const raw = [
+    meter,
+    "",
+    "     ❯ はい       5:22 PM",
+    "",
+    "     了解       5:22 PM",
+    "",
+    "     Worked for 0.5s",
+    "",
+    ...frame(),
+    shortcuts,
+  ].join("\n");
+  const { meta, messages } = parseTerminalOutput(raw, { agentKey: "grok", status: "done" });
+  assert.deepEqual(meta.visibleTurn, { prompt: "はい", reply: "了解" });
+  assert.deepEqual(meta.fingerprint, []);
+  assert.equal(messages[1]?.role, "assistant");
+  assert.equal(messages[1].markdown, "了解");
+  assert.equal(parse(raw.replace("     了解", "     了解\n     続き")).visibleTurn?.reply, undefined);
+});
+
+await test("Grok's three-row prompt preview preserves blank lines and does not mix an answer into the receipt", () => {
+  const read = (rows: string[], sentPrompts: string[] = []) => {
+    const raw = [
+      meter,
+      "",
+      "     ❯ 見出し        5:20 AM",
+      ...rows,
+      "",
+      "",
+      "     答え       5:20 AM",
+      "",
+      "     Worked for 0.3s",
+      ...frame(),
+      shortcuts,
+    ];
+    const { messages, meta } = parseTerminalOutput(raw.join("\n"), { agentKey: "grok", status: "done", sentPrompts });
+    assert.equal(messages.length, 2);
+    assert.equal(messages[0]?.role, "user");
+    assert.equal(messages[1]?.role, "assistant");
+    assert.equal(messages[1].markdown, "答え");
+    return { text: messages[0].text, turn: meta.visibleTurn };
+  };
+  assert.deepEqual(read(["", "       続き"]), { text: "見出し\n\n続き", turn: { prompt: "見出し\n\n続き", reply: "答え" } });
+  const sent = "見出し\n二行目\n\n末尾";
+  const screen = ["       二行目", "        …"];
+  const restored = read(screen, [sent]);
+  assert.equal(restored.text, sent);
+  assert.doesNotMatch(JSON.stringify(restored.turn), /末尾/);
+  for (const other of ["見出し\n二行目\n\n別の会話", "見出し\n二行目\n …"]) {
+    assert.doesNotMatch(read(screen, [sent, other]).text ?? "", /末尾|別の会話/);
+  }
+  assert.equal(read(["       の途中", "       で折 …"], ["見出しの途中で折り返した質問"]).text, "見出しの途中で折り返した質問");
+  assert.equal(read(["       疑問", "       です"]).text, "見出し\n疑問\nです");
+});
+
+await test("Grok dashboard previews are private and switching agents changes editor shortcuts and the session meter", () => {
+  const list = ["  + New Agent   Resume Session /resume │ Enable Worktree", "  ▏ ◇ private session", ...frame(" private")];
+  for (const keys of [
+    "Enter:create  │  Tab:input  │  Esc:back  │  ?:shortcuts",
+    "Enter:open  │  Tab:list  │  Esc:new agent  │  Ctrl+x:archive  │  ?:shortcuts",
+    "Enter:open",
+  ]) {
+    const meta = parse([...list, keys].join("\n"));
+    assert.equal(meta.picker?.title, "Select session");
+    assert.doesNotMatch(JSON.stringify(meta), /private/);
+  }
+  const id = "01a281dd-afba-7bd2-867b-f9f96f9f0683";
+  const header = meter.replace("[Dashboard]", "‹ 2/8 › │ [Dashboard]");
+  const banner = "     Session 01a281dd-afba-7bd2-867b-\n     f9f96f9f0683, use /dashboard to switch\n     between sessions";
+  const nav = "Ctrl+\\:dashboard";
+  const multi = nav + "  │  Ctrl+[/]:prev/next agent  │  Ctrl+x:archive";
+  const hint = multi + "  │  Tab/→:accept suggestion";
+  const grid = (text: string, keys: string) => [header, "", banner, "", "     ❯ Hello", "", ...frame(text), keys].join("\n");
+  for (const keys of [hint, hint + "  │  Shift+Tab:mode  │  Ctrl+.:shortcuts"]) {
+    const meta = parse(grid(" suggestion", keys));
+    assert.equal(meta.picker, null);
+    assert.equal(meta.sessionSlot, 2);
+    assert.equal(meta.conversationHint, id);
+    assert.equal(meta.context, "1.3k / 256k tokens");
+    assert.equal(meta.activeModel, "qa-first");
+  }
+  for (const keys of [nav, multi, multi + "  │  Shift+Tab:mode  │  Ctrl+.:shortcuts"]) {
+    assert.equal(parse(grid("", keys)).picker, null);
+    assert.equal(parse(grid(" unsent", keys)).picker?.kind, "terminal-only");
+  }
+  for (const keys of [
+    multi + "  │  Enter:send",
+    multi + "  │  Enter:send  │  Tab/→:accept suggestion  │  Shift+Tab:mode  │  Ctrl+.:shortcuts",
+  ]) {
+    assert.equal(parse(grid(" unsent", keys)).picker?.kind, "terminal-only");
+  }
+});
+
 await test("Grok single-shortcut and minimal insert-mode composers preserve the active model", () => {
   const insert = frame().map((line) => line.replace(" · auto-review", " ─INSERT"));
   const grid = [meter, ...insert, "Ctrl+x:shortcuts"].join("\n");
@@ -31,6 +175,217 @@ await test("Grok single-shortcut and minimal insert-mode composers preserve the 
   assert.equal(parse(minimal).activeModel, "qa-first");
   assert.equal(parse(minimal.replace("❯", "❯ draft")).picker?.kind, "terminal-only");
 });
+await test("Grok keeps a shell command out of model names and conversation history until the shell editor closes", () => {
+  for (const draft of ["", " printf shellinput"]) {
+    const shell = ["  ╭" + rule + "╮", "  │ !" + draft + "   │", "  ╰" + rule + " Run shell command ─╯"];
+    for (const rows of [
+      [...shell, shortcuts],
+      [...shell.slice(0, 2), "  ╰─ Run shell command─╯", "  Ctrl+\\:dashboard"],
+      [...shell, "  Ctrl+\\:dashboard  │  Enter:send  │  Shift+Enter/Alt+Enter:newline  │  Ctrl+.:shortcuts"],
+      ["minimal · /help", "!" + draft, "Run shell command · ctrl+o transcript"],
+    ]) {
+      const result = parseTerminalOutput(["Earlier answer", ...rows].join("\n"), { agentKey: "grok", status: "idle" });
+      assert.equal(result.meta.picker?.title, "Shell mode is active");
+      assert.match(result.meta.picker?.notice ?? "", /Backspace/);
+      assert.equal(result.meta.activeModel, null);
+      assert.match(result.meta.rawClean, /Earlier answer/);
+      assert.doesNotMatch(JSON.stringify(result), /shellinput|Run shell command/);
+    }
+  }
+});
+
+await test("minimal Grok keeps the startup banner and editor hint out of a completed turn", () => {
+  const banner = ["╭" + rule + "╮", "│ Grok Build  1.0.112       │", "│ /help for commands        │", "╰" + rule + "╯"];
+  const footer = "Local QA · auto-review · 133 / 200k (0%) · ctrl+o transcript";
+  for (const prompt of ["❯", "❯ Suggested reply"]) {
+    const raw = [...banner, "", "❯ First message", "", "Answer", "Worked for 0.4s", "minimal · /help", prompt, footer];
+    const { messages, meta } = parseTerminalOutput(raw.join("\n"), { agentKey: "grok", status: "done" });
+    assert.deepEqual(
+      messages.map((row) => (row.role === "user" ? row.text : row.markdown)),
+      ["First message", "Answer"],
+    );
+    assert.equal(meta.visibleTurn?.reply, "Answer");
+    assert.equal(meta.picker?.kind, prompt === "❯" ? undefined : "grok-suggestion");
+  }
+});
+
+await test("minimal Grok starts at its last welcome frame and accepts a wrapped /resume banner only at that boundary", () => {
+  const title = ["╭" + rule + "╮", "│ Grok Build  1.0.112       │", "│ /help for commands        │", "╰" + rule + "╯"];
+  const id = "01a28751-edc6-7d21-9c61-15820d168bbf";
+  const banner = "Session " + id + ", use /resume to switch between sessions";
+  const before = ["❯ Older message", "Older reply", ...title, "❯ Unrelated prompt", "Previous reply"];
+  const grid = (rows: string[]) =>
+    [...rows, "minimal · /help", "❯", "Local QA · auto-review · 1.3k / 200k (1%) · ctrl+o transcript"].join("\n");
+  for (const line of [banner, banner.replace("7d21-", "7d21-\n").replace("switch between", "switch\nbetween")]) {
+    const { messages, meta } = parseTerminalOutput(grid([...before, ...title, line]), { agentKey: "grok", status: "idle" });
+    assert.equal(meta.fresh, true);
+    assert.equal(meta.conversationHint, id);
+    assert.deepEqual(messages, []);
+  }
+  const resumed = [...before, ...title, banner, "❯ Another question", "", "Current answer", "Worked for 0.3s"];
+  const result = parseTerminalOutput(grid(resumed), { agentKey: "grok", status: "done" });
+  assert.equal(result.meta.conversationHint, id);
+  assert.ok(!result.meta.fresh);
+  assert.equal(result.messages[0]?.role, "user");
+  assert.equal(result.messages[0]?.text, "Another question");
+  assert.equal(result.messages[1]?.role, "assistant");
+  assert.equal(result.messages[1]?.markdown, "Current answer");
+  assert.doesNotMatch(JSON.stringify(result.messages), /Grok Build|Previous reply|use \/resume/);
+  for (const rows of [[banner], [...before, banner], [...title, "❯ What is the session?", banner], ["╰" + rule + "╯", banner]]) {
+    const quoted = parse(grid(rows));
+    assert.ok(!quoted.fresh);
+    assert.equal(quoted.conversationHint, null);
+  }
+});
+
+await test("minimal Grok follows blank lines within a sent prompt but stops before indented replies", () => {
+  const prompt = "First line\n次の行\n\n最後";
+  const raw = [
+    "❯ First line",
+    "  次の行",
+    "",
+    "  最後",
+    "",
+    "  A separate reply",
+    "Worked for 0.3s",
+    "minimal · /help",
+    "❯",
+    "Local QA · auto-review · 133 / 200k (0%) · ctrl+o transcript",
+  ];
+  const { messages, meta } = parseTerminalOutput(raw.join("\n"), { agentKey: "grok", status: "done", sentPrompts: [prompt] });
+  assert.deepEqual(
+    messages.map((row) => (row.role === "user" ? row.text : row.markdown.trim())),
+    [prompt, "A separate reply"],
+  );
+  assert.deepEqual(meta.visibleTurn, { prompt, reply: "A separate reply" });
+});
+
+await test("a restored minimal Grok screen keeps the end of a multi-line prompt with its first two lines", () => {
+  const raw = [
+    "❯ First question",
+    "  二行目",
+    "",
+    "  最後も質問です。",
+    "",
+    "Reply",
+    "Worked for 0.3s",
+    "",
+    "❯ Next question",
+    "  続き",
+    "",
+    "  Indented reply",
+    "Worked for 0.4s",
+    "minimal · /help",
+    "❯ Suggested reply",
+    "Local QA · auto-review · 133 / 200k (0%) · ctrl+o transcript",
+  ];
+  const read = (sentPrompts: string[]) =>
+    parseTerminalOutput(raw.join("\n"), { agentKey: "grok", status: "done", sentPrompts }).messages.map((m) =>
+      m.role === "user" ? m.text : m.markdown.trim(),
+    );
+  const prompt = "First question\n二行目";
+  assert.deepEqual(read([]), [prompt + "\n\n最後も質問です。", "Reply", "Next question\n続き", "Indented reply"]);
+  assert.deepEqual(read([prompt]), [prompt, "最後も質問です。\n\nReply", "Next question\n続き", "Indented reply"]);
+});
+
+await test("a clipped Grok status needs an empty minimal editor directly below its prompt label", () => {
+  for (const footer of [
+    "Grok 4.6 (high) · auto-review · 1.3k / 500k (0%) · ctrl+o transc…",
+    "Grok 4.6 (high) · auto-review · 1.3k…",
+    "Grok 4.6 (high) · auto-revie…",
+  ]) {
+    const rows = ["Earlier answer", "minimal · /help", "❯", footer];
+    const read = (grid: string[]) => parseTerminalOutput(grid.join("\n"), { agentKey: "grok", status: "idle" });
+    const parsed = read(rows);
+    assert.equal(grokEditor(rows)?.value, "");
+    assert.ok(!parsed.meta.picker);
+    assert.equal(parsed.meta.activeModel, "Grok 4.6 (high)");
+    assert.ok(!parsed.meta.context);
+    for (const other of [
+      ["Reply", "❯", footer],
+      ["minimal · /help", "❯ draft", footer],
+      ["minimal · /help", "❯ draft", "  ❯", footer],
+      ["minimal · /help", "❯", "NORMAL · " + footer],
+      ["minimal · /help", "❯", "Grok terminal…"],
+    ]) {
+      assert.equal(grokEditor(other), null);
+      assert.ok(read(other).meta.picker);
+      assert.doesNotMatch(JSON.stringify(read(other)), /❯ draft/);
+    }
+  }
+});
+
+await test("wrapped Grok command descriptions and a truncated navigation hint preserve the actual input", () => {
+  const options = [
+    "❯ /settings           Open the",
+    "                      settings",
+    "                      modal",
+    "  /workflows          Browse",
+    "                      installed",
+    "                      workflows",
+  ];
+  const menu = (input: string, choices = options, hint = " ↑/↓ navigate · enter confirm · esc c") => [
+    "minimal · /help",
+    "❯ " + input,
+    rule,
+    ...choices,
+    hint,
+  ];
+  for (const input of ["/", "/s", "/settings"]) {
+    const rows = menu(input);
+    assert.equal(grokEditor(rows)?.value, input);
+    assert.equal(grokEditor(menu(input, options, " ↑/↓ navigate · enter confirm · esc cancel"))?.value, input);
+    const parsed = parseTerminalOutput(rows.join("\n"), { agentKey: "grok", status: "idle" });
+    assert.ok(parsed.meta.picker);
+    assert.doesNotMatch(JSON.stringify([parsed.messages, parsed.meta.rawClean]), /Open the|workflows/);
+  }
+  for (const other of [
+    menu("/", ["❯ /one", "❯ /two"]),
+    menu("/", ["  /one", "  /two"]),
+    menu("/", ["             earlier", "❯ /one"]),
+    menu("/", ["❯ /one", "Another prompt"]),
+    menu("/", options, " ↑/↓ navigate · enter submit"),
+  ])
+    assert.equal(grokEditor(other), null);
+});
+
+await test("minimal Grok completions belong to the current editor and stay out of the transcript", () => {
+  const rows = [
+    "Earlier answer",
+    "minimal · /help",
+    "❯ /private-command",
+    rule,
+    "❯ /model   Switch model",
+    "  /new   New session",
+    " ↑/↓ navigate · enter confirm · esc cancel",
+  ];
+  const result = parseTerminalOutput(rows.join("\n"), { agentKey: "grok", status: "idle" });
+  assert.equal(result.meta.picker?.title, "Grok terminal input");
+  assert.match(result.meta.rawClean, /Earlier answer/);
+  assert.doesNotMatch(JSON.stringify(result), /private-command|Switch model/);
+});
+
+await test("Grok minimal continuation rows and clipped editors never become conversation history", () => {
+  const footer = "Local QA · auto-review · 136 / 200k (0%) · ctrl+o transcript";
+  const minimal = ["Earlier answer", "minimal · /help", "❯ private-draft"];
+  for (const rows of [
+    [...minimal, "  continued", footer],
+    [...minimal, "  ❯", footer],
+    [...minimal, "", "  ❯ continued", footer],
+    [...minimal, "  continued", "Local QA · auto-review · …"],
+    ["  private-draft", "  continued", "Loca…"],
+    ["  ╭──────────╮", "  │ ❯ private-draft │", "  ╰─ Local…─╯", "  Enter:send"],
+  ]) {
+    const result = parseTerminalOutput(rows.join("\n"), { agentKey: "grok", status: "idle" });
+    assert.equal(result.meta.picker?.kind, "terminal-only");
+    assert.doesNotMatch(JSON.stringify(result), /private-draft|continued/);
+    if (rows.at(-1) === footer) {
+      assert.match(result.meta.rawClean, /Earlier answer/);
+      assert.equal(result.meta.activeModel, "Local QA");
+    }
+  }
+});
+
 await test("a floating Grok dialog owns input even when the composer is painted underneath it", () => {
   const top = "┌──────────────────────── [✗] ─┐";
   const body = (s: string) => "│" + s.padEnd(top.length - 2) + "│";
@@ -44,8 +399,22 @@ await test("a floating Grok dialog owns input even when the composer is painted 
     shortcuts,
   ].join("\n");
   assert.equal(parse(grid).picker?.kind, "terminal-only");
+  const shifted = [
+    "    " + top,
+    "確認" + body(" Hooks  Plugins  Workflows"),
+    "    " + body(" search: private-entry"),
+    "    " + body(" Tab tabs | Esc close"),
+    "    └" + "─".repeat(top.length - 2) + "┘",
+    ...frame(" Reply"),
+    "Tab/→:accept suggestion  │  Shift+Tab:mode  │  Ctrl+x:shortcuts",
+  ];
+  const dialog = parse(shifted.join("\n"));
+  assert.equal(dialog.picker?.kind, "terminal-only");
+  assert.doesNotMatch(JSON.stringify(dialog), /private-entry/);
+  assert.equal(parse(shifted.join("\n").replace("確認│", "確認完")).picker?.kind, "terminal-only");
   assert.equal(parse([meter, ...frame(), shortcuts].join("\n")).picker, null);
 });
+
 const menu = (selected = 0) =>
   [
     meter,
@@ -70,6 +439,54 @@ await test("Grok CLI names and session selectors distinguish a new conversation,
   assert.deepEqual(flags("-r", id, "--fork-session"), { isResumed: false });
   assert.deepEqual(flags("-s", child, "--fork-session", "-r", id), { isResumed: false, launchSessionId: child });
   assert.deepEqual(flags("--model", "-r", "--", "-s", id), { isResumed: false });
+});
+
+await test("minimal Grok distinguishes idle argument hints from entered values and active menus", () => {
+  const line = (command: string) =>
+    ["minimal · /help", "❯ " + command, "Local QA · auto-review · 133 / 200k (0%) · ctrl+o transcript"].join("\n");
+  const hint = required(parse(line("/effort <level>")).picker);
+  assert.equal(hint.cancelLabel, "Clear command");
+  assert.equal(hint.cancelKey, "ctrl+u");
+  assert.notEqual(hint.inputHash, parse(line("/effort")).picker?.inputHash);
+  assert.equal(parse(line("/effort <level>"), { status: "working" }).picker?.cancelKey, undefined);
+  for (const value of ["/effort high", "/review <level>", "/effort <level> extra"]) {
+    assert.equal(parse(line(value)).picker?.cancelKey, undefined, value);
+  }
+});
+
+await test("minimal Grok places the model list below the command and keeps partial lists in the terminal", () => {
+  const footer = " ↑/↓ navigate · enter confirm · esc cancel";
+  const grid = [
+    "minimal · /help",
+    "❯" + input,
+    rule,
+    "❯ Grok 4.6           Model description",
+    "  Grok 4.5",
+    "  Local QA (current)",
+    footer,
+  ].join("\n");
+  const picker = required(parse(grid).picker);
+  assert.equal(picker.kind, "grok-model");
+  assert.deepEqual(
+    picker.options.map((o) => [o.text, o.selected, o.current]),
+    [
+      ["Grok 4.6           Model description", true, false],
+      ["Grok 4.5", false, false],
+      ["Local QA", false, true],
+    ],
+  );
+  assert.ok(picker.notice?.includes("default"));
+  assert.equal(picker.cancelLabel, null);
+  for (const line of [
+    grid.replace("minimal · /help", ""),
+    grid.replace(footer, ""),
+    grid.replace("<model>", "chosen"),
+    grid.replace("  Local QA (current)", ""),
+    grid.replace("  Grok 4.5", "❯ Grok 4.5"),
+    grid.replace("❯ Grok", "  Grok"),
+    grid.replace("  Grok 4.5", "  /help"),
+  ])
+    assert.equal(parse(line).picker?.kind, "terminal-only", line);
 });
 
 await test("Grok model choices disclose the saved default and never infer rows in clipped or later stages", () => {
@@ -218,6 +635,22 @@ await test("Grok accepts the first prompt on its signed-in welcome and the next 
   const ghost = [...frame(" Suggested next prompt"), hint].join("\n");
   assert.equal(parse(ghost).picker, null);
   assert.equal(parse(ghost.replace(hint, "Enter:send  │  Shift+Enter/Alt+Enter:newline  │  " + hint)).picker?.kind, "terminal-only");
+});
+
+await test("Grok's stable channel badge leaves the signed-in command editor available only on its welcome screen", () => {
+  const banner = ["│ Grok Build  1.0.116   │", "│ Resume session       ctrl+r  │"];
+  const footer = "        Signed in with API key  │  [stable]";
+  const welcome = [...banner, ...frame(), "", footer].join("\n");
+  assert.equal(parse(welcome).picker, null);
+  assert.equal(parse(welcome).activeModel, "qa-first");
+  for (const other of [
+    welcome.replace("Resume session", "Account"),
+    welcome.replace("Grok Build", "Version"),
+    welcome.replace("Signed in with API key", "Sign in to continue"),
+    welcome + "   Confirm",
+    welcome.replace("❯", "❯ draft"),
+  ])
+    assert.equal(parse(other).picker?.kind, "terminal-only");
 });
 
 await test("Grok's scoped shell approval binds one-time decisions to their exact command", async () => {

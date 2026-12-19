@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { terminalEditor } from "../../../shared/terminal-editor.ts";
+import { displayColumns } from "../../../shared/text-columns.ts";
 import { parseTerminalOutput, reconcileLiveControls } from "../mods/agent-chat/screen/terminal-parser.ts";
 import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
 import { requestControls, requestIdentity } from "../mods/agent-chat/screen/terminal-request.ts";
@@ -15,6 +17,23 @@ const newMenu =
 const cost = "▔▔▔▔▔▔\n Settings  Status   Config   Usage   Stats\n Session\n Estimated cost: $0.0005\n ←/→ to switch · Esc to close";
 const approval =
   "─────────────────\nBash command\nWrite a file\n╌╌╌╌╌╌╌\nprintf fixture > temp.txt\n╌╌╌╌╌╌╌\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to this project\n  3. No\n\nEsc to cancel · Tab to amend";
+
+await test("Claude onboarding owns the editor and never mirrors the API key confirmation", () => {
+  const welcome = "Welcome to Claude Code v2.1.339\n\n";
+  const style =
+    "Choose the text style that looks best with your terminal\nTo change this later, run /theme\n❯ ✔ Auto (match terminal)\nSyntax theme: Monokai Extended (ctrl+t to disable)";
+  const key =
+    "Detected a custom API key in your environment\nANTHROPIC_API_KEY: sk-ant-...-test-marker\nDo you want to use this API key?\n  Yes\n❯ No (recommended)\nEnter to confirm · Esc to cancel";
+  const notes = "Security notes:\n 1. Claude can make mistakes.\n Press Enter to continue";
+  for (const screen of [welcome + style, welcome + notes, welcome + key, key]) {
+    const result = parseTerminalOutput(screen, { agentKey: "claude", status: null });
+    assert.equal(result.meta.picker?.kind, "terminal-only");
+    assert.equal(result.meta.picker?.options.length, 0);
+    assert.doesNotMatch(JSON.stringify(result), /test-marker/);
+    const ready = parse(screen + "\n───────────\n❯\n───────────\n  ? for shortcuts", "claude");
+    assert.equal(ready.picker, null);
+  }
+});
 
 await test("current Claude and Codex command panels own input and expire with the native screen", () => {
   const modal = parse(cost, "claude");
@@ -37,6 +56,73 @@ await test("current Claude and Codex command panels own input and expire with th
   const resume =
     "Resume a previous session\nNo sessions yet\nenter resume   esc exit   ^c exit   tab focus sort/filter   ←/→ change option\n^o comfortable view   ^t transcript   ^e expand   ↑/↓ browse";
   assert.equal(parse(resume, "codex").picker?.kind, "command-panel");
+});
+
+function changesPane(rows: string[]) {
+  const right = [
+    "              ✕",
+    "1 file changed         source: Current ▾",
+    "no commits yet — showing staged and new files",
+    "",
+    "header.ts",
+  ];
+  return [...right.map(() => ""), ...rows].map((row, i) => row.padEnd(80) + "│" + (right[i] || "")).join("\n");
+}
+
+await test("Claude's Changes pane cannot conceal composer input or contribute file names to the chat", () => {
+  const grid = (value: string) =>
+    [
+      changesPane(["● Done", ""]).replace("source: Current", "/diff to close  source: Current"),
+      "────────────────────",
+      "❯ " + value,
+      "────────────────────",
+      "  ⏸ manual mode on · ? for shortcuts",
+    ].join("\n");
+  const draft = grid("draft │ 本文");
+  assert.equal(terminalEditor(draft.split("\n"), "claude")?.value, "draft │ 本文");
+  const meta = parse(draft, "claude");
+  assert.equal(meta.picker?.title, "Unsent terminal input");
+  assert.doesNotMatch(meta.rawClean, /draft|header\.ts/);
+  assert.equal(terminalEditor(grid("").split("\n"), "claude")?.value, "");
+  assert.equal(parse(grid(""), "claude").picker, null);
+  const ordinary = "────────────────────\n❯ draft │ 1 file changed      source: Current ▾\n────────────────────\n  ⏸ manual mode on";
+  assert.match(terminalEditor(ordinary.split("\n"), "claude")?.value ?? "", /source: Current ▾/);
+});
+
+await test("Claude's edit prompt keeps diff and scope across a sidebar and a wrapped footer", () => {
+  const body = [
+    "────────────────────",
+    " Edit file",
+    " text.txt",
+    "",
+    "╌╌╌╌╌╌╌",
+    " 1 -before",
+    " 1 +日本語 │ after",
+    "╌╌╌╌╌╌╌",
+    "",
+    " Do you want to make this edit to",
+    " text.txt?",
+    " ❯ 1. Yes",
+    "   2. Yes, and switch to accept edits",
+    "      for this session (shift+tab)",
+    "   3. No",
+    "",
+    " Tab to amend · Esc to",
+    " cancel",
+  ];
+  for (const text of [body.join("\n"), changesPane(body)]) {
+    const prompt = parse(text, "claude", "blocked");
+    assert.equal(prompt.approvalKind, "claude-permission");
+    assert.ok(prompt.approvalLines.includes(" 1 +日本語 │ after"));
+    assert.deepEqual(
+      requestControls(prompt.approvalKind, prompt.approvalLines).map((r) => r.label),
+      ["Yes", "Yes, and switch to accept edits for this session (shift+tab)", "No", "Cancel"],
+    );
+    assert.notEqual(requestIdentity(prompt), requestIdentity(parse(text.replace("after", "changed"), "claude", "blocked")));
+    assert.notEqual(requestIdentity(prompt), requestIdentity(parse(text.replaceAll("text.txt", "main.txt"), "claude", "blocked")));
+    assert.notEqual(parse(text.replace("Edit file", ""), "claude", "blocked").approvalKind, "claude-permission");
+    assert.notEqual(parse(text.replace("╌╌╌╌╌╌╌", ""), "claude", "blocked").approvalKind, "claude-permission");
+  }
 });
 
 await test("Claude Bash permission captures the exact command and commits only a revalidated choice", async () => {
@@ -68,11 +154,136 @@ await test("Claude Bash permission captures the exact command and commits only a
   assert.deepEqual(writes, [["keys", "t1", "down", "down"]]);
 });
 
+const question = "──────────────\n  Ask · Fruit\n\n  Which fruit?\n";
+const choose = question + "  ❯ 1. Apple\n       Red\n    2. Type something else\n\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
+const other =
+  question + "    1. Apple\n       Red\n  ❯ 2. Type something else\n\n  Enter to submit · ctrl+g to edit in Vim · Esc to cancel";
+const several =
+  question +
+  "  ❯ 1. [ ] Apple\n           Red\n    2. [✔] Kiwi\n           Green\n    3. [ ] Type something else\n       Submit\n\n  ↑/↓ to navigate · Space to toggle · Esc to cancel";
+
+await test("Claude without a title report handles wrapped questions and keeps native drafts out of chat", () => {
+  const parseQuiet = (input: string) => parseTerminalOutput(input, { agentKey: "claude", status: null });
+  assert.equal(parseQuiet(choose).meta.approvalKind, "claude-question");
+  assert.equal(parseQuiet(several).meta.approvalKind, "claude-question");
+  for (const input of [
+    other,
+    other.replace(" · Esc to cancel", " ·\n  Esc to cancel"),
+    other
+      .replace("Ask · Fruit", "Ask ·\n  Fruit")
+      .replace(
+        "Enter to submit · ctrl+g to edit in Vim · Esc to cancel",
+        "Enter to\n  submit ·\n  ctrl+g to\n  edit in\n  Vim · Esc\n  to cancel",
+      ),
+  ]) {
+    assert.equal(parseQuiet(input).meta.approvalKind, "claude-answer");
+    const draft = input.replace("Type something else", "private note");
+    for (const text of [draft, draft.slice(draft.indexOf("Which fruit?"))]) {
+      const result = parseQuiet(text);
+      assert.equal(result.meta.approvalKind, "claude-input");
+      assert.doesNotMatch(JSON.stringify(result), /private note/);
+      assert.deepEqual(requestControls("claude-input", result.meta.approvalLines), []);
+    }
+    const next = parseQuiet(draft + "\n──────────────\n❯ \n──────────────\n  ? for shortcuts");
+    assert.ok(!next.meta.approvalKind);
+  }
+});
+
 await test("Codex fingerprints include turns shown by a daemon-backed client", () => {
   const meta = parse("› LIVE_SWITCH_B\n\n• ACK_LIVE_SWITCH_B\n\nWorked for <1s\n› Ask Codex to do anything", "codex");
   assert.ok(meta.fingerprint.includes("ACK_LIVE_SWITCH_B"));
   assert.ok(meta.fingerprint.includes("LIVE_SWITCH_B"));
   assert.ok(!meta.fingerprint.includes("Ask Codex to do anything"));
+});
+
+await test("a pinned Codex prompt above a clipped answer never absorbs the visible answer", () => {
+  const prompt = "same message in two tabs";
+  const rows = [
+    "› " + prompt,
+    "  44. Current reply",
+    "  45. Still the reply",
+    "",
+    "  Last line",
+    "  └ Tip: Use /fork to branch the current chat into a new one.",
+    "",
+    "  Worked for <1s • 17:04",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  gpt-5.4 default · /project",
+  ];
+  for (const sentPrompts of [[], [prompt]]) {
+    const { messages } = parseTerminalOutput(rows.join("\n"), { agentKey: "codex", status: "done", sentPrompts });
+    assert.deepEqual(
+      messages.map((m) => (m.role === "user" ? m.text : m.markdown)),
+      [prompt, "44. Current reply\n45. Still the reply\n\nLast line"],
+    );
+  }
+  const normal = ["› first line", "  second line", "", "• The reply", "", ...rows.slice(6)];
+  const { messages } = parseTerminalOutput(normal.join("\n"), { agentKey: "codex", status: "done" });
+  assert.deepEqual(
+    messages.map((m) => (m.role === "user" ? m.text : m.markdown)),
+    ["first line\nsecond line", "The reply"],
+  );
+});
+
+await test("a clipped Codex command still identifies its saved output after the header scrolls away", () => {
+  const output = Array.from({ length: 24 }, (_, i) => "    " + (4073 + i));
+  const grid = [
+    "    24",
+    "    … +4049 lines (^t to view",
+    "    transcript)",
+    ...output,
+    "",
+    "  Worked for <1s • 22:49",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  gpt-5.4 default · /repo",
+  ];
+  const tail = parse(grid.join("\n"), "codex").fingerprint;
+  assert.ok(tail.some((line) => line.endsWith("4094\\n4095\\n4096")));
+  const full = parse(
+    ["› earlier message 1", "› earlier message 2", "› earlier message 3", "• You ran seq 1 4096", "  └ 1", ...grid].join("\n"),
+    "codex",
+  );
+  assert.equal(full.fingerprint[0], "seq 1 4096");
+});
+
+await test("Codex startup tips and repeated list items never displace the user's turn", () => {
+  const raw = [
+    "  >_ OpenAI Codex (v0.177.3)",
+    "     /project",
+    "",
+    "  Tip: Press ^o to copy the latest agent response as Markdown.",
+    "",
+    "› after codex branch switch",
+    "",
+    "• Demo reply for after codex branch switch.",
+    "",
+    "  One → two → three.",
+    "",
+    "  • With markup",
+    "  • And a second item",
+    "",
+    "  Worked for <1s • 10:48",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  gpt-5.4 default · /project",
+    "  ← for agents · ? for shortcuts",
+  ].join("\n");
+  const { meta, messages } = parseTerminalOutput(raw, { agentKey: "codex", status: "idle" });
+  assert.equal(meta.fingerprint[0], "after codex branch switch");
+  assert.deepEqual(
+    messages.map((m) => m.role),
+    ["user", "assistant"],
+  );
+  const assistant = messages[1];
+  assert.ok(assistant?.role === "assistant");
+  assert.match(assistant.markdown, /^Demo reply/);
+  assert.match(assistant.markdown, /- With markup\n- And a second item/);
+  assert.doesNotMatch(assistant.markdown, /Worked for/);
 });
 
 await test("nested Codex review inputs and the full access confirmation retain their native scope", () => {
@@ -135,6 +346,25 @@ await test("native commands outside the catalog retain their own terminal input"
   assert.ok(!prompt.rawClean.includes("private-path"));
 });
 
+await test("Codex side chat stays separate with a numbered, compressed, or hidden switching hint", () => {
+  const prompt = "› Ask a follow-up question\n\n  gpt-5.4 default · /tmp/chat · Agent\n  ";
+  const main = "› Ask Codex to do anything\n\n  gpt-5.4 default · /tmp/chat\n  ← for agents · ? for shortcuts · ^/ for side";
+  for (const screen of [
+    prompt + "← for agents · ? for shortcuts · Side 1/1 from main thread · ^/ to cycle · ^c to close",
+    prompt + "← for agents · Side 1/1 from main thread · ^/ to cycle · ^c to close ⚠ 1",
+    prompt + "← for agents · ? for shortcuts  ⚠ 1",
+    prompt.replace("Ask a follow-up question", "a private note") + "Side 1/2 from main thread · ^/ to cycle · ^c to close",
+    prompt.replace("Ask a follow-up question", "a private note") + "Side 1/2 from main thread · ctrl+/ to cycle · ctrl+c to close",
+  ]) {
+    const state = parseTerminalOutput(screen, { agentKey: "codex" });
+    assert.equal(state.meta.sideChat, true, screen);
+    assert.equal(state.meta.picker?.kind, "terminal-only");
+    assert.equal(state.meta.rawClean, "");
+    assert.deepEqual(state.messages, []);
+    assert.ok(!parse(screen + "\n" + main, "codex").sideChat);
+  }
+});
+
 await test("a Codex side chat cannot accept a message or interrupt meant for the saved main thread", async () => {
   const main = "› In the main thread\n• Main answer\n› Ask Codex to do anything\n← for agents · ? for shortcuts";
   const side =
@@ -157,6 +387,245 @@ await test("a Codex side chat cannot accept a message or interrupt meant for the
   await assert.rejects(sendVerifiedAction(request, { kind: "message", text: "Main thread only" }, controls), /changed/);
   core.status.state = "working";
   await assert.rejects(sendVerifiedAction(request, { kind: "interrupt" }, controls), /changed/);
+});
+
+await test("OpenCode keeps sidebar titles, token counts and MCP state out of the live conversation", () => {
+  for (const width of [115, 161]) {
+    const row = (left: string, right: string) => left + " ".repeat(width + 2 - displayColumns(left)) + right;
+    const question = "他にもうバグは無さそうですか？🌱\n改行 ‘引用’";
+    const reply = "確認完了 🌱";
+    const raw = [
+      row("  ┃", "Not the reply"),
+      "  ┃  他にもうバグは無さそうですか？🌱",
+      row("  ┃  改行 ‘引用’", "Context"),
+      row("  ┃", "133 tokens"),
+      row("", "0% used"),
+      "     " + reply,
+      row("", "MCP"),
+      row("     Build · QA Two · 780ms", "• server                Connecting"),
+      "",
+      "  ┃",
+      "  ┃",
+      "  ┃",
+      "  ┃  Build · QA Two",
+      "  ╹" + "▀".repeat(width - 5),
+      row("  C:\\work:main      ctrl+p commands", "C:\\work:main"),
+    ].join("\n");
+    for (const columns of [width + 42, undefined]) {
+      const { meta, messages } = parseTerminalOutput(raw, { agentKey: "opencode", status: "idle", columns });
+      assert.equal(meta.conversationHint, question);
+      assert.deepEqual(
+        messages.map((m) => (m.role === "user" ? m.text : m.markdown)),
+        [question, reply],
+      );
+      assert.doesNotMatch(JSON.stringify(meta.fingerprint), /Not the reply|Context|133 tokens|MCP|Connecting/);
+      assert.equal(meta.openCodeEnd?.tail, reply);
+    }
+  }
+});
+
+await test("OpenCode matches older turns while the jump button covers the edge of the next question", () => {
+  const lines = [
+    " ┃",
+    " ┃  前の質問",
+    " ┃",
+    "",
+    "    Jump to latest ↓",
+    "",
+    " ┃",
+    " ┃  続きと",
+    " ┃  回答",
+    " ┃",
+    "",
+    "    Earlier reply",
+    "",
+    "    Build · QA Two · 625ms",
+    "",
+  ];
+  const input = [" ┃", " ┃", " ┃", " ┃ QA Two · medium", " ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", " /…/repo"];
+  const parse = (middle: string[]) =>
+    parseTerminalOutput([...lines, ...middle, ...input].join("\n"), { agentKey: "opencode", status: "idle" });
+  for (const label of ["Jump to latest ↓", "Jump to", "Jump", "Loading session history…"]) {
+    const { meta, messages } = parse([" ┃", "     " + label]);
+    assert.deepEqual(meta.openCodeHistory, ["前の質問", "続きと\n回答"]);
+    assert.equal(meta.openCodeEnd, undefined);
+    assert.deepEqual(meta.fingerprint, parse([""]).meta.fingerprint);
+    assert.deepEqual(
+      messages.map((m) => (m.role === "user" ? m.text : m.markdown)),
+      ["前の質問", "Jump to latest ↓", "続きと\n回答", "Earlier reply"],
+    );
+  }
+  assert.equal(parse([""]).meta.openCodeHistory, undefined);
+  assert.equal(parse([""]).meta.openCodeEnd?.tail, "Earlier reply");
+});
+
+await test("OpenCode recognizes an interrupted turn across narrow grid rows and hc wrap flags with a draft", () => {
+  for (const [width, answer, footer] of [
+    [10, ["Strea", "ming", "15"], ["Build", "· 13.", "1s ·", "inter", "rupte", "d"]],
+    [12, ["Streami", "ng 15"], ["Build ·", "13.1s ·", "interru", "pted"]],
+    [18, ["Streaming 15"], ["Build · 13.1s", "· interrupted"]],
+    [23, ["Streaming 15"], ["Build · 13.1s ·", "interrupted"]],
+    [38, ["Streaming 15"], ["Build · QA Two · 13.1s ·", "interrupted"]],
+  ] as const) {
+    const input = [" ┃", " ┃ unsent", " ┃", " ┃ QA Two", " ╹" + "▀".repeat(width - 3), " /…/repo"];
+    const rows = [...answer, "", ...footer].map((row) => row && "    " + row);
+    for (const output of [
+      rows,
+      [
+        rows
+          .map((line) => line.padEnd(width))
+          .join("")
+          .trimEnd(),
+      ],
+    ]) {
+      const { meta, messages } = parseTerminalOutput([...output, ...input].join("\n"), { agentKey: "opencode", status: "idle" });
+      assert.equal(meta.picker?.terminalInput, true);
+      assert.equal(meta.openCodeEnd?.interrupted, true);
+      assert.equal(meta.openCodeEnd?.tail.replace(/\s/g, ""), "Streaming15");
+      assert.doesNotMatch(JSON.stringify(messages), /interru|Build ·|unsent/);
+    }
+  }
+});
+
+await test("OpenCode keeps the next boxed question after an interrupted answer", () => {
+  const raw = [
+    "    Reply text",
+    "",
+    "    Build · 13.1s",
+    "    · interrupted",
+    "",
+    " ┃",
+    " ┃  Follow-up",
+    " ┃",
+    "",
+    " ┃",
+    " ┃",
+    " ┃",
+    " ┃ QA Two",
+    " ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    " /…/repo",
+  ];
+  const { meta } = parseTerminalOutput(raw.join("\n"), { agentKey: "opencode", status: "working" });
+  assert.equal(meta.conversationHint, "Follow-up");
+  assert.equal(meta.openCodeEnd, undefined);
+});
+
+await test("OpenCode matches the visible question even when different replies end with identical lines", () => {
+  for (const indent of [" ", "  "]) {
+    const edge = indent + "┃";
+    const text = indent + "   ";
+    const raw = [
+      edge,
+      edge + "  前の質問",
+      edge,
+      "",
+      text + "Earlier reply",
+      "",
+      edge,
+      edge + "  QA-882 新規",
+      edge + "  セッション",
+      edge,
+      "",
+      text + "First **paragraph**.",
+      "",
+      text + "- With markup",
+      text + "- And a second item",
+      "",
+      text + "Build · QA Two",
+      "",
+      edge,
+      edge + "  private draft",
+      edge,
+      edge + indent + (indent.length === 1 ? "QA Two · medium" : "Build · QA Two Local · medium"),
+      indent + "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+      indent.length === 1 ? " /…/repo" : "  ctrl+p commands",
+    ].join("\n");
+    const { meta, messages } = parseTerminalOutput(raw, { agentKey: "opencode", status: "idle" });
+    assert.equal(meta.conversationHint, "QA-882 新規\nセッション");
+    assert.equal(meta.picker?.title, "Unsent terminal input");
+    assert.ok(!JSON.stringify({ meta, messages }).includes("private draft"));
+    assert.deepEqual(
+      messages.map((m) => [m.role, m.role === "user" ? m.text : m.markdown]),
+      [
+        ["user", "前の質問"],
+        ["assistant", "Earlier reply"],
+        ["user", "QA-882 新規\nセッション"],
+        ["assistant", "First **paragraph**.\n\n- With markup\n- And a second item"],
+      ],
+    );
+    assert.equal(parse([edge, edge + "  $ printf hello", edge, edge + "  hello", edge].join("\n"), "opencode").conversationHint, null);
+  }
+});
+
+await test("Codex folds terminal patch rows and command summaries separately from the surrounding reply", () => {
+  const lines = [
+    "› 修正して",
+    "",
+    "• Show details と Ran 2 commands の見え方を調べます。",
+    "    ▸ Ran 2 commands",
+    "",
+    "• Edited 2 files (+3 -1)",
+    "  └ src/state.ts (+2 -1)",
+    "    3804 +    const multi = true",
+    "         ⋮",
+    "    3877 -    if (selected) send()",
+    "",
+    "  └ tests/action.ts (+1 -0)",
+    "    2025 +test('answer', () => {})",
+    "    + Show details",
+    "    ▸ 31 more lines · Ran 3 commands",
+    "",
+    "• 修正しました。",
+    "",
+    "• Working (1m 12s • esc to interrupt)",
+    "  └ Reading files",
+  ];
+  for (const start of [0, 6, 7, 10, 11]) {
+    const { messages } = parseTerminalOutput(lines.slice(start).join("\n"), { agentKey: "codex", status: "working" });
+    const answer = messages.at(-1);
+    assert.ok(answer?.role === "assistant");
+    assert.equal(answer.markdown, start === 0 ? lines[2]?.slice(2) + "\n\n修正しました。" : "修正しました。");
+    assert.match(JSON.stringify(answer.activities), /test\('answer'/u);
+    assert.equal(answer.activities.at(-1)?.title, "31 more lines · Ran 3 commands");
+  }
+  const code = ["```text", ...lines.slice(5, 14), "```"].join("\n");
+  const fenced = parseTerminalOutput(code, { agentKey: "codex" }).messages[0];
+  assert.ok(fenced?.role === "assistant");
+  assert.equal(fenced.markdown, code);
+});
+
+await test("live status stays out of chat and previews without eating the last sentence of an answer", () => {
+  for (const line of ["• Working", "◦ Working…", "• Working (1m 30s)", "• Working (3s • esc to interrupt)", "• Thinking..."]) {
+    const { messages, meta } = parseTerminalOutput("› A question\n\n" + line, { agentKey: "codex", status: "working" });
+    assert.deepEqual(
+      messages.map((m) => m.role),
+      ["user"],
+      line,
+    );
+    assert.doesNotMatch(meta.outputPreview ?? "", /Working|Thinking/);
+  }
+  for (const [agentKey, bullet] of [
+    ["claude", "●"],
+    ["codex", "•"],
+  ] as const) {
+    for (const status of ["working", "done"]) {
+      for (const text of [
+        "Working with files is safe.",
+        "Working directory (main)",
+        "Reading the parser.",
+        "Writing tests.",
+        ...(status === "done" ? ["Working"] : []),
+      ]) {
+        const { messages, meta } = parseTerminalOutput(bullet + " " + text, { agentKey, status });
+        assert.equal(meta.activity, null, text);
+        assert.ok(meta.outputPreview?.includes(text), text);
+        assert.ok(
+          messages.some((m) => m.role === "assistant" && m.markdown.includes(text)),
+          text,
+        );
+      }
+    }
+  }
 });
 
 await test("Claude Code's spinner line is the working activity whatever verb it picks", () => {

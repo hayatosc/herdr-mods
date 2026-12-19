@@ -2,6 +2,8 @@ import { required } from "./required.ts";
 import type { Action } from "../mods/agent-chat/screen/terminal-action.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { terminalEditor } from "../../../shared/terminal-editor.ts";
+import { displayColumns } from "../../../shared/text-columns.ts";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 import { sessionTelemetry } from "../mods/agent-chat/screen/model-picker.ts";
 import { pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
@@ -63,6 +65,12 @@ await test("window usage comes from the harness's live footer, not percentages i
   assert.equal(parse(["Opus 5.5 │ 36% (72k/200k)"], "claude").context, "36% (72k/200k)");
   assert.equal(parse(["GPT-6.2-Astra high · /work · Context 45% used"], "codex").context, "Context 45% used");
   assert.equal(parse(["72% context left · ? for shortcuts"], "codex").context, "72% context left");
+  assert.equal(parse(["› test", "", "  main", "  Context 10%", "  used", "           ⚠ 1"], "codex").context, "Context 10% used");
+  assert.equal(
+    parse(["› test", "", "  /tmp/repo · Context 57% left · main", "  ← for agents · ? for shortcuts"], "codex").context,
+    "Context 57% left",
+  );
+  assert.equal(parse(["› test", "", "             100% context left · ⚠ 1 warning · f2 to view"], "codex").context, "100% context left");
   assert.equal(parse([" /work │ 5h 100% (resets 15:00)"], "agy").context, null);
   assert.equal(parse(["0.0%/128k (auto)    beta/v2", "The next turn has started."], "pi").context, null);
 });
@@ -78,6 +86,17 @@ await test("Pi's context, cache-hit percentage, cost, routed model and unknown u
     assert.equal(visible.context, expected);
     assert.equal(visible.activeModel, "router • medium");
     assert.equal(visible.modelProvider, "lab");
+  }
+});
+
+await test("Pi's cropped model and context do not overwrite the recorded name or invent a context limit", () => {
+  for (const text of ["30.6%/16k (auto)  d", "30.6%/16k (auto)  de", "30.6%/16k (auto)  demo-", "30.6%/16..."]) {
+    const line = "─".repeat(text.length);
+    const meta = parse([line, "", line, "/work", text], "pi");
+    const current = sessionTelemetry(meta, { model: "demo-qa", provider: "localdemo" });
+    assert.equal(current.model, "demo-qa");
+    assert.equal(current.modelProvider, "localdemo");
+    assert.equal(current.context, text.endsWith("...") ? null : "30.6%/16k");
   }
 });
 
@@ -157,6 +176,19 @@ await test("Claude applies a session-only choice and ignores wrapped option desc
   await assert.rejects(dispatch(claude, adjusted, "claude", { kind: "key", key: "enter" }), /changed/);
   assert.equal(parse(["⎿  Set model to Sonnet 5.5 for this session only"], "claude").model, "Sonnet 5.5");
   assert.equal(parse(["I considered using gpt-6 or claude-sonnet-4."], "claude").model, null);
+});
+
+await test("Claude's newest model confirmation supersedes an older named model, including custom providers", () => {
+  const older = "  ⎿  Set model to Haiku 5.5 for this session only with medium effort";
+  for (const suffix of [" and saved as your default for new sessions", " for this session only with medium effort", ""]) {
+    const model = "qa/claude-local:2";
+    const meta = parse([older, "❯ /model " + model, "  ⎿  Set model to " + model + suffix], "claude");
+    assert.equal(meta.activeModel, model);
+    assert.equal(sessionTelemetry(meta, { model: "Haiku 5.5", context: "8%" }).context, null);
+  }
+  assert.equal(parse([older, "  ⎿  Switched to plan mode"], "claude").activeModel, "Haiku 5.5");
+  assert.equal(parse([older, "  ⎿  Set model to unknown…"], "claude").activeModel, null);
+  assert.equal(parse(["● Set model to qa-local"], "claude").activeModel, null);
 });
 
 await test("a dismissed native model picker cannot become the next approval", () => {
@@ -293,6 +325,47 @@ await test("OpenCode crops the modal against underlying chat and skips non-selec
   assert.equal(parse(["  ┃  Build · Iris Large Loopback QA"], "opencode").activeModel, "Iris Large Loopback QA");
 });
 
+await test("OpenCode model labels come from the framed status even when the agent and provider names are hidden", () => {
+  const input = "draft · private";
+  for (const [mode, model] of [
+    ["QA Demo", "QA Demo"],
+    ["QA Two · medium", "QA Two · medium"],
+    ["Shell", null],
+  ] as const) {
+    const lines = [" ┃", " ┃ " + input, " ┃", " ┃ " + mode, " ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", " /…/sim/test"];
+    const meta = parse(lines, "opencode");
+    assert.equal(meta.activeModel, model);
+    assert.ok(!JSON.stringify(meta).includes("private"));
+  }
+  const full = ["  ┃", "  ┃  " + input, "  ┃", "  ┃  Plan · QA Two Local · medium", "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", "  ctrl+p commands"];
+  assert.equal(parse(full, "opencode").activeModel, "QA Two Local · medium");
+});
+
+await test("OpenCode keeps a filtered dialog private when hc joins the search, results and underlying conversation", () => {
+  const columns = 64;
+  const footer = ["  ┃", "  ┃", "  ┃  Build · QA Two", "  ╹" + "▀".repeat(columns - 5), "  /repo   shift+tab agents  ctrl+p commands"];
+  const panel = ["  ┃  QA 039     private-filter                 esc", "  ┃", "                No results found", ""];
+  for (const reply of ["    Prior answer", "    受信しました 🍀"]) {
+    const pad = (line: string) => line + " ".repeat(columns - displayColumns(line));
+    const painted = [reply, ...panel, "  ┃"];
+    const history = ["  ┃", "  ┃  earlier message", "  ┃", "", reply, "", "  ┃"].map(pad).join("").trimEnd();
+    for (const value of ["", "my draft"]) {
+      const closed = [history, "  ┃  " + value, ...footer.slice(1)];
+      assert.equal(terminalEditor(closed, "opencode", { columns })?.value, value);
+      const { meta } = parseTerminalOutput(closed.join("\n"), { agentKey: "opencode", columns, status: "idle" });
+      assert.equal(Boolean(meta.picker), !!value);
+      assert.doesNotMatch(meta.rawClean, /my draft/);
+    }
+    for (const top of [painted, [painted.map(pad).join("").trimEnd()], [painted.slice(0, 4).map(pad).join("").trimEnd(), "", "  ┃"]]) {
+      const lines = [...top, ...footer];
+      const parsed = parseTerminalOutput(lines.join("\n"), { agentKey: "opencode", status: "idle", columns });
+      assert.equal(parsed.meta.picker?.kind, "terminal-only");
+      assert.doesNotMatch(JSON.stringify(parsed), /private-filter/);
+      assert.equal(terminalEditor(lines, "opencode", { columns }), null);
+    }
+  }
+});
+
 await test("OpenCode pairing and update panels own input and pairing details stay in the terminal", () => {
   const pad = " ".repeat(20);
   const row = (text: string, right = "") => pad + text.padEnd(50, " ") + right;
@@ -310,6 +383,23 @@ await test("OpenCode pairing and update panels own input and pairing details sta
   const update = [row("Update", "esc"), row("A new version of OpenCode is available."), row("Review the update")].join("\n");
   assert.equal(parseTerminalOutput(update, { agentKey: "opencode", status: "idle" }).meta.picker?.title, "Update OpenCode");
   assert.equal(parseTerminalOutput(row("Update", "esc") + "\nordinary output", { agentKey: "opencode" }).meta.picker, null);
+});
+
+await test("OpenCode task panes retain the keyboard until both the output and list are closed", () => {
+  for (const lines of [
+    ["  ┃  Subagents  Shell  Terminals                esc", "  ┃  private", "  ┃  tabs ←/→"],
+    [" ┃  Subagent  Shel  Terminaesc", " ┃  s         l     ls", " ┃  private", " ┃  output  kill  tabs", " ┃  enter ctrl+d ←/→"],
+    ["    Shell output  Running esc", "    private", "    follow end   copy command c", " ┃", " ┃  output enter  kill ctrl+d  tabs ←/→"],
+  ]) {
+    const grid = ["Previous reply", ...lines, "  ┃"];
+    const pane = parse(grid, "opencode");
+    assert.equal(pane.picker?.kind, "terminal-only");
+    assert.ok(!pane.rawClean.includes("private"));
+    assert.equal(
+      parse([...grid, "", "  ┃", "  ┃", "  ┃", "  ┃  Build · QA Demo", "  ╹▀▀▀▀▀▀▀▀", "  ctrl+p commands"], "opencode").picker,
+      null,
+    );
+  }
 });
 
 await test("Pi extension paging only moves toward offscreen options from a verified position", async () => {

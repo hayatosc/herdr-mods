@@ -25,6 +25,142 @@ const keep = dialog([" Which branch?"], [" → Keep the current branch", "   Sta
 const start = dialog([" Which branch?"], ["   Keep the current branch", " → Start a new branch", "   Cancel review"]);
 const parse = (screen: string, status = "idle") => parseTerminalOutput(screen, { agentKey: "pi", status });
 
+await test("Pi project trust stays in the terminal even when wrapping scrolls its heading away", () => {
+  const hint = "↑↓ navigate  enter select  escape/ctrl+c cancel";
+  const title = " Trust project folder?\n /project/private-folder";
+  const choices = " → Trust\n   Do not trust (this session only)";
+  for (const [width, text] of [
+    [203, title + "\n" + choices],
+    [47, title + "\n" + choices],
+    [15, choices],
+    [2, "trust(this session only)"],
+  ] as const) {
+    const wrap = (s: string) => s.match(new RegExp(".{1," + width + "}", "gu"))?.join("\n");
+    const border = rule.slice(0, width);
+    const shell = "PS C:\\scratch> $env:VARIABLE='before-launch'; & pi.exe";
+    const screen = [width === 203 ? shell : "", border, wrap(text), "", wrap(hint), "", border].join("\n");
+    const { messages, meta } = parseTerminalOutput(screen, { agentKey: "pi", status: null });
+    assert.equal(meta.picker?.kind, "terminal-only");
+    assert.equal(meta.picker?.title, "Pi project trust");
+    assert.deepEqual(messages, []);
+    assert.doesNotMatch(JSON.stringify(meta), /private-folder|before-launch/);
+  }
+  assert.notEqual(parse(dialog([title], [choices])).meta.picker?.title, "Pi project trust");
+});
+
+await test("Pi clips its live and final speed rows to the grid without releasing the terminal draft", () => {
+  for (const width of [11, 19, 26, 33, 38, 45, 50, 56]) {
+    const clip = (line: string, cells = width) => (line.length > cells ? line.slice(0, cells - 3) + "..." : line);
+    const bar = "─".repeat(width);
+    for (const meter of [
+      "⚡ streaming... · session ~22.5 tok/s",
+      "⚡ ~1.9 tok/s · avg ~2.1 tok/s (38 tok) · session ~14.6 tok/s",
+      "⚡ 85.8 tok/s (24t in 0.3s) · session 20.1 tok/s",
+      "RTK disabled: rtk binary not found in PATH ⚡ ~1.9 tok/s · avg ~2.1 tok/s (38 tok)",
+    ]) {
+      const working = meter.startsWith("⚡ ~") || meter.includes("streaming");
+      const spinner = width < 16 ? "── ⠴ " : "── ⠴ Working ";
+      const top = working ? spinner.padEnd(width, "─") : bar;
+      const telemetry = clip("↑13k ↓3.1k 0.8%/16k (auto)");
+      const truncated = clip(meter, meter.indexOf("⚡") < width - 3 ? width - 1 : width);
+      const screen = (text: string) => [top, text, bar, "/project", telemetry, truncated].join("\n");
+      const status = working ? "working" : "done";
+      assert.equal(parse(screen("draft"), status).meta.picker?.terminalInput, true, truncated);
+      assert.equal(parse(screen(""), status).meta.picker, null, truncated);
+      if (width >= 26) assert.equal(parse(screen(""), status).meta.context, "0.8%/16k", truncated);
+    }
+  }
+  for (const line of ["⚡ ~1.9 tok/s · avg ~2.1 tok/s...", "⚡ the command finished...", "RTK updated the file..."]) {
+    assert.equal(parse(keep + "\n" + line).meta.picker, null, line);
+  }
+});
+
+await test("a short Pi fork menu can lose the cursor and closing rule without becoming a conversation", () => {
+  const rows = [
+    "Previous reply",
+    " Fork from Message",
+    " Select a user message to copy the active path up to that point into a new session",
+    "",
+    rule,
+    "",
+    "  earlier question",
+    "  Message 11 of 20",
+    "",
+  ];
+  for (const suffix of [[], ["› latest question", "  Message 20 of 20", ""]]) {
+    const screen = [...rows, ...suffix, "/tmp/example (main)"].join("\n");
+    const result = parse(screen, "done");
+    assert.equal(result.meta.picker?.kind, "terminal-only");
+    assert.equal(result.meta.picker?.title, "Fork from a message");
+    assert.equal(result.meta.rawClean.trim(), "Previous reply");
+    assert.equal(parse(screen + "\n0.3%/128k (auto)           model", "done").meta.picker?.title, "Fork from a message");
+    assert.doesNotMatch(JSON.stringify(result.messages), /earlier question|latest question|Message 11|Fork from/);
+    assert.equal(parse(screen + "\nagent resumed").meta.picker, null);
+    assert.equal(parse(screen + "\n" + rule + "\n\n" + rule + "\n/project\n0.1%/1k (auto)   m").meta.picker, null);
+    assert.equal(parse(screen.replace("Fork from Message", "Example menu")).meta.picker, null);
+  }
+});
+
+await test("Pi input labels and submit hints can wrap without changing the question", () => {
+  const input = (title: string[], field: string[], footer = " enter submit  escape/ctrl+c cancel") =>
+    parse(dialog(title, field, footer)).meta;
+  const wide = input([" Name a fruit or vegetable."], [">"]);
+  const narrow = input([" Name a fruit", " or vegetable."], [">"], " enter submit  escape/ctrl+c\n cancel");
+  assert.equal(narrow.approvalKind, "pi-answer");
+  assert.deepEqual(narrow.approvalLines, wide.approvalLines);
+  const draft = input([" Name a fruit", " or vegetable."], ["> already typed"]);
+  assert.equal(draft.approvalKind, "pi-input");
+  assert.equal(draft.rawClean.trim(), "Previous conversation");
+  assert.equal(input([" Name a fruit", " or vegetable."], [">", "continuation"]).approvalKind, "pi-input");
+  assert.notEqual(input([" Name a fruit"], [">"], " f4 submit  escape/ctrl+c cancel").approvalKind, "pi-answer");
+});
+
+await test("Pi's multiline extension editor stays in the terminal and out of conversation history", () => {
+  const editor = dialog(
+    [" Edit the sample"],
+    [rule, "First line", "Second line", rule],
+    " enter submit  shift+enter/ctrl+j newline  escape/ctrl+c cancel  ctrl+g\n external editor",
+  );
+  for (const status of ["blocked", "idle"]) {
+    const parsed = parse(editor, status);
+    assert.equal(parsed.meta.picker?.kind, "terminal-only");
+    assert.equal(parsed.meta.picker?.title, "Edit text in Pi");
+    assert.doesNotMatch(JSON.stringify(parsed), /First line|Second line/);
+    assert.equal(parse(editor + "\n" + rule + "\n\n" + rule + "\n~\n0.0%/0 (auto)    model", status).meta.picker, null);
+  }
+});
+
+await test("Pi centers the jump hint over full rows of wide text, even after the scrollbar fades", () => {
+  const hint = "↓ Jump to latest message · Ctrl+End";
+  const screen = (width: number, track: boolean, row: string) => {
+    const edge = "─".repeat(width);
+    const rows = [" 続き🌱", " 次の行", "03", "04", row].map((text, i) => {
+      if (!track) return text.trimEnd();
+      const extra = text.match(/[続き次の行差分]/gu)?.length ?? 0;
+      return text.padEnd(width - extra - 1) + (i < 2 ? "┃" : "│");
+    });
+    return [...rows, "", edge, "", edge, "/project", "0.8%/16k (auto)      demo"].join("\n");
+  };
+  for (const track of [false, true]) {
+    const prefix = " 54. Example line / 差分 🌱".padEnd(82);
+    for (const suffix of ["", " more of the answer"]) {
+      const parsed = parse(screen(203, track, prefix + hint + suffix));
+      assert.ok(parsed.meta.piScrolled);
+      assert.doesNotMatch(parsed.meta.rawClean, /Jump to|[│┃]/u);
+      assert.match(parsed.meta.rawClean, /差分 🌱/u);
+    }
+    for (const width of [10, 16, 26, 33]) {
+      const clipped = " " + hint.slice(0, width - (track ? 2 : 1));
+      const parsed = parse(screen(width, track, clipped));
+      assert.ok(parsed.meta.piScrolled, String(width));
+      assert.doesNotMatch(parsed.meta.rawClean, /↓ J|[│┃]/u);
+    }
+    const normal = parse(screen(203, track, " body " + hint));
+    assert.ok(!normal.meta.piScrolled);
+    assert.match(normal.meta.rawClean, /body ↓ Jump/u);
+  }
+});
+
 await test("Pi's native extension selector stays actionable while the agent is working", () => {
   for (const state of ["idle", "working", "blocked"]) {
     const parsed = parse(keep, state);
@@ -177,7 +313,12 @@ await test("Pi command screens claim the composer even when the CLI still report
   assert.equal(required(thinking).currentLabel, "Current level");
   for (const rows of [
     [">", "→ Auto-compact      true", "(1/35)", "Type to search · Enter/Space to change · Esc to cancel"],
-    ["Resume Session (Current Folder)", 'tab scope · re:<pattern> regex · "phrase" exact', ">", "› first session"],
+    [
+      "Resume Session (Current Folder)",
+      'tab scope · re:<pattern> regex · "phrase" exact',
+      "> a prompt from a different project",
+      "› first session",
+    ],
     ["Model Configuration", ">", "→ ✓ model [localtest]", "Enter toggle · Ctrl+A all · Ctrl+S save · all enabled"],
     ["Session Tree", "↑/↓ move · ←/→ page", "Type to search:", rule, "› • assistant: Result", "(3/3)"],
     [
@@ -188,7 +329,10 @@ await test("Pi command screens claim the composer even when the CLI still report
       " Message 1 of 1",
     ],
   ]) {
-    assert.equal(parse(frame(rows), "done").meta.picker?.kind, "terminal-only");
+    const menu = parse(frame(rows), "done").meta;
+    assert.equal(menu.picker?.kind, "terminal-only");
+    assert.equal(menu.rawClean.replace(/─/g, "").trim(), "A previous reply");
+    assert.deepEqual(menu.fingerprint, ["A previous reply"]);
     assert.equal(parse(frame([...rows, rule, ""]), "done").meta.picker, null);
   }
   const auth = parse(

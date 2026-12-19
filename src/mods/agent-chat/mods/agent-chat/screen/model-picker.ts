@@ -1,37 +1,55 @@
-import type { Choice, Picker, Dialog, Telemetry, SessionInfo } from "./types.ts";
+import {
+  codexFooter,
+  codexEditorFooter,
+  codexHistorySearch,
+  openCodeOverlay,
+  openCodePanel,
+  openCodeSessionSearch,
+  openCodeStatus,
+  piStats,
+  piExtensionStatus,
+  piFooterRule,
+  terminalEditor,
+  rule,
+} from "../../../../../shared/terminal-editor.ts";
+import { copilotModel } from "../../../../../shared/copilot-screen.ts";
+import { inputPanel, modelMenu, nativeDialog } from "./dialog.ts";
+import type { Choice, Dialog, Telemetry, SessionInfo } from "./types.ts";
 import { commandPanel } from "./controls-claude-codex.ts";
-import { piCommandDialog } from "./controls-pi.ts";
+import { piCommandDialog, piStartupTrust } from "./controls-pi.ts";
 import { grokContext, grokModel, grokPicker } from "./controls-grok.ts";
 
 // These controls mirror the running TUI's visible rows. Catalogs, saved
 // defaults and the highlighted row can all differ from the session model.
-const rule = /^\s*[─━═▔-]{6,}\s*$/u;
-// Pi's telemetry precedes the window usage on the left. Its model is
-// right-aligned after that field. A missing usage sample is printed as ?/128k.
-const piStats =
-  /^\s*(?:(?:[↑↓RW][\d.]+[kmg]?|CH[\d.]+%|\$[\d.]+(?: \(sub\))?)\s+)*((?:\d+(?:\.\d+)?%|\?%?)\/[\d.]+[kmg]?)(?: \(auto\))?(?: • xp)?(?:\s{2,}(.+?))?\s*$/i;
-// Pi's RTK extension renders this status below the native token telemetry.
-// An arbitrary line here could instead be a newer response after an old menu.
-const piRtkStatus = /^RTK disabled: rtk (?:binary not found in PATH|\d+\.\d+\.\d+ is too old \(need >= 0\.23\.0\))$/;
-const piThroughput = /^(?:(.*?)\s+)?⚡\s+~?[\d.]+\s+tok\/s(?:\s+\([\d.,]+t in [\d.]+s\))?(?: · session ~?[\d.]+ tok\/s)?$/u;
-function piExtensionStatus(line: string) {
-  const speed = line.match(piThroughput);
-  return speed ? !speed[1] || piRtkStatus.test(speed[1]) : piRtkStatus.test(line);
-}
-const codexFooter = /^\s*(GPT-[^·│]+?)\s*[·│]\s*(?:[~\/]|[a-z]:[\\/]|Context\b)/i;
 const claudeName = /\b((?:Opus|Sonnet|Haiku|Fable)\s+\d+(?:\.\d+)?)/i;
 const agyStatusModel = /^\s*(?:\S+\s+)?(?:READY|WORKING|IDLE|BLOCKED|DONE)\s*│\s*\s+(.+?)(?:\s{2,}|\s*│|$)/i;
 
-function piFooterModel(line: string) {
-  const right = line.match(piStats)?.[2];
-  if (!right) return null;
-  const match = /^(?:\(([^)]+)\)\s+)?(.+)$/.exec(right);
-  if (!match) return null;
-  return { provider: match[1] || null, model: (match[2] ?? "").split(" → ")[0] };
+export function piFooterModel(lines: string[]) {
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
+    const line = (lines[i] ?? "").trim();
+    if (!line || piExtensionStatus(line)) continue;
+    const right = line.match(piStats)?.[2];
+    if (!right) return null;
+    const match = /^(?:\(([^)]+)\)\s+)?(.+)$/.exec(right);
+    if (!match) return null;
+    // Pi truncates the right column without an ellipsis once the gap reaches two cells.
+    const clipped = /\S  $/.test(line.slice(0, -right.length)) && lines[piFooterRule(lines, lines.length, true)]?.length === line.length;
+    const provider = match[1] || null;
+    const model = (match[2] ?? "").split(" → ")[0];
+    return { provider, model: clipped && !provider && right.startsWith("(") ? null : model, clipped };
+  }
+  return null;
 }
 
 export function activeTerminalContext(lines: string[], agent: string) {
   if (agent === "grok") return grokContext(lines);
+  if (agent === "codex")
+    return (
+      codexEditorFooter(
+        lines,
+        lines.findLastIndex((line) => line.trim()),
+      )?.context ?? null
+    );
   // Stop at conversation text, even when an old footer is still on screen
   // behind a newer response or model-switch confirmation.
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
@@ -40,10 +58,6 @@ export function activeTerminalContext(lines: string[], agent: string) {
     if (agent === "pi") {
       if (piExtensionStatus(line)) continue;
       return line.match(piStats)?.[1] ?? null;
-    }
-    if (agent === "codex") {
-      if (codexFooter.test(line)) return line.match(/\b(?:Context \d+% used|\d+% context left)\b/i)?.[0] ?? null;
-      return line.match(/^(\d+% context left|Context \d+% used)(?:\s*[·│].*)?$/i)?.[1] ?? null;
     }
     if (agent === "opencode") return line.match(/(?:^|\s)([\d.]+[kmg]?\s+\(\d+%\))\s+.*\bctrl\+p commands\s*$/i)?.[1] ?? null;
     if (agent === "claude" || agent === "antigravity") {
@@ -66,11 +80,14 @@ export function activeTerminalContext(lines: string[], agent: string) {
 export function sessionTelemetry(meta: Telemetry, session: SessionInfo | null, previous: Telemetry | null = null) {
   const sourceModel = session ? session.model : previous?.model;
   const sourceProvider = session ? session.provider : previous?.modelProvider;
-  const model = meta.activeModel || sourceModel || meta.model || null;
+  const prefix = meta.modelClipped && meta.activeModel && sourceModel?.startsWith(meta.activeModel);
+  const model = (prefix ? sourceModel : meta.activeModel) || sourceModel || meta.model || null;
   const modelKey = (value: string | null | undefined) => value?.toLowerCase().split(" • ")[0] ?? null;
   const modelProvider =
     meta.modelProvider ||
-    (!meta.activeModel || modelKey(meta.activeModel) === modelKey(session?.modelId || sourceModel) ? (sourceProvider ?? null) : null);
+    (!meta.activeModel || prefix || modelKey(meta.activeModel) === modelKey(session?.modelId || sourceModel)
+      ? (sourceProvider ?? null)
+      : null);
   const sessionUsage = session
     ? session.context
       ? {
@@ -87,51 +104,29 @@ export function sessionTelemetry(meta: Telemetry, session: SessionInfo | null, p
   return { model, modelProvider, sessionUsage: sessionUsage ?? null, context: meta.context || (compatible ? sessionUsage.value : null) };
 }
 
-export function piFooterProvider(lines: string[]) {
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
-    const model = piFooterModel(lines[i] ?? "");
-    if (model) return model.provider;
-  }
-  return null;
-}
-
 export function activeTerminalModel(lines: string[], kind: string) {
   if (kind === "grok") return grokModel(lines);
   const tail = lines.filter((line) => line.trim()).slice(-8);
-  if (kind === "copilot") {
-    // The model at the right of the ready composer is the one Copilot
-    // applied. Older "Model changed" messages can belong to another turn.
-    return (
-      tail
-        .at(-1)
-        ?.match(
-          /^\s*(?:-- (?:INSERT|NORMAL) --\s+·\s+)?← open sidebar\s+·\s+.*\s·\s+(?:\/ commands\s+·\s+)?\? help\s+·\s+tab next tab\s{2,}(.+?)\s*$/u,
-        )?.[1] ?? null
-    );
-  }
+  if (kind === "copilot") return copilotModel(tail.at(-1) ?? "");
   for (let i = tail.length - 1; i >= 0; i--) {
     const line = tail[i] ?? "";
-    if (kind === "pi") {
-      const model = piFooterModel(line);
-      if (model) return model.model;
-    }
     if (kind === "codex") {
       const footer = line.match(codexFooter);
       if (footer) return (footer[1] ?? "").trim();
     }
   }
-  if (kind === "opencode") {
-    const status = lines.filter((line) => /^\s*┃\s+\S[^┃]+?\s·\s\S/.test(line)).pop();
-    if (status) return status.trim().slice(1).trim().split(" · ").slice(1).join(" · ").trim();
-  }
+  if (kind === "opencode") return openCodeStatus(lines)?.model ?? null;
   if (kind === "claude") {
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i] ?? "";
-      const confirmation = /^\s*(?:⎿|└)\s+(?:Set model to|Switched to)\s/i.test(line);
+      const confirmation = /^\s*(?:⎿|└)\s+(Set model to|Switched to)\s+(.+)$/i.exec(line);
       const banner = i > 0 && /Claude Code v[\d.]+/.test(lines[i - 1] ?? "") && /\s·\s/.test(line);
       if (confirmation || banner) {
         const selected = line.match(claudeName);
         if (selected) return selected[1];
+        if (confirmation?.[1]?.toLowerCase() === "set model to") {
+          return confirmation[2]?.match(/^([\w./:@+-]+)(?=\s+(?:for this session only|and saved as|with \w+ effort)|$)/)?.[1] ?? null;
+        }
       }
     }
   }
@@ -412,7 +407,6 @@ function piChoicePicker(lines: string[], end: number, clipped = false): Dialog |
   if (clipped) {
     // A tall wrapped list can fill the viewport before Pi draws the key
     // hints and bottom rule. Its list position and final cwd still survive.
-    if (!/^(?:~(?:[/\\].*)?|\/\S.*|[a-z]:[/\\].*)$/i.test(lines[footer]?.trim() ?? "")) return null;
     while (footer > 0 && !(lines[footer - 1] ?? "").trim()) footer--;
     if (!/^\s+\(\d+\/\d+\)\s*$/.test(lines[footer - 1] ?? "")) return null;
   } else {
@@ -442,17 +436,7 @@ function piChoicePicker(lines: string[], end: number, clipped = false): Dialog |
   // and list. A filter typed directly in the terminal belongs to that editor.
   if (/^>(?:\s|$)/.test(body[split + 1]?.trim() ?? "") && !body[split + 2]?.trim()) {
     if ((rows[0] ?? "").trim() !== ">" || !rows.some((row) => /^ *→ \S/u.test(row))) {
-      return {
-        start,
-        picker: {
-          kind: "terminal-only",
-          title,
-          lines: [],
-          options: [],
-          selectedOptionIdx: -1,
-          notice: "Open the terminal to use this filtered Pi list.",
-        },
-      };
+      return nativeDialog(start, title, "Open the terminal to use this filtered Pi list.");
     }
     rows.shift();
   }
@@ -480,60 +464,39 @@ function piChoicePicker(lines: string[], end: number, clipped = false): Dialog |
   if (position !== null && total !== null && (position <= selected || position + options.length - selected - 1 > total)) return null;
   if (clipped && (options.length < 2 || total === null || total <= options.length)) return null;
   if (!knownKeys)
-    return {
+    return nativeDialog(
       start,
-      picker: {
-        kind: "terminal-only",
-        title,
-        lines: [],
-        options: [],
-        selectedOptionIdx: -1,
-        notice: clipped
-          ? "Open the terminal to answer this Pi question. Its key hints are outside the visible screen."
-          : "Open the terminal to answer this Pi question using its configured shortcuts.",
-      },
-    };
+      title,
+      clipped
+        ? "Open the terminal to answer this Pi question. Its key hints are outside the visible screen."
+        : "Open the terminal to answer this Pi question using its configured shortcuts.",
+    );
   options.forEach((option, i) => {
     option.ordinal = (position ?? selected + 1) - selected + i;
   });
   return { start, picker: modelMenu("pi-choice", title, options, "enter", position, total, "Cancel") };
 }
 
-export function modelMenu(
-  kind: string,
-  title: string,
-  options: Choice[],
-  confirmKey: string | null,
-  position: number | null,
-  total: number | null,
-  cancelLabel: string | null = null,
-): Picker {
-  const lines = [];
-  let provider = null;
-  for (const opt of options) {
-    const heading = opt.group || opt.provider;
-    if (heading && heading !== provider) {
-      provider = heading;
-      lines.push(heading);
-    }
-    opt.lineIndex = lines.length;
-    lines.push(opt.text);
-  }
-  const selectedOptionIdx = options.findIndex((o) => o.selected);
-  return { kind, title, lines, options, selectedOptionIdx, confirmKey, position, total, cancelLabel };
-}
-
 function copilotTrustPicker(lines: string[], end: number): Dialog | null {
   // Copilot reports idle even while its first-run trust dialog owns input.
   // Match its live modal frame, including the inner bordered directory.
-  if (!/^\s*╰─+╯\s*$/u.test(lines[end - 1] ?? "")) return null;
-  let start = end - 2;
-  while (start >= 0 && /^\s*│.*│\s*$/u.test(lines[start] ?? "")) start--;
-  if (!/^\s*╭─+╮\s*$/u.test(lines[start] ?? "")) return null;
-  const body = lines.slice(start + 1, end - 1).map((line) => line.trim().slice(1, -1).trim());
+  let start;
+  let body;
+  const reader = lines[end - 1]?.trim() === "↑/↓ to navigate · enter to select · esc to cancel";
+  if (reader) {
+    start = lines.findLastIndex((line) => line === "Confirm folder trust");
+    if (start < 0 || !lines.slice(start, end).some((row) => row.startsWith("Current selection: "))) return null;
+    body = lines.slice(start, end).map((line) => line.trim());
+  } else {
+    if (!/^\s*╰─+╯\s*$/u.test(lines[end - 1] ?? "")) return null;
+    start = end - 2;
+    while (start >= 0 && /^\s*│.*│\s*$/u.test(lines[start] ?? "")) start--;
+    if (!/^\s*╭─+╮\s*$/u.test(lines[start] ?? "")) return null;
+    body = lines.slice(start + 1, end - 1).map((line) => line.trim().slice(1, -1).trim());
+  }
   if (body[0] !== "Confirm folder trust") return null;
   const question = body.findIndex((line) => /^Do you trust\b/.test(line));
-  const firstOption = body.findIndex((line) => /^(?:❯\s+)?\d+\.\s+/u.test(line));
+  const firstOption = body.findIndex((line) => /^(?:(?:❯|Current selection:)\s+)?\d+\.\s+/u.test(line));
   const footer = body.findIndex((line) => line.startsWith("↑/↓ to navigate"));
   const box = body.findIndex((line) => /^╭─+╮$/u.test(line));
   const folder =
@@ -546,7 +509,8 @@ function copilotTrustPicker(lines: string[], end: number): Dialog | null {
   const labels = ["Yes", "Yes, and remember this folder for future sessions", "No (Esc)"];
   const options: Choice[] = [];
   for (const line of rows) {
-    const match = /^(?:(❯)\s+)?(\d+)\.\s+(.+)$/u.exec(line);
+    const match = /^(?:(❯|Current selection:)\s+)?(\d+)\.\s+(.+)$/u.exec(line);
+    if (match?.[1] && match[1] !== (reader ? "Current selection:" : "❯")) return nativeDialog(start, title ?? "Confirm folder trust", null);
     if (match) options.push({ ordinal: Number(match[2]), text: match[3] ?? "", selected: Boolean(match[1]) });
     else if (options.length) {
       const last = options.at(-1);
@@ -563,17 +527,7 @@ function copilotTrustPicker(lines: string[], end: number): Dialog | null {
     options.filter((row) => row.selected).length !== 1 ||
     !options.every((row, i) => row.ordinal === i + 1 && row.text === labels[i])
   ) {
-    return {
-      start,
-      picker: {
-        kind: "terminal-only",
-        title,
-        lines: [],
-        options: [],
-        selectedOptionIdx: -1,
-        notice: "Open the terminal to review Copilot’s folder trust question.",
-      },
-    };
+    return nativeDialog(start, title, "Open the terminal to review Copilot’s folder trust question.");
   }
   const picker = modelMenu("copilot-trust", title, options, "enter", null, null);
   picker.notice = body
@@ -583,13 +537,63 @@ function copilotTrustPicker(lines: string[], end: number): Dialog | null {
   return { start, picker };
 }
 
-function nativeDialog(start: number, title: string, notice: string | null): Dialog {
-  return { start, picker: { kind: "terminal-only", title, notice, options: [], lines: [], selectedOptionIdx: -1 } };
+function historySearch(lines: string[], kind: string, end: number, columns?: number) {
+  if (kind === "codex") return codexHistorySearch(lines, end, columns);
+  if (kind === "claude") {
+    const frame = lines.slice(0, end).findLastIndex((line) => /^─{3,}$/u.test(line));
+    if (frame < 0 || !lines[frame + 1]?.trimStart().startsWith("Se")) return -1;
+    const body = lines.slice(frame + 1, end);
+    const query = body.findLastIndex((line) => /^\s*⌕(?:\s|$)/u.test(line));
+    if (query < 1 || !body.slice(0, query).join("").replace(/\s/gu, "").startsWith("Searchprompts·")) return -1;
+    const hints = body
+      .slice(query + 1)
+      .join("")
+      .replace(/\s/gu, "");
+    return /ctrl\+stochangescope·(?:Entertouse·)?Escto(?:cancel)?$/u.test(hints) ? frame : -1;
+  }
+  if (kind !== "copilot") return -1;
+  const border = lines[end - 2] ?? "";
+  if (!/^─{3,}$/u.test(border)) return -1;
+  const start = lines.lastIndexOf(border, end - 4);
+  if (start < 0) return -1;
+  const header = lines[start + 1] ?? "";
+  if (/^\((?:failed )?(?:reverse-i-)?search\)`/u.test(header)) return start;
+  if (!header.endsWith("…") || header.length < 4) return -1;
+  return ["(reverse-i-search)", "(search)", "(failed search)", "(failed reverse-i-search)"].some((s) => s.startsWith(header.slice(0, -1)))
+    ? start
+    : -1;
 }
-
 function copilotCommandDialog(lines: string[], end: number): Dialog | null {
   // The ready composer and command dialogs can both be idle. A dialog can
   // own keystrokes that would otherwise post to the conversation.
+  const keys = lines
+    .slice(Math.max(0, end - 40), end)
+    .join("")
+    .replace(/\s/g, "");
+  if (/Search:.*█$/u.test(keys) || (/\/search·↑\/↓navigate·enter(?:open|select)·/u.test(keys) && !terminalEditor(lines, "copilot"))) {
+    return { ...nativeDialog(0, "Select session", "Open the terminal to choose a session or cancel."), privateFields: true };
+  }
+  const filter = /enterapply·esc(clear|exitsearch)$/u.exec(keys);
+  if (filter || keys.endsWith("/search·enteradd·rrefresh·escclose"))
+    return inputPanel(
+      0,
+      filter ? "Copilot search" : "Copilot skills",
+      lines.join("\n"),
+      !filter ? "Close" : filter[1] === "clear" ? "Clear search" : "Exit search",
+    );
+  const diff = /bbranchdiff·(?:w(?:hide|show)whitespace·)?ccomment·\/search·escexit$/.test(keys);
+  if (diff || /(?:enterdone·escexitsearch|entersave·esccancel)$/.test(keys)) {
+    const result = nativeDialog(
+      0,
+      "Copilot diff",
+      diff ? "Open the terminal to review changes." : "Finish editing in the terminal before returning to chat.",
+    );
+    if (diff) {
+      result.picker.kind = "command-panel";
+      result.picker.cancelLabel = "Close diff";
+    }
+    return { ...result, privateFields: true };
+  }
   let bottom = end - 1;
   const boxed = /^\s*╰─{4,}╯\s*$/u.test(lines[bottom] ?? "");
   if (boxed || rule.test(lines[bottom] ?? "")) bottom--;
@@ -618,7 +622,6 @@ function copilotCommandDialog(lines: string[], end: number): Dialog | null {
   if (start < 0) {
     const nativeKeys =
       /^↑\/↓ (?:to navigate|navigate) · (?:enter (?:(?:to )?select|focus pane)|tab\/←→ switch tab)\b/u.test(footer) ||
-      /^\/ search · ↑\/↓ navigate · enter open · ←\/→ change source\b/u.test(footer) ||
       /^(?:←\/→ switch view · )?↑\/↓ select row · \/ search · enter (?:actions|add)\b/u.test(footer) ||
       /^b branch diff · w (?:hide|show) whitespace · esc exit$/iu.test(footer);
     if (boxed || !nativeKeys) return null;
@@ -715,7 +718,8 @@ function copilotPermissionMode(lines: string[], end: number): Dialog | null {
   const split = content.findIndex((line) => !line.trim());
   const options: Choice[] = [];
   for (const line of content.slice(0, split < 0 ? content.length : split)) {
-    const row = /^\s*(❯)?\s*([1-3])\.\s+(Manual Approval|Assisted Permissions|Allow All)(\s+✓)?\s{2,}(.+)$/u.exec(line);
+    const row =
+      /^\s*(❯|Highlighted:)?\s*([1-3])\.\s+(Manual Approval|Assisted Permissions|Allow All)(\s+(?:✓|\(current\)))?\s{2,}(.+)$/u.exec(line);
     if (row)
       options.push({
         text: row[3] ?? "",
@@ -748,6 +752,15 @@ function copilotPermissionMode(lines: string[], end: number): Dialog | null {
 }
 
 function openCodePicker(lines: string[], end: number): Dialog | null {
+  const fallback = (start: number, title: string) => nativeDialog(start, title, "Open the terminal to use this OpenCode dialog.");
+  if (/^\s*┃\s*$/u.test(lines[end - 1] ?? "") && /tabs\b[\s\S]*←\/→\s*$/u.test(lines.slice(Math.max(0, end - 3), end - 1).join("\n"))) {
+    const heading = lines.findLastIndex((line) => /^\s*(?:┃\s+Subagents?\s+Shel+|Shell output\s+.*\besc\s*$)/u.test(line));
+    if (heading >= 0)
+      return {
+        ...nativeDialog(heading, "OpenCode tasks", "Close the task panel in the terminal to return to chat."),
+        privateFields: true,
+      };
+  }
   if (
     lines[end - 1]?.trim() === "opencode.ai" &&
     lines.some((line) => /^\s*opencode \/ stats\b/i.test(line)) &&
@@ -758,6 +771,12 @@ function openCodePicker(lines: string[], end: number): Dialog | null {
   // OpenCode paints a modal over the underlying chat; both may occupy the
   // same physical lines. Crop to the dialog before interpreting its rows.
   for (let heading = end - 1; heading >= 0; heading--) {
+    if (openCodeSessionSearch(lines, heading, end)) {
+      const result = nativeDialog(heading, "Search sessions and projects", "Open the terminal to choose a session or project.");
+      result.picker.kind = "command-panel";
+      result.picker.cancelLabel = "Cancel search";
+      return { ...result, privateFields: true };
+    }
     const native = /\b(Pair|Update) {3,}esc\b/.exec(lines[heading] ?? "");
     if (native) {
       const left = native.index,
@@ -775,15 +794,9 @@ function openCodePicker(lines: string[], end: number): Dialog | null {
         return nativeDialog(heading, "Update OpenCode", "Open the terminal to review the available update.");
       }
     }
-    const panel =
-      /\b(Search (?:agents|sessions(?: in .+?)?|settings|themes|MCP servers|timeline)|Select variant|Connect an integration|Skills|Help|Status|Usage|Worktrees|Plugins|Fork session|Open)\s{3,}esc(?:\/enter)?\b/i.exec(
-        lines[heading] ?? "",
-      );
+    const panel = openCodePanel(lines, heading, end);
     if (panel) {
       const left = panel.index;
-      const body = lines
-        .slice(heading + 1, Math.min(end, heading + 22))
-        .map((line) => line.slice(Math.max(0, left - 4), left + panel[0].length).trim());
       if (panel[1] === "Select variant") {
         const options: Choice[] = [];
         let ended = false;
@@ -806,15 +819,7 @@ function openCodePicker(lines: string[], end: number): Dialog | null {
           return { start: heading, picker };
         }
       }
-      if (
-        body.some((line) =>
-          /^(?:┃\s+\S|Search(?:$| sessions and projects)|No (?:MCP servers|results found|items available)|\d+ MCP servers?|Sign in to OpenCode Console|Press ctrl\+p to see all available actions|all projects ctrl\+a|ok enter)/i.test(
-            line,
-          ),
-        )
-      ) {
-        return nativeDialog(heading, panel[1] ?? "", "Open the terminal to use this OpenCode dialog.");
-      }
+      return fallback(heading, panel[1] ?? "");
     }
     // After typing, the query replaces "Search models". The model-specific
     // footer distinguishes this dialog from the identically framed agent picker.
@@ -827,7 +832,7 @@ function openCodePicker(lines: string[], end: number): Dialog | null {
     ) {
       for (let i = Math.max(0, heading - 3); i < heading; i++) {
         if (/^\S.*?\s{3,}esc\b/i.test((lines[i] ?? "").slice(empty))) {
-          return nativeDialog(i, "OpenCode search", "Open the terminal to use this OpenCode dialog.");
+          return fallback(i, "OpenCode search");
         }
       }
     }
@@ -858,36 +863,16 @@ function openCodePicker(lines: string[], end: number): Dialog | null {
         afterBlank = true;
         continue;
       }
-      const selected = (raw[left - 4] ?? "") === "┃";
+      const selected = /^┃ [▪ ] $/u.test(raw.slice(left - 4, left));
       const current = (raw[left - 2] ?? "") === "▪";
       if (!query && afterBlank && !selected && !current) group = label;
       else options.push({ text: label, provider: group, current, selected });
       afterBlank = false;
     }
-    if (placeholder) return nativeDialog(heading, "Select model", "Open the terminal to use this OpenCode dialog.");
-    if (options.some((o) => o.selected)) return nativeDialog(heading, "OpenCode menu", "Open the terminal to use this OpenCode dialog.");
+    if (placeholder) return fallback(heading, "Select model");
+    if (options.some((o) => o.selected)) return fallback(heading, "OpenCode menu");
   }
   return null;
-}
-
-// Pi appends its cwd, usage and sometimes throughput after the dialog's
-// closing rule. Never accept a dialog followed by newly printed conversation.
-const piFleetSummary = /^(?:(?:\d+ active (?:agents?|jobs?)|Async runs \d+\/(?:\d+|∞)|\d+ panes?)(?: · .*)? · )?↓\/← to inspect$/u;
-
-export function piFooterRule(lines: string[], end: number = lines.length) {
-  for (let i = end - 1; i >= Math.max(2, end - 8); i--) {
-    if (
-      !piStats.test(lines[i] ?? "") ||
-      !/^(?:~(?:[/\\]|$)|\/|[a-z]:[/\\]|\\\\)/i.test((lines[i - 1] ?? "").trim()) ||
-      !lines.slice(i + 1, end).every((line) => !line.trim() || piExtensionStatus(line.trim()))
-    )
-      continue;
-    // pi-subagents mounts its collapsed fleet widget between the editor and cwd.
-    // Its expanded inspector owns the keyboard and must not authorize menu keys.
-    const closing = i - (piFleetSummary.test((lines[i - 2] ?? "").trim()) ? 3 : 2);
-    if (closing >= 0 && rule.test(lines[closing] ?? "")) return closing;
-  }
-  return -1;
 }
 
 export function piDialogEnd(lines: string[], end: number = lines.length) {
@@ -900,22 +885,30 @@ export function piDialogEnd(lines: string[], end: number = lines.length) {
 
 // Match the footer first so old menus still present in scrollback cannot
 // become controls. Each CLI places its conversation footer below the menu.
-export function nativeModelPicker(lines: string[], kind: string, status: string | null): Dialog | null {
+export function nativeModelPicker(lines: string[], kind: string, status: string | null, columns?: number): Dialog | null {
   let end = lines.length;
   while (end && !(lines[end - 1] ?? "").trim()) end--;
-  // A CLI can keep its idle report while its external Helix editor has the
-  // keyboard. Wrappers (including WSL) can also keep the same foreground PID.
-  if (
-    ["opencode", "antigravity"].includes(kind) &&
-    /^\s*(?:NOR|INS|SEL)\s+.+\s+\d+ sels?\s+\d+:\d+\s*$/u.test(lines[end - 1] ?? "") &&
-    lines.some((line) => /^\s*(?:●\s+)?\d+\s{2,}\S/u.test(line))
-  ) {
-    return { ...nativeDialog(0, "Terminal editor", "Open the terminal to edit or close this file."), privateFields: true };
+  if (kind === "grok") return grokPicker(lines, end, status);
+  const search = historySearch(lines, kind, end, columns);
+  if (search >= 0) {
+    const dialog = nativeDialog(search, "Search prompts", "Select a prompt in the terminal or cancel the search.");
+    dialog.picker.kind = kind === "copilot" ? "copilot-history" : "command-panel";
+    // Escape adopts the highlighted Copilot history entry. Ctrl+G restores the previous input.
+    if (kind === "copilot") dialog.picker.cancelKey = "ctrl+g";
+    dialog.picker.cancelLabel = "Cancel search";
+    return { ...dialog, privateFields: true };
   }
-  if (kind === "grok") return grokPicker(lines, end, modelMenu, status);
   if (kind === "copilot") {
-    if (/^\s*-- NORMAL --\s+·\s+← open sidebar\s+·\s+.*\? help\s+·\s+tab next tab\b/u.test(lines[end - 1] ?? "")) {
-      return nativeDialog(Math.max(0, end - 4), "Vim normal mode", "Open the terminal and enter Insert mode to continue writing.");
+    const last = lines[end - 1] ?? "";
+    if (
+      /^\s*-- NORMAL --(?: |$)/u.test(last) &&
+      (/^(?:╹▀+|─{3,})$/u.test(lines[end - 2] ?? "") || / · (?:← (?:open|use) side|(?:Interactive|Plan|Autopilot|Shell) · )/u.test(last))
+    ) {
+      const start = lines.slice(0, end - 2).findLastIndex((line) => /^(?:╻▄+|─{3,})$/u.test(line));
+      return {
+        ...nativeDialog(Math.max(0, start), "Vim normal mode", "Open the terminal and enter Insert mode to continue writing."),
+        privateFields: true,
+      };
     }
     if (lines[end - 1]?.trim() === "↑/↓ scroll · esc close" && lines.slice(0, end - 1).some((line) => /┃\s*$/u.test(line))) {
       const rows = lines
@@ -957,27 +950,43 @@ export function nativeModelPicker(lines: string[], kind: string, status: string 
     );
   }
   if (kind === "antigravity") return antigravityPicker(lines, end);
-  if (kind === "opencode") return openCodePicker(lines, end);
+  if (kind === "opencode") {
+    const dialog = openCodePicker(lines, end);
+    if (dialog) return dialog.picker.kind === "terminal-only" ? { ...dialog, privateFields: true } : dialog;
+    const overlay = openCodeOverlay(lines, end);
+    if (overlay)
+      return { ...nativeDialog(overlay.start, overlay.title, "Open the terminal to finish or close this dialog."), privateFields: true };
+    return null;
+  }
   if (kind === "pi") {
+    const trust = piStartupTrust(lines, end);
+    if (trust) return trust;
     const framed = piDialogEnd(lines, end);
-    if (framed !== null) return piCommandDialog(lines, framed, modelMenu) || piChoicePicker(lines, framed) || piPicker(lines, framed);
-    const clipped = piChoicePicker(lines, end, true);
-    if (clipped) return clipped;
+    if (framed !== null) return piCommandDialog(lines, framed) || piChoicePicker(lines, framed) || piPicker(lines, framed);
+    const last = piStats.test(lines[end - 1] ?? "") ? end - 1 : end;
+    if (/^(?:~(?:[/\\].*)?|\/.*|[a-z]:[/\\].*|\\\\.+)$/i.test(lines[last - 1]?.trim() ?? "")) {
+      const clipped = piCommandDialog(lines, last - 1, true) || piChoicePicker(lines, last, true);
+      if (clipped) return clipped;
+    }
     while (end && (!(lines[end - 1] ?? "").trim() || rule.test(lines[end - 1] ?? ""))) end--;
     return end ? piPicker(lines, end) : null;
   }
   if (!end || !["claude", "codex"].includes(kind)) return null;
-  const panel = commandPanel(lines, end, kind, modelMenu);
+  const panel = commandPanel(lines, end, kind, columns);
   if (panel) return panel;
   let controls = end - 1;
-  while (controls > Math.max(0, end - 4) && !/^\s*(?:s to use|enter )/i.test(lines[controls] ?? "") && (lines[controls - 1] ?? "").trim())
+  while (
+    controls > Math.max(0, end - 5) &&
+    !/^\s*(?:↑\/↓ to navigate|s to use|enter (?:to confirm|select|default))/i.test(lines[controls] ?? "") &&
+    (lines[controls - 1] ?? "").trim()
+  )
     controls--;
   const footer = lines
     .slice(controls, end)
     .map((s) => s.trim())
     .join(" ");
   if (
-    !/^(?:s to use this session only\b.*Esc to cancel|Enter to confirm\s*·\s*Esc to (?:cancel|exit)|enter (?:select|default)\s*·\s*(?:s session\s*·\s*)?esc back)$/i.test(
+    !/^(?:(?:↑\/↓ to navigate · )?s to use this session only\b.*Esc to cancel|Enter to confirm\s*·\s*Esc to (?:cancel|exit)|enter (?:select|default)\s*·\s*(?:s session\s*·\s*)?esc back)$/i.test(
       footer,
     )
   )
@@ -995,16 +1004,22 @@ export function nativeModelPicker(lines: string[], kind: string, status: string 
   }
   if (heading < 0) return null;
   const options: Choice[] = [];
-  for (const line of lines.slice(heading + 1, controls)) {
+  const rows = lines.slice(heading + 1, controls);
+  const catalog = kind === "codex" && /select model and effort/i.test(lines[heading] ?? "");
+  for (const line of rows) {
     const row = line.match(/^\s*([❯›>])?\s*(\d+)\.\s+(.+?)\s*$/u);
-    if (!row) continue;
-    const [label = "", ...description] = (row[3] ?? "").split(/\s{2,}/);
+    // Codex leaves the shortcut column empty after 9. Descriptions wrap farther to the right.
+    const extra = catalog && !row ? line.match(/^([› ]) {5}(\S.*)$/u) : null;
+    const value = row?.[3] ?? extra?.[2];
+    if (!value) continue;
+    const [label = "", ...description] = value.split(/\s{2,}/);
     options.push({
       text: label.replace(/\s*(?:✔|\(current\))\s*/u, "").trim(),
       description: description.join(" "),
-      ordinal: Number(row[2]),
-      selected: Boolean(row[1]),
+      ...(row ? { ordinal: Number(row[2]) } : {}),
+      selected: Boolean(row?.[1]) || extra?.[1] === "›",
       current: /✔|\(current\)/u.test(label),
+      ...(kind === "claude" && label.includes("…") ? { available: false } : {}),
     });
   }
   if (!options.some((option) => option.selected)) return null;
@@ -1018,11 +1033,20 @@ export function nativeModelPicker(lines: string[], kind: string, status: string 
     null,
     /esc back$/i.test(footer) ? "Go back" : "Cancel",
   );
+  if (catalog) picker.pages = { up: rows.some((row) => row.trim() === "↑"), down: rows.some((row) => row.trim() === "↓") };
   if (kind === "claude") {
-    const effort = lines.slice(heading + 1, controls).find((line) => /\beffort\b.*←\/→ to adjust\s*$/i.test(line));
-    if (effort) {
+    const start = rows.findLastIndex((line) => /\beffort\b/i.test(line));
+    const effort =
+      start < 0
+        ? ""
+        : rows
+            .slice(start)
+            .map((line) => line.trim())
+            .join(" ")
+            .trim();
+    if (/←\/→ to adjust$/i.test(effort)) {
       picker.adjustment = "effort";
-      picker.details = [effort.trim()];
+      picker.details = [effort];
     }
   }
   picker.notice = lines

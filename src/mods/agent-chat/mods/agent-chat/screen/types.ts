@@ -32,8 +32,6 @@ export type Picker = {
   details?: string[];
 };
 export type Dialog = { start: number; picker: Picker; privateFields?: boolean; sideChat?: boolean };
-import type { modelMenu } from "./model-picker.ts";
-export type MenuBuilder = typeof modelMenu;
 export type Prompt = {
   claudeInterrupt?: boolean;
   piScrolled?: boolean;

@@ -1,6 +1,21 @@
-import type { Choice, Metadata, ParseOptions, Assistant, Parsed } from "./types.ts";
+import {
+  HORIZ_RULE_RE,
+  isFooterChromeLine,
+  INPUT_PLACEHOLDER_RE,
+  externalEditor,
+  openCodeGrid,
+  terminalEditor,
+  piFooterRule,
+} from "../../../../../shared/terminal-editor.ts";
+import { displayColumns } from "../../../../../shared/text-columns.ts";
+import { copilotScreen, copilotSidebar } from "../../../../../shared/copilot-screen.ts";
+import { textHash } from "../core/text-hash.ts";
+import { commandDraft, copilotCommand } from "./command-draft.ts";
+import { terminalPicker } from "./dialog.ts";
+import type { Choice, Metadata, ParseOptions, Activity, Assistant, Parsed } from "./types.ts";
+import { piQueueStart, piSessionInfo, piShellCommand, piStartupEnd, piStartupOnly } from "./controls-pi.ts";
 // Pure terminal-to-chat parser for hc read output across Antigravity, Pi, Claude Code, Codex, and generic shells.
-import { activeTerminalContext, activeTerminalModel, nativeModelPicker, piFooterProvider, piFooterRule } from "./model-picker.ts";
+import { activeTerminalContext, activeTerminalModel, nativeModelPicker, piFooterModel } from "./model-picker.ts";
 import { menuEscapeLabel, nativeTerminalRequest } from "./terminal-request.ts";
 import { detectFirstClassAgent } from "../agents/agent-detect.ts";
 
@@ -8,18 +23,21 @@ const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 
-const HORIZ_RULE_RE = /^\s*[─━═\-]{8,}\s*$/;
 const BRAILLE_SPINNER_RE = /^\s*([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])\s+(.+)$/;
 const GLYPH_ACTIVITY_RE =
-  /^\s*[✻✳✶✽✢●⏺•]\s+((?:Running|Working|Thinking|Brewing|Crunching|Cooking|Reading|Searching|Editing|Writing)\b.+)$/i;
+  /^\s*[✻✳✶✽✢●⏺•◦]\s+((?:Running|Working|Thinking|Brewing|Crunching|Cooking|Reading|Searching|Editing|Writing)(?:…|\.{3})?(?:\s+\((?:<?\d+[hms]\s*)+(?:[·•].*)?\))?)\s*$/u;
 // Claude Code's spinner: a cycling glyph and one word of its own choosing, "· Nucleating… (12s · ↓ 3k tokens)".
-const CLAUDE_SPINNER_RE = /^\s*[·✢✳✶✻✽]\s+([A-Z][\p{L}'-]*…(?:\s*\(.*\))?)\s*$/u;
+const CLAUDE_SPINNER_RE = /^\s*[*·✢✳✶✻✽]\s+([A-Z][\p{L}'-]*…(?:\s*\(.*\))?)\s*$/u;
 
 const BLOCK_ART_RE = /[▄▀█▛▜▐▌░▒▓]/;
 const SUB_DETAIL_RE = /^\s+[⎿└]\s+(.*)$/;
 const PI_TOOK_RE = /^\s?Took\s+([\d.]+s)\s*$/;
+const CODEX_BANNER = /^\s*>_ OpenAI Codex \(v[\d.]+\)\s*$/;
 const PI_TOOL_RE = /^\s?(?:\$\s+.+|(?:read|edit|write|grep|find|ls)\s+\S+.*|\.\.\.\s+\(\d+\s+earlier lines.*)$/;
 const DIFF_HUNK_RE = /^\s?[+-]\d+\s+/;
+const CODEX_FILE_EDIT = /^  └ .+ \(\+\d+ -\d+\)\s*$/u;
+const CODEX_EDIT_LINE = /^ {4,}(?:\d+ [+-]|⋮\s*$)/u;
+const CODEX_TOOL_SUMMARY = /^    ▸ (.+)$/u;
 
 const APPROVAL_LINE_RE =
   /(?:\b(?:Do you want to|Would you like to|Allow|Approve|Proceed\?|Continue\?|Yes, allow|Yes, and don't ask again|Enter to confirm|Quick safety check|Yes, I trust this folder)\b|\[y\/N\]|\[Y\/n\]|^\s*[❯›>]\s*1\.\s+Yes|^\s*1\.\s+(?:Yes|Allow|Approve))/i;
@@ -94,40 +112,6 @@ function extractModelAndHint(line: string, meta: Metadata, banner = false) {
   }
 }
 
-function isFooterChromeLine(line: string) {
-  const t = line.trim();
-  if (!t) return true;
-  if (/^\[hc\]\s+incomplete:/i.test(t)) return true;
-  // Antigravity status bar & tip
-  if (/^(?:||󰍪|󱑀|󱍏)\s*/.test(t) && (t.includes("│") || t.includes("Resets "))) return true;
-  if (/^(?:WORKING|IDLE|BLOCKED|DONE)\s*│/.test(t)) return true;
-  if (/^└\s*Tip:\s*/.test(t)) return true;
-  // Pi telemetry footer
-  if (/^↑\S+\s+↓\S+/.test(t) || /^⚡\s+[\d.]+\s+tok\/s/.test(t)) return true;
-  if (/^(?:~|\/|[A-Za-z]:\\).+\([^)]+\)$/.test(t)) return true;
-  // Claude / Codex footer hints & custom statusline
-  if (/\?\s+for\s+shortcuts\b/i.test(t)) return true;
-  if (/\b(?:shift\+tab|ctrl\+c to interrupt|esc to interrupt|ctrl\+o to expand|auto mode on)\b/i.test(t) && t.length < 160) return true;
-  if (/^⏵+\s+/.test(t)) return true;
-  if (/^(?:Opus|Sonnet|Haiku|Claude|Fable|GPT|Gemini)\b[^│]*│\s*\d+%/i.test(t)) return true;
-  if (/^[\uE000-\uF8FF\u{F0000}-\u{FFFFF}]/u.test(t) && (/[│%▱▰]/.test(t) || /\b(?:5h|7d|Resets)\b/i.test(t))) return true;
-  if (
-    t.length < 160 &&
-    (/^(?:Not logged in\b|◐\s*\w+\s*·\s*\/effort|✔\s*Update installed)/i.test(t) ||
-      /(?:·\s*Run \/login\b|·\s*✔\s*Update installed|·\s*Restart to update\b|·\s*\/effort\b)/i.test(t))
-  )
-    return true;
-  if (/^(?:Bypass permissions|auto-accept edits|plan mode on)/i.test(t)) return true;
-  if (/^GPT-\S+.*[·│].*\bContext \d+% used/i.test(t) || /^← for agents\s*·/i.test(t)) return true;
-  if (/^\d+%\s+context\s+left\b/i.test(t)) return true;
-  // OpenCode status bar and its background-work hint
-  if (/\bctrl\+p commands\b/i.test(t) && t.length < 240) return true;
-  if (/^Press ctrl\+b to move running work to the background$/i.test(t)) return true;
-  return false;
-}
-
-const INPUT_PLACEHOLDER_RE = /^[\s\u00a0]*[>❯›][\s\u00a0]*(?:Try\s+".*"|Ask Codex to do anything|Message\b.*)?$/i;
-
 function buildPickerFromSlice(rawSlice: string[], expectPicker = false, boxed = false) {
   const cleaned = [];
   for (const l of rawSlice) {
@@ -198,10 +182,13 @@ function buildPickerFromSlice(rawSlice: string[], expectPicker = false, boxed = 
   };
 }
 
-function piEmptyEditor(lines: string[], footer: number) {
-  let opening = footer - 1;
-  while (opening >= 0 && !(lines[opening] ?? "").trim()) opening--;
-  return opening >= 0 && HORIZ_RULE_RE.test(lines[opening] ?? "") ? opening : -1;
+function beforePanel(lines: string[], start: number) {
+  while (start > 0) {
+    const line = lines[start - 1] ?? "";
+    if (line.trim() && !HORIZ_RULE_RE.test(line)) break;
+    start--;
+  }
+  return start;
 }
 
 function stripBottomChrome(lines: string[], meta: Metadata, status: string | null, expectPicker = false, detectRequests = true) {
@@ -312,7 +299,7 @@ function stripBottomChrome(lines: string[], meta: Metadata, status: string | nul
       end = scan;
       break;
     }
-    const gm = l.match(GLYPH_ACTIVITY_RE) ?? l.match(CLAUDE_SPINNER_RE);
+    const gm = l.match(CLAUDE_SPINNER_RE) ?? (status === "working" ? l.match(GLYPH_ACTIVITY_RE) : null);
     if (gm) {
       meta.activity = (gm[1] ?? "").trim();
       end = scan;
@@ -358,23 +345,12 @@ function stripBottomChrome(lines: string[], meta: Metadata, status: string | nul
     if (status !== "blocked") blockStart = pickerHeading(lines, blockStart, end);
     const slice = lines.slice(blockStart, end);
     if (status !== "blocked" && pastPickerFooter(slice)) return lines.slice(0, end);
-    let s = 0;
-    while (s < slice.length && !(slice[s] ?? "").trim()) s++;
-    let e = slice.length;
-    while (e > s && !(slice[e - 1] ?? "").trim()) e--;
-
-    const candidate = [];
-    let prevBlank = false;
-    for (let k = s; k < e; k++) {
-      const line = (slice[k] ?? "").trimEnd();
-      if (!line.trim()) {
-        if (!prevBlank) candidate.push("");
-        prevBlank = true;
-      } else {
-        candidate.push(line);
-        prevBlank = false;
-      }
+    const candidate: string[] = [];
+    for (const raw of slice) {
+      const line = raw.trimEnd();
+      if (line || candidate.at(-1)) candidate.push(line);
     }
+    if (candidate.at(-1) === "") candidate.pop();
 
     const hasYesNo = /(?:\[y\/n\]|\(y\/n\))\s*[?:]?\s*$/i.test(candidate.at(-1) ?? "");
     const hasMenu =
@@ -396,18 +372,12 @@ function stripBottomChrome(lines: string[], meta: Metadata, status: string | nul
       // revalidating the user's response against the live grid.
       meta.approvalContext = lines.slice(0, blockStart).join("\n");
       meta.approvalKind = hasMenu ? "menu" : hasYesNo ? "confirm" : "unknown";
-      end = blockStart;
-      while (end > 0 && (!(lines[end - 1] ?? "").trim() || HORIZ_RULE_RE.test(lines[end - 1] ?? ""))) {
-        end--;
-      }
+      end = beforePanel(lines, blockStart);
     } else {
       const picker = buildPickerFromSlice(candidate, expectPicker);
       if (picker) {
         meta.picker = picker;
-        end = blockStart;
-        while (end > 0 && (!(lines[end - 1] ?? "").trim() || HORIZ_RULE_RE.test(lines[end - 1] ?? ""))) {
-          end--;
-        }
+        end = beforePanel(lines, blockStart);
       }
     }
   } else if (!meta.picker && end > 0) {
@@ -425,10 +395,7 @@ function stripBottomChrome(lines: string[], meta: Metadata, status: string | nul
       const picker = buildPickerFromSlice(lines.slice(blockStart, end), expectPicker);
       if (picker && picker.lines.length >= 2) {
         meta.picker = picker;
-        end = blockStart;
-        while (end > 0 && (!(lines[end - 1] ?? "").trim() || HORIZ_RULE_RE.test(lines[end - 1] ?? ""))) {
-          end--;
-        }
+        end = beforePanel(lines, blockStart);
       }
     }
   }
@@ -439,6 +406,17 @@ function stripBottomChrome(lines: string[], meta: Metadata, status: string | nul
 function stripTopBanner(lines: string[], meta: Metadata) {
   let start = 0;
   while (start < lines.length && !(lines[start] ?? "").trim()) start++;
+  if (meta.agentKind === "pi") start = piStartupEnd(lines, start);
+  if (meta.agentKind === "codex" && CODEX_BANNER.test(lines[start] ?? "")) {
+    start++;
+    while (/^\s{4,}\S/.test(lines[start] ?? "")) start++;
+    while (start < lines.length && !lines[start]?.trim()) start++;
+    if (/^\s*Tip: /.test(lines[start] ?? "")) {
+      start++;
+      while (/^\s{2,}\S/.test(lines[start] ?? "")) start++;
+    }
+    return lines.slice(start);
+  }
 
   // Detect ASCII/Unicode block-art splash banner near the top.
   let sawBanner = false;
@@ -531,7 +509,6 @@ function splitTableCells(line: string) {
     .map((c) => c.trim());
 }
 
-/** Converts Unicode box-drawing tables into standard Markdown pipe tables. */
 function normalizeTables(lines: string[]) {
   const out = [];
   let i = 0;
@@ -590,6 +567,108 @@ function normalizeTables(lines: string[]) {
   return out;
 }
 
+// Pi gives prompts a background color that is absent from the terminal text.
+// The grid can wrap a word or render Markdown, while the receipt retains the source.
+function piPromptForms(sent: string[]) {
+  const counts = new Map<string, number>();
+  for (const text of sent) counts.set(text, (counts.get(text) ?? 0) + 1);
+  const forms = [];
+  for (const [text, remaining] of counts) {
+    const prompt = { text, remaining };
+    const body = text
+      .replace(/\t/gu, "    ")
+      .split("\n")
+      .map((line) => line.trim())
+      .join("\n");
+    forms.push({ prompt, body });
+    const rendered = body
+      .split(/(`[^`\n]+`)/gu)
+      .map((part, i) =>
+        i % 2
+          ? part.slice(1, -1)
+          : part
+              .replace(/\[([^[\]\n]+)\]\([^()\n]+\)/gu, "$1")
+              .replace(/(\*\*|~~|\*)([^*~\n]+)\1/gu, "$2")
+              .replace(/(^|[^\p{L}\p{N}_])(__?)([^_\n]+)\2(?![\p{L}\p{N}_])/gu, "$1$3"),
+      )
+      .join("");
+    if (rendered !== body) forms.push({ prompt, body: rendered });
+  }
+  return forms.sort((a, b) => b.body.length - a.body.length);
+}
+
+function piPromptAt(lines: string[], start: number, forms: ReturnType<typeof piPromptForms>, previous?: string, shell = false) {
+  for (const { prompt, body } of forms) {
+    if (!prompt.remaining || previous === prompt.text) continue;
+    let rest = body;
+    for (let end = start; rest && end < lines.length; end++) {
+      const row = (lines[end] ?? "").trim();
+      if ((!row && !rest.startsWith("\n")) || !rest.startsWith(row)) break;
+      rest = rest.slice(row.length).replace(/^(?:\n|[ \t]+)/u, "");
+      if (!rest && (!lines[end + 1]?.trim() || (shell && /^─+$/u.test(lines[end + 1] ?? "")))) {
+        prompt.remaining--;
+        return { text: prompt.text, end };
+      }
+    }
+  }
+  return null;
+}
+
+function piCommandAt(lines: string[], start: number, commands: ReturnType<typeof piPromptForms>, live: Metadata["piShell"]) {
+  if (!lines[start]?.startsWith(" $ ") || !/^─+$/u.test(lines[start - 1] ?? "")) return null;
+  const echo = piPromptAt(lines, start, commands, undefined, true);
+  if (!echo) return null;
+  let end = echo.end + 1;
+  while (end < lines.length && !/^─+$/u.test(lines[end] ?? "")) end++;
+  const output = lines.slice(echo.end + 1, end);
+  const spinner = output.findIndex((s) => /^\s*[⠁-⣿] Running\.\.\./u.test(s));
+  const running = live && (end === lines.length || spinner >= 0);
+  if (running && spinner >= 0) output.splice(spinner);
+  const last = output.at(-1)?.trim() ?? "";
+  // Pi separates a status from stdout with a blank row. A lone literal in the echoed command can print that same row.
+  const marker = !running && output.at(-2) === "" && (output.length > 2 || !echo.text.includes(last));
+  const exit = marker && /^\(exit (-?\d+)\)$/u.exec(last);
+  const cancelled = marker && last === "(cancelled)";
+  if (exit || cancelled) output.pop();
+  const status = running ? "running" : cancelled ? "interrupted" : exit ? "failed" : "completed";
+  let title = exit ? "Shell command · exit " + exit[1] : "Shell command";
+  if (echo.text.startsWith("!!")) title += " · excluded from context";
+  const text = output
+    .map((s) => s.replace(/^ /u, ""))
+    .join("\n")
+    .replace(/^\n+|\n+$/gu, "");
+  return { text: echo.text, end, activity: { kind: "notice", title, detail: null, result: { status, text } } };
+}
+
+function clippedPiPrompt(lines: string[], forms: ReturnType<typeof piPromptForms>, completed?: string[]) {
+  // The first grid row can start inside a prompt. Require its entire visible suffix, a separate reply and a confirmed turn.
+  if (!completed?.length || !lines[0]?.trim()) return null;
+  const done = new Set(completed.map((text) => text.trim()));
+  const last = lines.findLastIndex((line) => line.trim());
+  let match = null;
+  for (const { prompt, body } of forms) {
+    if (!done.has(prompt.text)) continue;
+    for (let end = 1; end < last - 1; end++) {
+      if (lines[end + 1]?.trim() || !lines[end]?.trim()) continue;
+      let cursor = body.length;
+      let matched = 0;
+      for (let i = end; i >= 0; i--) {
+        const row = (lines[i] ?? "").trim();
+        if (!body.endsWith(row, cursor)) break;
+        cursor -= row.length;
+        matched += row.length;
+        while (cursor && /\s/u.test(body[cursor - 1] ?? "")) cursor--;
+        if (i || !cursor || matched < 64) continue;
+        if (match && (match.prompt !== prompt || match.end !== end)) return null;
+        match = { prompt, end };
+      }
+    }
+  }
+  if (!match) return null;
+  match.prompt.remaining--;
+  return { text: match.prompt.text, end: match.end };
+}
+
 type Classification =
   | { kind: "blank" }
   | { kind: "separator" }
@@ -610,14 +689,13 @@ function classifyLine(
 
   if (HORIZ_RULE_RE.test(line)) return { kind: "separator" };
 
-  // User prompt explicitly echoed in sentPrompts (helps Pi & generic shells where bg color isn't in plain text).
-  if (sentSet.has(trimmed)) {
+  if (agentKind !== "pi" && sentSet.has(trimmed)) {
     return { kind: "user", text: trimmed };
   }
 
   // Prompt prefix at column 0 (Antigravity `> `, Claude `❯ `, Codex `› `)
   if (prevWasBlankOrStart) {
-    const um = line.match(/^(?:>|❯|›)\s+(.+)$/);
+    const um = line.match(/^(?:>|❯|›)\s+(.+)$/s);
     if (um) return { kind: "user", text: (um[1] ?? "").trimEnd() };
   }
 
@@ -650,8 +728,14 @@ function classifyLine(
   if (/^[•●]\s+(?:Explored|Ran|Edited|Called|Read|Wrote|Updated|Patched)\b/.test(trimmed)) {
     return { kind: "activity", activityKind: "tool", title: trimmed.replace(/^[•●]\s*/, "") };
   }
+  if (agentKind === "grok" && grokDuration.test(trimmed)) return { kind: "duration", duration: trimmed };
   if (/^─\s+Worked for\b/.test(trimmed)) {
     return { kind: "duration", duration: trimmed.replace(/^─\s*/, "") };
+  }
+  if (agentKind === "codex") {
+    if (/^Worked for (?:<?\d+[hms]\s*)+(?:• \d{1,2}:\d{2})?$/.test(trimmed))
+      return { kind: "duration", duration: trimmed.split(" • ")[0] ?? trimmed };
+    if (/^•\s/.test(line)) return { kind: "prose", text: line.slice(2) };
   }
 
   // Pi bash / tool traces
@@ -690,44 +774,357 @@ function classifyLine(
   return { kind: "prose", text: dedented, rawLine: line };
 }
 
+function stripClaudeChanges(lines: string[]) {
+  const title = lines.findLastIndex(
+    (line, i) => /│\d+ files? changed\s+(?:\/diff to close\s+)?source: .+ ▾$/u.test(line) && /│ +✕$/u.test(lines[i - 1] ?? ""),
+  );
+  // The editor spans both panes. A permission prompt can stay in the left pane through its last row.
+  for (let i = title - 1; i >= 0 && i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const edge = line.lastIndexOf("│");
+    if (edge < 0) break;
+    lines[i] = line.slice(0, edge).trimEnd();
+  }
+}
+
+function openCodeTranscript(lines: string[], gridWidth?: number) {
+  // The prompt border spans the chat pane. The footer below it can span the sidebar too.
+  const bottom = lines.findLastIndex((line) => /^ {1,2}╹▀{6,}$/u.test(line));
+  const edge = lines[bottom];
+  if (!edge) return lines;
+  const inset = edge.search(/\S/u);
+  const pane = edge.length + inset;
+  const sidebar = gridWidth
+    ? gridWidth - pane === 42
+    : lines.some((line) => line.endsWith("    Context") && displayColumns(line) === pane + 2 + "Context".length);
+  const rows = gridWidth ? lines : [...openCodeGrid(lines.slice(0, bottom), sidebar ? pane + 42 : pane), ...lines.slice(bottom)];
+  if (!sidebar) return rows;
+  const border = rows.lastIndexOf(edge);
+  return rows.map((line, index) => {
+    if (index >= border || line.length * 2 <= pane) return line;
+    // The sidebar has no divider glyph. Look for the gutter in display columns.
+    for (const gap of line.matchAll(/ {4,}/gu)) {
+      const left = displayColumns(line.slice(0, gap.index));
+      if (left > pane) break;
+      if (left + gap[0].length >= pane) return line.slice(0, gap.index);
+    }
+    return line;
+  });
+}
+
+function joinOpenCodeFooter(lines: string[], margin: string) {
+  const end = lines.findLastIndex((line) => Boolean(line.trim()));
+  const start = lines.findLastIndex((line) => line.startsWith(margin) && /^(?:Build|Plan)(?: ·|$)/u.test(line.slice(margin.length)));
+  if (start < 0 || start >= end || end - start > 8) return lines;
+  const block = lines.slice(start, end + 1);
+  const footer = block.join("").replace(/\s+/gu, "");
+  if (!block.every((line) => line.startsWith(margin)) || !/^(?:Build|Plan)·.+·interrupted$/u.test(footer)) return lines;
+  return [...lines.slice(0, start), margin + footer.replaceAll("·", " · ")];
+}
+
+function openCodeQuestion(lines: string[], start: number) {
+  const edge = lines[start];
+  if (!edge || !/^ {1,2}┃$/u.test(edge) || lines[start - 1]?.startsWith(edge)) return null;
+  const body: string[] = [];
+  let end = start;
+  while (lines[end + 1]?.startsWith(edge)) {
+    const row = lines[++end] ?? "";
+    if (row === edge) body.push("");
+    else if (row.startsWith(edge + "  ")) body.push(row.slice(edge.length + 2));
+    else return null;
+  }
+  if (lines[end] !== edge || end <= start + 1) return null;
+  const text = body.join("\n").trim();
+  if (!text || /^\$ |^[⚙✱→←] /u.test(text)) return null;
+  return { text, end };
+}
+
 function terminalLines(text: string) {
   return stripAnsi(text)
     .split("\n")
     .map((line) => line.trimEnd());
 }
 
-function discardPreviousHistory(lines: string[], before: string[]) {
+function stripPiViewport(screen: string[], editor: number, width: number) {
+  const last = editor - 2;
+  if (last < 0 || screen[last + 1]?.trim()) return false;
+  // Pi overlays a scrollbar in the final column of every transcript row while scrolling.
+  let start = last + 1;
+  let blank = false;
+  let aligned = 0;
+  while (start > 0 && /[│┃]$/u.test(screen[start - 1] ?? "")) {
+    const line = screen[--start] ?? "";
+    if (line.length === width && /^ +[│┃]$/u.test(line)) blank = true;
+    if (aligned < 2 && displayColumns(line) === width) aligned++;
+  }
+  const track = last - start >= 2 && (blank || (aligned === 2 && screen[last]?.includes("↓ J")));
+  if (track) for (let i = start; i <= last; i++) screen[i] = (screen[i] ?? "").slice(0, -1).trimEnd();
+  // Pi paints the hint over the last reply row. The scrollbar can fade independently.
+  const label = "↓ Jump to latest message · Ctrl+End";
+  const left = Math.max(1, Math.floor((width - label.length) / 2));
+  const hint = label.slice(0, Math.max(0, width - left - (track ? 1 : 0))).trimEnd();
+  const row = screen[last] ?? "";
+  const at = row.lastIndexOf(hint);
+  if (hint.length < (track ? 3 : 6) || at < 1 || row[at - 1] !== " " || displayColumns(row.slice(0, at)) !== left) return false;
+  const tail = row.slice(at + hint.length);
+  if (tail && !tail.startsWith(" ")) return false;
+  screen[last] = (row.slice(0, at) + tail).trimEnd();
+  return true;
+}
+
+function piHistoryLimit(lines: string[], completed: string[]) {
+  // A full grid can repeat byte for byte as Pi replaces old turns. The reply can even repeat the question.
+  let limit = lines.length;
+  for (let i = completed.length - 1; i >= 0 && limit > 0; i--) {
+    const forms = piPromptForms([(completed[i] ?? "").trim()]);
+    let reply = -1;
+    let at = limit - 1;
+    for (; at >= 0; at--) {
+      if (!lines[at]?.trim() || lines[at - 1]?.trim()) continue;
+      if (reply === -1) reply = at;
+      else {
+        const prompt = piPromptAt(lines, at, forms);
+        if (prompt && prompt.end < reply) break;
+      }
+    }
+    if (at < 0) break;
+    limit = at;
+  }
+  return limit;
+}
+
+function discardPreviousHistory(lines: string[], before: string[], completed?: string[]) {
   const start = lines.findIndex((line) => line.trim());
   if (start === -1) return [];
+  const limit = completed?.length ? piHistoryLimit(lines, completed) : lines.length;
   // The captured window can start partway through the old scrollback.
   let overlap = 0;
   for (let i = 0; i < before.length; i++) {
     if (before[i] !== lines[start]) continue;
     let n = 1;
     while (i + n < before.length && start + n < lines.length && before[i + n] === lines[start + n]) n++;
+    if (completed && (i + n < before.length || start + n > limit)) continue;
     overlap = Math.max(overlap, n);
   }
   return overlap ? lines.slice(start + overlap) : lines;
 }
 
+const grokSession = /^Session([a-f\d-]{36}),use\/(dashboard|resume)toswitchbetweensessions$/iu;
+const grokDuration = /^Worked for (?:<?\d+(?:\.\d+)?[hms]\s*)+$/u;
+const messageTime = / {2,}\d{1,2}:\d\d(?: [AP]M)?$/u;
+
+function joinGrokInputs(rows: string[], minimal: boolean, sent: string[]) {
+  const history = [];
+  for (let i = 0; i < rows.length; i++) {
+    const line = rows[i] ?? "";
+    if (!line.startsWith("❯ ")) {
+      history.push(line);
+      continue;
+    }
+    const parts = [line];
+    while (i + 1 < rows.length && (minimal || parts.length < 3)) {
+      let next = i + 1;
+      while (next < rows.length && !rows[next]) next++;
+      const part = rows[next];
+      if (!part?.startsWith("  ")) break;
+      const gap = next - i - 1;
+      if (!minimal && parts.length + gap >= 3) break;
+      if (minimal && gap) {
+        // A blank row can also separate a prompt from an indented assistant reply.
+        const shown = parts.join("\n").slice(2);
+        const prefix = shown + "\n".repeat(gap + 1) + part.slice(2);
+        if (sent.includes(shown)) break;
+        if (!sent.some((prompt) => prompt.startsWith(prefix))) {
+          const reply = rows[next + 2];
+          if (
+            parts.length < 2 ||
+            !/^  \S/u.test(part) ||
+            rows[next + 1] !== "" ||
+            !reply ||
+            !/^[^\s❯]/u.test(reply) ||
+            !grokDuration.test(rows[next + 3] ?? "")
+          )
+            break;
+        }
+      }
+      for (let n = 0; n < gap; n++) parts.push("");
+      parts.push(part.slice(2));
+      i = next;
+    }
+    history.push(parts.join("\n"));
+  }
+  return history;
+}
+
+// The fullscreen preview stops after three rows. Only the displayed bubble
+// can use the original text; session matching must use the visible evidence.
+function grokPrompt(preview: string, sent: Set<string>) {
+  if (!sent.size || !preview.includes("\n") || sent.has(preview)) return preview;
+  const rows = preview.split("\n");
+  const clipped = rows.length === 3 && preview.endsWith(" …");
+  if (clipped) rows[2] = rows[2]?.slice(0, -2) ?? "";
+  let found: string | undefined;
+  outer: for (const prompt of sent) {
+    let tail = prompt;
+    for (const row of rows) {
+      const part = row.trim();
+      if (!tail.startsWith(part)) continue outer;
+      tail = tail.slice(part.length).trimStart();
+    }
+    if (Boolean(tail) !== clipped) continue;
+    if (found) return preview;
+    found = prompt;
+  }
+  return found ?? preview;
+}
+
+function grokHistory(lines: string[], meta: Metadata) {
+  const hint = lines.findLastIndex((row) => row.trim());
+  const minimal = lines[hint] === "minimal · /help";
+  let header = lines.findLastIndex((line) => /│\s*\[Dashboard\]$/u.test(line));
+  if (minimal) {
+    lines = lines.slice(0, hint);
+    const title = lines.findLastIndex((row) => /^│\s+Grok Build\s+\d+\.\d+\.\d+\s+│$/u.test(row));
+    if (title < 0) return lines;
+    header = title + 1;
+    while (/^│.*│$/u.test(lines[header] ?? "")) header++;
+    if (!/^╰─+╯$/u.test(lines[header] ?? "")) return lines;
+  } else if (header < 0) return lines;
+  const start = lines.findIndex((line, i) => i > header && line.trim());
+  if (start < 0) return [];
+  let end = start,
+    banner = "";
+  if (lines[start]?.trimStart().startsWith("Session ")) {
+    while (end < start + 10 && lines[end]?.trim() && !banner.endsWith("sessions")) banner += lines[end++]?.replace(/\s/g, "");
+  }
+  const match = grokSession.exec(banner);
+  const id = match?.[2] === (minimal ? "resume" : "dashboard") ? match[1] : null;
+  if (id) meta.conversationHint = id;
+  if (minimal) return lines.slice(id ? end : start);
+  const history = [];
+  for (let i = id ? end : start; i < lines.length; i++) {
+    const row = lines[i] ?? "";
+    if (/^  ┃ +◆ Recap$/u.test(row)) {
+      while (lines[i + 1]?.startsWith("  ┃")) i++;
+      continue;
+    }
+    history.push(row.replace(/^ {5}/u, "").replace(messageTime, ""));
+  }
+  return history;
+}
+
+function copilotHistory(lines: string[], meta: Metadata, input: string, width: number) {
+  const top = /^ ▄{4,}$/u;
+  const boxed = /^  (?:❯ |User message )/u;
+  const reader =
+    input.startsWith("Start of Prompt Indicator") ||
+    (!input && meta.rawClean.includes("Home: current tab:") && !lines.some((row) => /^ ▄{4,}/u.test(row)));
+  const plain = reader ? /^ {2}(?=\S)/u : /^ ❯ /u;
+  const monochrome = input.startsWith("❯");
+  const timestamp = (row: string, inset: number) =>
+    /^ {8,}(?:\S.{2,40}[, ] )?\d{1,2}:\d\d:\d\d(?: [AP]M)?(?: \(\d[^)]{0,26}\))?$/u.test(row) && displayColumns(row) === width - inset;
+  const scrollbar = / [┃█]$/u;
+  const alignedTime = / \d{1,2}:\d\d(?: [AP]M)?$/u;
+  const hasTime = (row: string, inset: number) => messageTime.test(row) || (alignedTime.test(row) && displayColumns(row) === width - inset);
+  if (
+    lines.some(
+      (line) =>
+        /^ ▄{4,} [┃█]$/u.test(line) ||
+        (plain.test(line) && scrollbar.test(line) && (monochrome || hasTime(line.slice(0, -2).trimEnd(), 2))),
+    )
+  )
+    lines = lines.map((line) => (scrollbar.test(line) ? line.slice(0, -2).trimEnd() : line));
+  function prefix(i: number) {
+    const row = lines[i] ?? "";
+    if (top.test(row)) return boxed.exec(lines[i + 1] ?? "")?.[0];
+    if (plain.test(row) && (monochrome || hasTime(row, 2))) return plain.exec(row)?.[0];
+    return undefined;
+  }
+  const start = lines.findIndex((_, i) => prefix(i));
+  if (start < 0) return lines;
+  const rows = [];
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const label = prefix(i);
+    if (label) {
+      const framed = top.test(line);
+      const first = framed ? i + 1 : i;
+      const indent = " ".repeat(label.length);
+      let end = first + 1;
+      if (framed) {
+        while (end < lines.length && !/^ ▀{4,}$/u.test(lines[end] ?? "") && !top.test(lines[end] ?? "")) end++;
+        if (!/^ ▀{4,}$/u.test(lines[end] ?? "")) continue;
+      } else {
+        while (end < lines.length && (!lines[end] || (lines[end]?.startsWith(indent) && !prefix(end)))) end++;
+        while (end > first + 1 && !lines[end - 1]) end--;
+      }
+      const last = timestamp(lines[end - 1] ?? "", framed ? 4 : 2) ? end - 1 : end;
+      const prompt = lines
+        .slice(first, last)
+        .map((row, n) => {
+          if (!n) {
+            const text = row.slice(label.length);
+            return hasTime(row, framed ? 4 : 2) ? text.replace(alignedTime, "").trimEnd() : text;
+          }
+          return row.startsWith(indent) ? row.slice(indent.length) : row;
+        })
+        .join("\n");
+      meta.conversationHint = prompt.length <= 256 ? prompt : null;
+      rows.push("", "❯ " + prompt, "");
+      i = framed ? end : end - 1;
+    } else if (/^ (?:!|Warning:) Model ".+" is not in the built-in catalog\./u.test(line)) {
+      while (i + 1 < lines.length && !/configuration details\.$/u.test(lines[i] ?? "") && /^ {3}[^ ]/u.test(lines[i + 1] ?? "")) i++;
+    } else if (!timestamp(line, 2) && !/^ (?:(?:● | )MCP Servers reloaded: |(?:\/|~\/|[a-z]:[\\/]).*\[⎇ )/iu.test(line))
+      rows.push(line.replace(/^ /u, ""));
+  }
+  return rows;
+}
+
+function emptySession(lines: string[], meta: Metadata) {
+  const last = lines.findLast((line) => line.trim())?.trim() ?? "";
+  if (meta.agentKind === "pi") return /^0(?:\.0+)?%\//.test(meta.context ?? "") && last === "✓ New session started";
+  if (meta.agentKind === "claude") return last === "❯ /clear";
+  if (meta.agentKind === "grok") return !grokHistory(lines, meta).some((row) => row.trim()) && Boolean(meta.conversationHint);
+  if (meta.agentKind === "copilot") {
+    const start = lines.findLastIndex((line) => /^\s*● Started a (?:fresh|new) session\./u.test(line));
+    return (
+      start >= 0 && last.includes("Run on: ") && !lines.slice(start + 1).some((line) => /^\s*(?:[❯›▄▀]|● (?!MCP Servers))/u.test(line))
+    );
+  }
+  if (meta.agentKind !== "codex") return false;
+  const header = lines.findIndex((line) => line.trim());
+  return (
+    CODEX_BANNER.test(lines[header] ?? "") &&
+    lines.slice(header + 1).every((line) => !line.trim() || (/^\s{2,}/.test(line) && !/^\s*[•›■]/u.test(line)))
+  );
+}
+
 export function parseTerminalOutput(rawText: string, options: ParseOptions = {}): Parsed {
   const { agentKey = "", status = null, sentPrompts = [], expectPicker = false, beforeReset = null } = options;
   const agentKind = detectFirstClassAgent({ app: agentKey }) || "generic";
-  const rawLines = terminalLines(rawText);
+  const lines = terminalLines(rawText);
+  const editing = externalEditor(lines);
+  const sidebar = !editing && agentKind === "copilot" ? copilotSidebar(lines) : null;
+  const rawLines = editing ? [] : agentKind === "opencode" ? openCodeGrid(lines, options.columns) : (sidebar?.rows ?? lines);
+  if (agentKind === "claude") stripClaudeChanges(rawLines);
 
   // Keep a clean raw snapshot without trailing blank lines or [hc] footer note.
   let rawEnd = rawLines.length;
   while (rawEnd > 0 && (!(rawLines[rawEnd - 1] ?? "").trim() || /^\[hc\]\s+incomplete:/i.test((rawLines[rawEnd - 1] ?? "").trim()))) {
     rawEnd--;
   }
-  const rawClean = rawLines.slice(0, rawEnd).join("\n");
+  let screen = rawLines.slice(0, rawEnd);
+  if (agentKind === "copilot") screen = copilotScreen(screen, options.copilotStatusLine);
+  const rawClean = screen.join("\n");
+  const piModel = agentKind === "pi" ? piFooterModel(screen) : null;
 
   const meta: Metadata = {
     agentKind,
     model: null,
-    activeModel: activeTerminalModel(rawLines.slice(0, rawEnd), agentKind),
-    modelProvider: agentKind === "pi" ? piFooterProvider(rawLines.slice(0, rawEnd)) : null,
-    context: activeTerminalContext(rawLines.slice(0, rawEnd), agentKind),
+    activeModel: agentKind === "pi" ? (piModel?.model ?? null) : activeTerminalModel(screen, agentKind),
+    modelProvider: piModel?.provider ?? null,
+    modelClipped: piModel?.clipped ?? false,
+    context: activeTerminalContext(screen, agentKind),
     activity: null,
     conversationHint: null,
     fingerprint: [],
@@ -738,6 +1135,10 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
     rawClean,
   };
 
+  if (editing) {
+    meta.picker = terminalPicker("Terminal editor", "Open the terminal to edit or close this file.");
+    return { messages: [], meta };
+  }
   if (meta.statusKind === "auth") {
     meta.approvalKind = "auth";
     meta.rawClean = "";
@@ -749,13 +1150,35 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
   }
 
   meta.model = meta.activeModel;
-  const screen = rawLines.slice(0, rawEnd);
+  if (agentKind === "grok") {
+    const header = screen.find((line) => line.trim());
+    const slot = /(?:^|\s)‹ (\d+)\/\d+ ›\s*│\s*\[Dashboard\]\s*$/u.exec(header ?? "");
+    if (slot) meta.sessionSlot = Number(slot[1]);
+  }
+  if (sidebar && sidebar.slot >= 0) {
+    meta.sessionSlot = sidebar.slot;
+    meta.copilotTimeline = textHash(screen.slice(0, -1).join("\n"));
+  }
+  if (sidebar?.selecting) {
+    meta.picker = terminalPicker("Select session", "Choose a session or return to the timeline in the terminal.");
+    meta.rawClean = "";
+    return { messages: [], meta };
+  }
   const piDialog = agentKind === "pi" && options.detectRequests !== false ? nativeModelPicker(screen, agentKind, status) : null;
-  const request = options.detectRequests === false || piDialog ? null : nativeTerminalRequest(screen, agentKind, status);
+  const request = options.detectRequests === false || piDialog ? null : nativeTerminalRequest(screen, agentKind, status, meta.statusKind);
   const modelMenu =
-    agentKind === "pi" ? piDialog : request || options.detectRequests === false ? null : nativeModelPicker(screen, agentKind, status);
+    agentKind === "pi"
+      ? piDialog
+      : request || options.detectRequests === false
+        ? null
+        : nativeModelPicker(screen, agentKind, status, options.columns);
   let withoutBottom;
+  let openCodeComposer = false;
+  let copilotInput = "";
+  let copilotWidth = 0;
   if (request) {
+    if (request.kind.endsWith("-input")) meta.rawClean = rawLines.slice(0, request.start).join("\n");
+    if (agentKind === "copilot") copilotWidth = screen.slice(request.start).find((row) => /^╭─+╮$/u.test(row))?.length ?? 0;
     meta.approvalKind = request.kind;
     meta.approvalLines = request.lines;
     withoutBottom = screen.slice(0, request.start);
@@ -776,20 +1199,127 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
     for (const line of rawLines.slice(modelMenu.start).filter(isFooterChromeLine)) extractModelAndHint(line, meta);
     withoutBottom = rawLines.slice(0, modelMenu.start);
   } else {
-    const footer = agentKind === "pi" ? piFooterRule(screen) : -1;
-    const editor = piEmptyEditor(screen, footer);
-    // Two framing rules around an empty Pi editor mark a live ordinary
-    // composer. Selector-shaped rows above that editor are now conversation.
-    withoutBottom =
-      editor >= 0
-        ? screen.slice(0, editor)
-        : stripBottomChrome(
-            footer >= 0 ? screen.slice(0, footer + 1) : screen,
-            meta,
-            status,
-            expectPicker,
-            options.detectRequests !== false,
-          );
+    if (agentKind === "opencode") screen = openCodeTranscript(screen, options.columns);
+    const footer = agentKind === "pi" ? piFooterRule(screen, screen.length, true) : -1;
+    const editor = terminalEditor(screen, agentKind, { failed: status === "error", columns: options.columns });
+    if (editor?.claudeInterrupt && status == null) meta.claudeInterrupt = true;
+    if (agentKind === "copilot" && editor) {
+      copilotInput = screen[editor.start + 1] ?? "";
+      copilotWidth = screen[editor.start]?.length ?? 0;
+    }
+    openCodeComposer = agentKind === "opencode" && Boolean(editor);
+    if (footer >= 0 && editor) {
+      if (stripPiViewport(screen, editor.start, screen[footer]?.length ?? 0)) meta.piScrolled = true;
+      const body = screen.slice(0, editor.start);
+      const first = body.findIndex((row) => row.trim());
+      meta.rawClean = body.join("\n");
+      const start = first < 0 ? body.length : piStartupEnd(body, first);
+      if (start > 0) {
+        let offset = 0;
+        for (let i = 0; i < start; i++) offset += (body[i]?.length ?? 0) + 1;
+        meta.piHistoryStart = offset;
+      }
+      if (status === "idle" && !editor.activity && !meta.piScrolled && /^0(?:\.0+)?%\//u.test(meta.context ?? "") && piStartupOnly(body))
+        meta.piStartup = true;
+      meta.activity = editor.activity ?? null;
+      const shell = !editor.activity && !editor.value.trim() && (status === "idle" || status === "done") && piShellCommand(body);
+      if (shell) {
+        meta.piShell = { command: shell.command };
+        meta.rawClean = body.slice(0, shell.start).concat(body.slice(shell.end)).join("\n");
+      }
+      const notice = !editor.activity && body.findLast((line) => line.trim())?.trim();
+      if (notice === "Resumed session" || notice === "Cloned to new session" || notice === "Forked to new session") meta.piResumed = true;
+      if (notice === "Navigated to selected point") meta.piTree = true;
+      const session = !editor.activity && !shell && piSessionInfo(body);
+      if (session) {
+        meta.piInfo = session.info;
+        meta.rawClean = body.slice(0, session.start).join("\n");
+      }
+    }
+    if (
+      sidebar?.number &&
+      editor &&
+      !editor.value &&
+      !editor.signIn &&
+      !editor.partial &&
+      /\bRun on: /u.test(screen[editor.start - 1] ?? "") &&
+      !screen.slice(0, editor.start).some((row) => /^\s*(?:[❯›▄▀]|● (?!MCP Servers))/u.test(row))
+    )
+      meta.copilotNew = sidebar.number;
+    if (
+      editor &&
+      !editor.value &&
+      status !== "working" &&
+      status !== "blocked" &&
+      (editor.home || meta.copilotNew || meta.piInfo?.total === 0 || emptySession(screen.slice(0, editor.start), meta))
+    )
+      meta.fresh = true;
+    if ((editor?.signIn || editor?.partial) && options.detectRequests !== false) {
+      const loading = agentKind === "copilot" && /^\s*[●◎◉○] Loading:/u.test(screen.at(-1) ?? "");
+      meta.picker = terminalPicker(
+        loading ? "Loading Copilot" : editor.partial ? "Prompt partly hidden" : "Sign in to Copilot",
+        loading
+          ? "Wait for the prompt to finish loading."
+          : editor.partial
+            ? "Enlarge the terminal to see the full prompt."
+            : "Run /login in the terminal to continue.",
+      );
+      meta.rawClean = screen.slice(0, editor.start).join("\n");
+    } else if (editor?.value.trim() && options.detectRequests !== false) {
+      const command = editor.copilotRows && editor.value.startsWith("/") ? copilotCommand(editor.copilotRows, editor.start) : undefined;
+      const draft =
+        !editor.shell &&
+        !command &&
+        ["pi", "codex", "claude", "opencode", "copilot"].includes(agentKind) &&
+        commandDraft(editor.value, status);
+      meta.picker = draft || {
+        ...terminalPicker(
+          editor.shell ? "Shell mode is active" : command ? "Copilot command in progress" : "Unsent terminal input",
+          editor.shell
+            ? agentKind === "opencode" || (agentKind === "copilot" && !screen.at(-1)?.trimStart().startsWith("-- INSERT --"))
+              ? "Press Esc in the terminal to exit shell mode."
+              : "To exit shell mode, press Backspace at an empty terminal prompt."
+            : command
+              ? "Finish the command in the terminal or clear it to return to chat."
+              : "Finish or clear the text in the terminal before sending from chat.",
+          command ? "copilot-command" : "terminal-only",
+        ),
+        terminalInput: !editor.shell && !command,
+        ...((command || editor.value === "/") && { selectedCommand: command, inputHash: textHash(editor.value) }),
+        cancelLabel: command ? "Clear command" : null,
+      };
+      meta.rawClean = screen.slice(0, editor.start).join("\n");
+      // On narrow Codex grids, typing hides both the side-chat hint and its placeholder.
+      if (agentKind === "codex" && options.sideChatScreen) {
+        const before = terminalLines(options.sideChatScreen);
+        const previous = terminalEditor(before, agentKind, { columns: options.columns });
+        if (previous && before.slice(0, previous.start).join("\n").trim() === meta.rawClean.trim()) {
+          meta.sideChat = true;
+          meta.rawClean = "";
+          return { messages: [], meta };
+        }
+      }
+    }
+    if (meta.fresh || meta.piStartup) return { messages: [], meta };
+    let end = editor?.start ?? 0;
+    if (agentKind === "pi" && editor?.activity) end = piQueueStart(screen, end, options.columns ?? screen[footer]?.length ?? 0);
+    // OpenCode reserves the row above the composer for history navigation.
+    const navigation = agentKind === "opencode" && end && screen[end - 1]?.trim();
+    if (
+      navigation &&
+      (navigation.length >= 4 || editor?.partial) &&
+      ("Jump to latest ↓".startsWith(navigation) || "Loading session history…".startsWith(navigation))
+    ) {
+      meta.openCodeHistory = [];
+      end--;
+      const edge = screen[end - 1];
+      if (edge && /^ {1,2}┃$/u.test(edge) && !screen[end - 2]?.startsWith(edge)) end--;
+      if (meta.picker) meta.rawClean = screen.slice(0, end).join("\n");
+    }
+    // A live composer makes selector-shaped rows above it part of history.
+    withoutBottom = editor
+      ? stripBottomChrome(screen.slice(0, end), meta, status, false, false)
+      : stripBottomChrome(footer >= 0 ? screen.slice(0, footer + 1) : screen, meta, status, expectPicker, options.detectRequests !== false);
   }
   if (
     meta.statusKind === "permission" &&
@@ -799,39 +1329,143 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
     meta.picker = null;
     meta.approvalKind = "permission";
   }
-  const history = beforeReset ? discardPreviousHistory(withoutBottom, beforeReset) : withoutBottom;
+  const edge = agentKind === "opencode" ? screen.findLast((line) => /^ {1,2}[┃╹]/u.test(line)) : null;
+  const margin = edge ? " ".repeat(edge.search(/\S/) + 3) : null;
+  const visible = options.piBeforeChat
+    ? discardPreviousHistory(withoutBottom, options.piBeforeChat.lines, options.piBeforeChat.completed)
+    : beforeReset
+      ? discardPreviousHistory(withoutBottom, beforeReset)
+      : withoutBottom;
+  const sent = sentPrompts.map((p) => (typeof p === "string" ? p : p.text).trim()).filter(Boolean);
+  const sentSet = new Set(sent);
+  let history = margin && openCodeComposer ? joinOpenCodeFooter(visible, margin) : visible;
+  if (agentKind === "copilot" || agentKind === "grok") {
+    history =
+      agentKind === "copilot"
+        ? copilotHistory(visible, meta, copilotInput, copilotWidth)
+        : joinGrokInputs(grokHistory(visible, meta), visible.includes("minimal · /help"), sent);
+    const last = history.findLastIndex((line) => line.startsWith("❯ "));
+    const prompt = history[last]?.slice(2);
+    const excerpt = prompt?.split("\n", 1)[0]?.slice(0, 80);
+    if (excerpt && excerpt.length >= 12) meta.fingerprint.push(excerpt);
+    if (prompt && prompt.length <= 256 && (agentKind === "grok" ? !meta.conversationHint : prompt === meta.conversationHint)) {
+      meta.visibleTurn = { prompt };
+      const lines = history
+        .slice(last + 1)
+        .map((row) => row.trim())
+        .filter(Boolean);
+      if (agentKind === "grok" && grokDuration.test(lines.at(-1) ?? "")) lines.pop();
+      const reply = lines[0];
+      if (
+        lines.length === 1 &&
+        reply &&
+        reply.length <= 256 &&
+        !/^(?:[$✗] Shell |[│┃●○▸⚠❯›>]|! .* · awaiting approval$|Awaiting approval )/u.test(reply)
+      )
+        meta.visibleTurn.reply = reply;
+    }
+  }
+  if (meta.piShell)
+    meta.activity = meta.piShell.command ? "Running $ " + meta.piShell.command.replace(/\n[\s\S]*/u, "…") : "Running shell command";
+  if (agentKind === "pi" && (modelMenu || request)) meta.rawClean = history.join("\n");
   if (agentKind === "codex") {
     // The daemon can own all rollout descriptors. Match visible turn text on
     // the client PTY before incidental tips, timestamps and footer chrome.
-    for (let i = history.length - 1; i >= 0 && meta.fingerprint.length < 3; i--) {
-      const text = /^\s*[›•]\s+(.+)$/u.exec(history[i] ?? "")?.[1]?.trim();
-      if (text && text.length >= 8 && !/^(?:Ask Codex to do anything|Working\s*\(|Running\s|Tip:|\/)/i.test(text)) {
-        meta.fingerprint.push(text.slice(0, 80));
+    for (const prefix of [/^(?:› |• You ran )/u, /^• (?!You ran )/u]) {
+      for (let i = history.length - 1; i >= 0 && meta.fingerprint.length < 3; i--) {
+        const line = history[i];
+        if (!line || !prefix.test(line)) continue;
+        const text = line.replace(prefix, "").trim().slice(0, 80);
+        if (
+          text.length >= 8 &&
+          !meta.fingerprint.includes(text) &&
+          !/^(?:Ask Codex to do anything|Working\s*\(|Running\s|Tip:|\/)/i.test(text)
+        )
+          meta.fingerprint.push(text);
+      }
+    }
+    if (meta.fingerprint.length < 3 && history.some((line) => /^    … \+\d+ lines?\b/u.test(line))) {
+      const end = history.findLastIndex((line) => /^    \S/u.test(line));
+      const tail = history.slice(Math.max(0, end - 7), end + 1);
+      if (tail.length >= 3 && tail.every((line) => line.startsWith("    "))) {
+        meta.fingerprint.push(
+          tail
+            .map((line) => line.slice(4))
+            .join("\\n")
+            .slice(-80),
+        );
       }
     }
   }
   const contentLines = normalizeTables(stripTopBanner(history, meta));
+  // Codex pins a one-line prompt to the top of a scrolled reply, even if its original text wrapped.
+  const pinnedPrompt =
+    agentKind === "codex" &&
+    rawLines[0]?.startsWith("› ") &&
+    rawLines[0] === contentLines[0] &&
+    !contentLines.some((row) => /^• /u.test(row)) &&
+    (sentSet.has(rawLines[0].slice(2)) || contentLines.some((row) => /^  Worked for <?\d/u.test(row)));
   // OpenCode's home screen, its logo and nothing else, follows a launch or a /new typed anywhere.
   if (agentKind === "opencode" && !contentLines.some((line) => line.trim()) && history.some((line) => BLOCK_ART_RE.test(line))) {
     meta.fresh = true;
   }
-  const evidence = agentKind === "antigravity" ? contentLines : history;
+  const turnFooter = (lines: string[], i: number) =>
+    margin &&
+    lines[i]?.startsWith(margin) &&
+    /^(?:Build|Plan) · \S/u.test(lines[i]?.slice(margin.length) ?? "") &&
+    (!lines[i - 1]?.trim() || / · (?:interrupted|\d+(?:\.\d+)?(?:ms|s)|[\d.]+ tok\/s)\s*$/u.test(lines[i] ?? "")) &&
+    !lines[i + 1]?.trim();
+  if (margin && !meta.openCodeHistory && (openCodeComposer || !meta.picker) && !meta.approvalLines.length) {
+    const last = contentLines.findLastIndex((line) => Boolean(line.trim()));
+    if (last > 0 && turnFooter(contentLines, last)) {
+      let i = last - 1;
+      while (i >= 0 && !contentLines[i]?.trim()) i--;
+      let tail = contentLines[i]?.trim() ?? "";
+      while (tail.length < 8 && i > 0 && contentLines[i - 1]?.startsWith(margin)) tail = (contentLines[--i] ?? "").trim() + "\n" + tail;
+      if (tail)
+        meta.openCodeEnd = {
+          tail: tail.slice(-160).replace(/^[\uDC00-\uDFFF]/u, ""),
+          interrupted: / · interrupted\s*$/u.test(contentLines[last] ?? ""),
+        };
+    }
+  }
+  const evidence = meta.piShell || meta.piInfo ? meta.rawClean.split("\n") : agentKind === "antigravity" ? contentLines : history;
   for (let i = evidence.length - 1; i >= 0 && meta.fingerprint.length < 3; i--) {
     const t = (evidence[i] ?? "").trim();
     // OpenCode closes each turn with "Build · model · 5m 45s · 303.6 tok/s", which is not in its history.
-    if (t.length >= 12 && !HORIZ_RULE_RE.test(t) && !isFooterChromeLine(t) && !/^[○●▸⚠❯›>]/.test(t) && !/·\s*[\d.]+\s*tok\/s$/.test(t)) {
+    if (
+      t.length >= 12 &&
+      !(agentKind === "grok" && grokDuration.test(t)) &&
+      !(agentKind === "copilot" && /^(?:[$✗] Shell |│ )/u.test(t)) &&
+      !turnFooter(evidence, i) &&
+      !HORIZ_RULE_RE.test(t) &&
+      !isFooterChromeLine(t) &&
+      !/^[○●▸⚠❯›>]/.test(t) &&
+      !/·\s*[\d.]+\s*tok\/s$/.test(t)
+    ) {
       meta.fingerprint.push(t.slice(0, 80));
     }
   }
   if (!meta.picker && !meta.approvalKind) meta.outputPreview = contentLines.slice(-20).join("\n");
 
-  const sentSet = new Set((sentPrompts ?? []).map((p) => (typeof p === "string" ? p : (p?.text ?? "")).trim()).filter(Boolean));
+  const piPrompts = agentKind === "pi" ? piPromptForms(sent) : [];
+  // Pi prints the same $ prompt for ! and !! and omits both from the model's turn count.
+  const piCommands =
+    agentKind === "pi"
+      ? sent
+          .filter((text) => /^!!?\S/u.test(text))
+          .map((text) => ({
+            prompt: { text, remaining: 1 },
+            body: "$ " + text.replace(/^!!?/u, ""),
+          }))
+      : [];
 
   const messages: Parsed["messages"] = [];
   const draft: { current: Assistant | null } = { current: null };
   let proseLines: string[] = [];
   let inCodeBlock = false;
   let inToolTrace = false;
+  let codexEdit: Activity | null = null;
   let prevWasBlankOrStart = true;
 
   const flushAssistant = () => {
@@ -859,8 +1493,84 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
   };
 
   for (let i = 0; i < contentLines.length; i++) {
-    const line = contentLines[i] ?? "";
+    const raw = contentLines[i] ?? "";
+    if (margin && !inCodeBlock) {
+      const question = openCodeQuestion(contentLines, i);
+      if (question) {
+        flushAssistant();
+        messages.push({ id: "u-" + messages.length, role: "user", text: question.text });
+        meta.openCodeTurn = true;
+        meta.conversationHint = question.text.length <= 1024 ? question.text : null;
+        if (meta.openCodeHistory && meta.conversationHint) {
+          meta.openCodeHistory.push(meta.conversationHint);
+          while (meta.openCodeHistory.length > 4 || meta.openCodeHistory.join("").length > 1024) meta.openCodeHistory.shift();
+        }
+        i = question.end;
+        prevWasBlankOrStart = true;
+        continue;
+      }
+      if (turnFooter(contentLines, i)) {
+        if (draft.current || messages.length) meta.openCodeTurn = true;
+        continue;
+      }
+    }
+    const line = margin && raw.startsWith(margin) ? raw.slice(margin.length) : raw;
     const trimmed = line.trim();
+    if (agentKind === "codex" && !inCodeBlock) {
+      const summary = CODEX_TOOL_SUMMARY.exec(line);
+      if (summary) {
+        ensureAssistant().activities.push({ kind: "tool", title: summary[1] ?? "", detail: null });
+        codexEdit = null;
+        prevWasBlankOrStart = true;
+        continue;
+      }
+      if (/^    [+-] (?:Show|Hide) details\s*$/u.test(line)) {
+        codexEdit = null;
+        continue;
+      }
+      const header = /^• (?:Edited|Added|Deleted) .+ \(\+\d+ -\d+\)\s*$/u.test(line);
+      const file = CODEX_FILE_EDIT.test(line);
+      const hunk = CODEX_EDIT_LINE.test(line);
+      if (header || file || hunk || (codexEdit && /^ {4,}\d+ +/u.test(line))) {
+        if (header || !codexEdit) {
+          codexEdit = { kind: "tool", title: header ? line.slice(2) : "Edited files", detail: null };
+          ensureAssistant().activities.push(codexEdit);
+        }
+        if (!header) {
+          const detail = file ? line.slice(4) : line.slice(4).trimEnd();
+          codexEdit.detail = codexEdit.detail ? codexEdit.detail + "\n" + detail : detail;
+        }
+        prevWasBlankOrStart = false;
+        continue;
+      }
+      if (trimmed) codexEdit = null;
+    }
+    if (agentKind === "codex" && !inCodeBlock && /^  └ Tip: /u.test(line) && /^  Worked for <?\d/u.test(contentLines[i + 2] ?? ""))
+      continue;
+
+    if (piPrompts.length && trimmed && prevWasBlankOrStart && !inCodeBlock && !inToolTrace) {
+      const command = piCommandAt(contentLines, i, piCommands, meta.piShell);
+      if (command) {
+        flushAssistant();
+        messages.push({ id: "u-" + messages.length, role: "user", text: command.text });
+        ensureAssistant().activities.push(command.activity);
+        flushAssistant();
+        i = command.end;
+        prevWasBlankOrStart = true;
+        continue;
+      }
+      const previous = messages.at(-1);
+      const echo =
+        piPromptAt(contentLines, i, piPrompts, !draft.current && previous?.role === "user" ? previous.text : undefined) ??
+        (i === 0 ? clippedPiPrompt(contentLines, piPrompts, options.piBeforeChat?.completed) : null);
+      if (echo) {
+        flushAssistant();
+        messages.push({ id: "u-" + messages.length, role: "user", text: echo.text });
+        i = echo.end;
+        prevWasBlankOrStart = false;
+        continue;
+      }
+    }
 
     if (/^```/.test(trimmed)) {
       inCodeBlock = !inCodeBlock;
@@ -926,7 +1636,7 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
       flushAssistant();
       const userParts = [cls.text];
       // Collect wrapped continuation lines belonging to the same user prompt.
-      while (i + 1 < contentLines.length) {
+      while (!(i === 0 && pinnedPrompt) && i + 1 < contentLines.length) {
         const next = contentLines[i + 1] ?? "";
         const nextTrim = next.trim();
         if (
@@ -940,16 +1650,18 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
         }
         if (agentKind === "antigravity" && userParts.length === 1 && /^\/effort(?:\s|$)/.test(cls.text) && SUB_DETAIL_RE.test(next)) break;
         if (!nextTrim) break;
+        if (agentKind === "codex" && (CODEX_FILE_EDIT.test(next) || CODEX_EDIT_LINE.test(next) || CODEX_TOOL_SUMMARY.test(next))) break;
         if (/^(?:○|●|⏺|•|⚠|─|```)/.test(nextTrim)) break;
         if (HORIZ_RULE_RE.test(next)) break;
         if (PI_TOOL_RE.test(next)) break;
         userParts.push(nextTrim);
         i++;
       }
+      const text = userParts.join("\n");
       messages.push({
         id: `u-${messages.length}`,
         role: "user",
-        text: userParts.join("\n"),
+        text: agentKind === "grok" ? grokPrompt(text, sentSet) : text,
       });
       prevWasBlankOrStart = false;
       continue;
@@ -1025,12 +1737,16 @@ export function parseTerminalOutput(rawText: string, options: ParseOptions = {})
 export function reconcileLiveControls(history: string, parsed: Parsed, screen: string, options: ParseOptions) {
   const live = parseTerminalOutput(screen, options).meta;
   if (!live.picker && !live.approvalLines.length) {
-    return parseTerminalOutput(history, { ...options, detectRequests: false });
+    const result = parseTerminalOutput(history, { ...options, detectRequests: false });
+    if (live.claudeInterrupt) result.meta.claudeInterrupt = true;
+    else delete result.meta.claudeInterrupt;
+    return result;
   }
   return {
     ...parsed,
     meta: {
       ...parsed.meta,
+      claudeInterrupt: Boolean(live.claudeInterrupt),
       picker: live.picker,
       sideChat: Boolean(live.sideChat),
       approvalKind: live.approvalKind,
@@ -1043,5 +1759,3 @@ export function reconcileLiveControls(history: string, parsed: Parsed, screen: s
 export function terminalResetBaseline(rawText: string) {
   return terminalLines(rawText);
 }
-
-/** Extracts newly appended non-chrome output lines produced by a CLI slash command. */
