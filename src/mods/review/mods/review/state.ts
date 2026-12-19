@@ -47,6 +47,14 @@ export function state() {
   const value = shared(STATE);
   return isRecord(value) ? value : {};
 }
+export type ReviewTarget = { address: string; process: string; child: number | null };
+export function savedTarget(key: string): ReviewTarget | null {
+  const value = state()[key];
+  if (typeof value === "string" && value) return { address: value, process: "", child: null };
+  if (!isRecord(value) || typeof value.address !== "string" || typeof value.process !== "string") return null;
+  if (value.child !== null && (typeof value.child !== "number" || !Number.isSafeInteger(value.child) || value.child < 1)) return null;
+  return { address: value.address, process: value.process, child: value.child };
+}
 export const store = {
   get(key: string, fallback: string | null) {
     const v = state()[key];

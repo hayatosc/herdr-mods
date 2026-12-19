@@ -1,14 +1,28 @@
 import { KEYS, HELP, type Section } from "./commands.ts";
-import { options, store, state, comment, reviewSource, saveReviewSource, type Source } from "./state.ts";
+import { options, store, state, comment, reviewSource, saveReviewSource, savedTarget, type ReviewTarget, type Source } from "./state.ts";
 import { palette } from "../../../../shared/repository.ts";
 import { PANE_FOLDERS, paneFolder } from "../../../../shared/pane.ts";
 import { DialogFocus } from "../../../../shared/editor-focus.ts";
+import { DeliveryScope, prepareMessage } from "../../../../shared/message-delivery.ts";
 import { pathLabel } from "../../../../shared/paths.ts";
 import { markdownSections } from "../../../../shared/text-parts.ts";
 import type { Context, KeyEvent, MouseMoveEvent, Color } from "gpui-kit";
 import type { AgentInfo } from "herdr";
 import type { Anchor, Side, DiffRow } from "./diff.ts";
-import { isRecord, field } from "../../../../shared/decode.ts";
+import { isRecord, field, text } from "../../../../shared/decode.ts";
+import {
+  isShellOrEditor,
+  justCompleted,
+  waitForCompletedTurn,
+  machineOf,
+  readScreen,
+  sendText,
+  messageRecipient,
+  TurnCompletedBeforeSend,
+} from "../../../../shared/terminal-io.ts";
+import { agentPid, terminalLauncher, windowsAgent } from "../../../../shared/terminal-owner.ts";
+import { terminalEditor } from "../../../../shared/terminal-editor.ts";
+import { grokWindowsText } from "../../../../shared/grok-editor.ts";
 import { View, div, image, svg } from "gpui-kit";
 import {
   v_flex,
@@ -27,6 +41,7 @@ import {
 import {
   agents,
   checking,
+  exec,
   focused,
   hc,
   nextCommand,
@@ -37,8 +52,10 @@ import {
   theme,
   shared,
   spaces,
+  terminals,
   watchFolder,
   window,
+  writeTextFile,
 } from "herdr";
 import { displayColumns } from "../../../../shared/text-columns.ts";
 import {
@@ -67,6 +84,38 @@ import { ago, commentExcerpt, contentRows } from "./content.ts";
 import { Repo } from "./git.ts";
 import { iconFor } from "./icons.ts";
 import { HEIGHT, RADIUS, SCROLLBAR_HEIGHT, TEXT, changeColor, virtualHeight } from "../../../../shared/look.ts";
+
+function destination(agent: AgentInfo, available = terminals()) {
+  const term: unknown = available.find((t) => t.address === agent.address);
+  if (!isRecord(term)) return null;
+  const pid = field(term.foreground, "pid") ?? term.pid;
+  const argv = field(term.foreground, "argv");
+  const name = text(field(term.foreground, "name")) || (Array.isArray(argv) ? text(argv[0]) : "");
+  const editor = text(field(term.report, "app"), agent.app ?? "").replace(/^claude-code$/, "claude");
+  const launcher = term.foreground
+    ? terminalLauncher(field(term.report, "app"), field(term.foreground, "pid"), name, argv)
+    : terminalLauncher(editor, pid);
+  if (
+    typeof pid !== "number" ||
+    !pid ||
+    (launcher?.unreported && editor !== launcher.app) ||
+    (term.state && term.state !== "live") ||
+    ((!launcher || launcher.kind === "tty") && (agent.program?.shell || field(term.program, "shell") || isShellOrEditor(name)))
+  )
+    return null;
+  const status = field(term.report, "state") ?? agent.status;
+  return {
+    process: JSON.stringify([pid, name, term.created_ms, term.identity, agent.app, agent.pane, editor, launcher?.kind]),
+    recipient: (owner?: number) => messageRecipient({ ...term, status: term.report }, owner, launcher?.kind === "cmd"),
+    launcher,
+    turn: term.turn,
+    columns: typeof term.cols === "number" ? term.cols : undefined,
+    state: status,
+    blocked: status === "blocked" || (agent.status === "blocked" && status !== "error"),
+    windowsGrok: editor === "grok" && (launcher?.kind === "cmd" || windowsAgent("grok", name, Array.isArray(argv) ? text(argv[0]) : "")),
+    editor,
+  };
+}
 
 function preferences() {
   const { zoom, font_size, font_family, ui_font_family } = settings();
@@ -121,6 +170,7 @@ type Pr = NonNullable<Awaited<ReturnType<Repo["pullRequest"]>>["pr"]>;
 type PickItem = {
   key: string;
   label: string;
+  recipient?: ReviewTarget | null;
   detail?: string;
   current?: boolean;
   mark?: boolean;
@@ -183,6 +233,7 @@ let keysBound = false;
 
 // A request for one review pane to show a file ({ id, pane, root, on, path }), e.g. from changes-plus.
 const OPEN_KEY = "review.open";
+const AGENT_CHANGED = "The agent changed. Select it again.";
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const agentLabel = (a: AgentInfo) => a.pane_name || a.program?.name || a.title || a.address;
@@ -192,6 +243,7 @@ const isMarkdown = (path: string | null) => /\.(md|markdown|mdx)$/i.test(path ??
 export default class Review extends View {
   static claimed = new Set<string>();
   static dialogs: Review[] = [];
+  static deliveries = new Set<string>();
   dialogFocus = new DialogFocus();
   shownTab: string | null = null;
   space: string | null = null;
@@ -267,8 +319,9 @@ export default class Review extends View {
   picker: Picker | null = null;
   overlay: string | null = null;
   openMenu: string | null = null;
-  target: string | null = null;
-  sending = false;
+  target: ReviewTarget | null = null;
+  sending: string | null = null;
+  private delivery = new DeliveryScope();
   pane: string | null = null;
   pendingOpen: string | null = options().file ?? null;
   openHandled: unknown = null;
@@ -391,9 +444,11 @@ export default class Review extends View {
     else if (!this.handle.is_focused()) this.handle.focus();
   }
 
-  close() {
+  async close() {
+    const stopped = this.delivery.close();
     this.watch?.pending?.cancel();
     this.watch = null;
+    this.endDelivery();
     const i = Review.dialogs.indexOf(this);
     if (i >= 0) Review.dialogs.splice(i, 1);
     const restore = this.dialogFocus.close();
@@ -402,6 +457,7 @@ export default class Review extends View {
       Review.claimed.delete(this.pane);
       this.publishFolder(null);
     }
+    await stopped;
   }
 
   // On reload all copies initialize under the same tab. Only the displayed ones get layout bounds.
@@ -533,7 +589,7 @@ export default class Review extends View {
     this.restingAt = 0;
     this.find = null;
     this.comments = repo ? this.savedComments() : [];
-    this.target = repo ? store.get(this.storeKey("target"), null) : null;
+    this.target = repo ? savedTarget(this.storeKey("target")) : null;
     this.nextId = Math.max(0, ...this.comments.map((c) => c.id)) + 1;
     if (repo && !repo.on) this.startWatch(repo, cx);
     this.publishFolder(repo);
@@ -1281,6 +1337,14 @@ export default class Review extends View {
     return mine.length ? mine : inRepo;
   }
 
+  selectedAgent(list: AgentInfo[]) {
+    const target = this.target;
+    if (!target) return list.length === 1 ? list[0] : null;
+    const agent = list.find((a) => a.address === target.address);
+    if (agent && destination(agent)?.process === target.process) return agent;
+    return undefined;
+  }
+
   reviewText() {
     return formatReview(this.repo?.root ?? "", this.comments, store.get("review.prefix", "") ?? "");
   }
@@ -1296,54 +1360,130 @@ export default class Review extends View {
     this.showNote(cx, `Copied ${plural(this.comments.length, "comment")}`);
   }
 
-  send(cx: Context, address: string | null = null) {
-    if (this.sending) return;
-    if (!this.comments.length) {
-      this.note = { text: "No comments to send yet: select lines and press c." };
-      cx.notify();
-      return;
-    }
-    const list = this.candidates();
-    const agent = list.find((a) => a.address === (address ?? this.target)) ?? (list.length === 1 ? list[0] : null);
+  send(cx: Context, chosen?: ReviewTarget) {
+    if (this.sending || !this.repo) return;
+    const key = this.storeKey("comments");
+    if (Review.deliveries.has(key)) return;
+    this.comments = this.savedComments();
+    if (!this.comments.length) return this.showNote(cx, "Select lines and press c to add a comment first.");
+    const list = chosen ? agents() : this.candidates();
+    const agent = chosen ? list.find((a) => a.address === chosen.address) : this.selectedAgent(list);
     if (!agent) {
-      if (list.length) this.pickAgent(cx);
-      else {
-        this.note = { text: "No agent in this space to send to. Press y to copy the review instead.", error: true };
-        cx.notify();
-      }
-      return;
+      if (chosen) return this.showNote(cx, "That agent is no longer available. Choose an agent again.", true);
+      if (list.length || agents().length) return this.pickAgent(cx);
+      return this.showNote(cx, "No agent in this space. Press y to copy the review.", true);
     }
-    if (agent.status === "blocked") {
-      this.note = { text: `${agentLabel(agent)} is waiting at a prompt: answer it first, or press y to copy.`, error: true };
-      cx.notify();
-      return;
-    }
-    this.target = agent.address;
-    this.sending = true;
+    const target = destination(agent);
+    const expected = chosen ?? this.target;
+    if (!target) return this.showNote(cx, "That terminal is no longer available. Choose an agent again.", true);
+    if (expected && target.process !== expected.process) return this.showNote(cx, AGENT_CHANGED, true);
+    if (target.blocked) return this.showNote(cx, `${agentLabel(agent)} is waiting at a prompt. Answer it first or press y to copy.`, true);
     this.note = null;
-    if (this.repo) store.set(this.storeKey("target"), agent.address);
-    const sent = this.comments.map((c) => c.id),
+    const sent = this.comments,
       text = this.reviewText();
     const repo = this.repo;
+    this.sending = key;
+    Review.deliveries.add(key);
     cx.spawn(async (cx) => {
+      let prepared;
       try {
-        if (repo && this.turnState === "resting") {
+        if (this.sending !== key) return;
+        const payload = target.windowsGrok ? grokWindowsText(text) : text;
+        const owner = target.launcher ? agentPid(exec, target.launcher, machineOf(agent.address)) : undefined;
+        const prepare = () =>
+          prepareMessage(payload, { scope: this.delivery, logger: console, hc, exec, writeTextFile, pause: (ms) => cx.sleep(ms) });
+        prepared = await prepare();
+        const snapshot = repo && this.turnState === "resting";
+        if (snapshot) {
           const tree = await repo.snapshot().catch(() => null);
           if (tree && repo === this.repo) this.resting = { root: repo.root, tree };
         }
-        const r = await hc(["send", "--", agent.address, text]);
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `hc send exited ${r.code}`);
-        this.comments = this.comments.filter((c) => !sent.includes(c.id));
-        this.persist();
+        const inspect = ["pi", "codex", "claude", "opencode", "copilot", "grok"].includes(target.editor);
+        let current = target;
+        const checkInput = (value: string) => {
+          const editor = terminalEditor(value.split("\n"), target.editor, {
+            failed: current.state === "error",
+            columns: current.columns,
+          });
+          if (!editor || editor.signIn) throw new Error("Resolve the current terminal prompt first.");
+          if (editor.partial) throw new Error("Enlarge the terminal to see the prompt.");
+          if (editor.shell) throw new Error("Exit shell mode first.");
+          if (editor.value.trim()) throw new Error("Finish or clear the text in the terminal first.");
+          return true;
+        };
+        const child = await owner;
+        if (expected && expected.child !== (child ?? null)) {
+          if (repo === this.repo && expected === this.target) this.target = { ...expected, process: "" };
+          throw new Error(AGENT_CHANGED);
+        }
+        for (;;) {
+          if (target.launcher && (!child || (await agentPid(exec, target.launcher, machineOf(agent.address))) !== child))
+            throw new Error("Could not confirm that the same agent still owns the terminal.");
+          const screen = inspect ? await readScreen(hc, agent.address) : null;
+          const live = (chosen ? agents() : this.candidates()).find((a) => a.address === agent.address);
+          const next = live && destination(live);
+          if (this.sending !== key || repo !== this.repo || !next || next.process !== target.process || next.blocked)
+            throw new Error("The agent or repository changed.");
+          const previous = current;
+          current = next;
+          if (current.turn !== previous.turn) {
+            if (inspect && justCompleted(previous, current)) continue;
+            throw new Error("The agent turn changed.");
+          }
+          if (screen) {
+            if (!screen.text) throw new Error("Could not read the agent terminal.");
+            checkInput(screen.text);
+          }
+          try {
+            const r = await sendText(
+              prepared.send,
+              ["send", ...(current.state === "idle" ? ["--if", "idle"] : []), "--", agent.address, payload],
+              current.recipient(child),
+              inspect ? checkInput : undefined,
+            );
+            if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `hc send exited ${r.code}`);
+            break;
+          } catch (error) {
+            if (!(error instanceof TurnCompletedBeforeSend) || !inspect || target.turn !== current.turn) throw error;
+            const latest = await waitForCompletedTurn(
+              current,
+              () => {
+                const next = destination(agent);
+                return this.sending === key && this.repo === repo && next?.process === target.process && !next.blocked ? next : null;
+              },
+              (ms) => cx.sleep(ms),
+            );
+            if (!latest) throw error;
+            current = latest;
+            await prepared.dispose();
+            prepared = await prepare();
+          }
+        }
+        const remaining = this.savedComments(key).filter((c) => !sent.some((item) => sameComment(c, item)));
+        store.set(key, remaining);
+        if (this.repo !== repo) return;
+        this.target = { address: agent.address, process: target.process, child: child ?? null };
+        store.set(this.storeKey("target"), this.target);
+        this.comments = remaining;
         this.note = { text: `Sent ${plural(sent.length, "comment")} to ${agentLabel(agent)}` };
       } catch (e) {
-        this.note = { text: `Send failed: ${e instanceof Error ? e.message : e}. Your comments are kept; y copies them.`, error: true };
+        if (this.repo !== repo) return;
+        const reason = String(e instanceof Error ? e.message : e)
+          .trim()
+          .replace(/\.$/u, "");
+        this.note = { text: `Send failed: ${reason}. Your comments are kept. Press y to copy them.`, error: true };
       } finally {
-        this.sending = false;
+        this.endDelivery();
         cx.notify();
+        await prepared?.dispose();
       }
     });
     cx.notify();
+  }
+
+  endDelivery() {
+    if (this.sending) Review.deliveries.delete(this.sending);
+    this.sending = null;
   }
 
   openEditor(cx: Context) {
@@ -1532,23 +1672,41 @@ export default class Review extends View {
   }
 
   pickAgent(cx: Context) {
+    if (!this.repo || this.sending || Review.deliveries.has(this.storeKey("comments"))) return;
+    this.comments = this.savedComments();
+    if (!this.comments.length) return this.showNote(cx, "Select lines and press c to add a comment first.");
     const mine = new Set(this.candidates().map((a) => a.address));
     const list = [...agents()].sort((a, b) => Number(mine.has(b.address)) - Number(mine.has(a.address)));
+    if (!list.length) return this.showNote(cx, "No agent is available. Press y to copy the review.", true);
+    const available = terminals();
     this.openPicker(
       {
         kind: "agent",
         title: "Send the review to",
         load: async () =>
-          list.map((a) => ({
-            key: a.address,
-            label: agentLabel(a),
-            detail: `${a.space_name} · tab ${a.tab_name} · ${a.status}`,
-            current: a.address === this.target,
-            status: a.status,
-          })),
+          Promise.all(
+            list.map(async (a) => {
+              const dest = destination(a, available);
+              const child = dest?.launcher ? await agentPid(exec, dest.launcher, machineOf(a.address)) : null;
+              const recipient = dest && child !== undefined ? { address: a.address, process: dest.process, child } : null;
+              return {
+                key: a.address,
+                recipient,
+                label: agentLabel(a),
+                detail: `${a.space_name} · tab ${a.tab_name} · ${a.status}`,
+                current:
+                  !!recipient &&
+                  a.address === this.target?.address &&
+                  recipient.process === this.target.process &&
+                  recipient.child === this.target.child,
+                status: a.status,
+              };
+            }),
+          ),
         pick: (item, _o, cx) => {
           this.closePicker(cx);
-          this.send(cx, item.key);
+          if (!item.recipient) return this.showNote(cx, "Could not confirm the receiving agent. Choose the agent again.", true);
+          this.send(cx, item.recipient);
         },
       },
       cx,
@@ -3688,7 +3846,7 @@ export default class Review extends View {
   renderFooter(t: Theme) {
     const count = this.comments.length,
       list = this.candidates();
-    const target = list.find((a) => a.address === this.target) ?? (list.length === 1 ? list[0] : null);
+    const target = this.selectedAgent(list);
     const sendLabel = this.sending ? "Sending…" : target ? `Send to ${agentLabel(target)}` : "Send…";
     const hint = this.note?.text ?? (this.sending ? "Waiting for Herdr. Recent typing in the terminal can delay delivery." : this.hint());
     return h_flex()

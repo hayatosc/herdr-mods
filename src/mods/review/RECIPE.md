@@ -43,8 +43,8 @@ palette:
   letter (`A` green, `D`/`U` red, `M` in `blocked`), an accent comment-count
   badge and its `+`/`−` counts. Collapsed directories show their sums.
   - On Changes, directories start open.
-  - On All files, the list shows every tracked and untracked, non-ignored
-    file (up to 50,000). Directories start closed, except those leading to
+  - On All files, the list shows the current worktree snapshot, including
+    non-ignored untracked files. Directories start closed, except those leading to
     the open file. Unchanged files are dimmed.
   - The list can sit left, right, top or bottom. It goes on top when the pane
     is narrower than 640 px.
@@ -84,19 +84,20 @@ palette:
   used for the base branch, commits, worktree, the agent to send to, and
   search.
 - **Footer (44 px).** The comment count (click to list every comment), a hint
-  for what you're doing or the last result, Copy, To… (when there are several
+  for what you're doing or the last result, Copy, Send to another… (when there are several
   agents), and Send to `<agent>`.
 
 ## How it behaves
 
-- **Where it looks.** The tool looks at, in order:
-  1. The repo of the first agent's folder in its own tab.
-  2. The first terminal's folder in its space.
-  3. The space folder.
+- **Where it looks.** A split follows a terminal in its own tab. A dialog
+  starts in the pane where it opened. A new standalone Review tab follows
+  the nearest preceding unsettled tab with a terminal. It remembers that
+  terminal across tab moves and reloads and keeps its last folder if the
+  terminal closes. With no preceding terminal, Review uses a terminal in
+  the same space, then the space folder.
 
-  `props.folder` (and `props.machine`) pins a folder. It follows the terminal
-  into another repo, unless you picked a worktree with `W`; "Follow the agent"
-  undoes that.
+  `props.folder` and `props.machine` pin a folder. Picking a worktree with
+  `W` also pins it. Choose **Follow the agent** to undo the worktree choice.
 - **Scopes.** Uncommitted, Branch and Last turn diff against a snapshot of the
   worktree. The snapshot is a tree object staged into a private copy of the
   index, so new untracked files are included and ignored files are not.
@@ -122,8 +123,10 @@ palette:
     right away when a turn starts or ends. Once the folder watch has
     delivered an event, the idle poll stretches to 30 s. A watch can start
     and never fire, for WSL paths seen from Windows.
-  - Refreshes pause while the window isn't visible (minimized or hidden), not
-    merely unfocused. A refresh with the same trees does nothing.
+  - A hidden tab skips diff refreshes and keeps a baseline for Last turn
+    while an agent in the worktree is at rest. Periodic refreshes pause
+    while the window is minimized or hidden. A refresh with the same
+    trees does nothing.
   - The PR loads when its tab opens, and again on `r`.
 - **Search (`/`).** File names match at once by fuzzy score; basename
   substrings come first. After a 300 ms pause, `git grep -i -F --untracked`
@@ -143,11 +146,10 @@ palette:
   pane with the settings' template (`{file}`, `{line}`, quotes respected, no
   shell). With no template, it runs `$VISUAL`, else `$EDITOR`, else `vi`
   with `+LINE FILE` through `sh`.
-- **Its own pane.** A mod pane is not told its pane id. It takes the only
-  pane whose `mod` is `review`, or, with several, `focused().pane` once it
-  has the keyboard. Its tab and space come from that pane, not from what
-  showed when it started (a reload restarts it under any tab); a dialog uses
-  where it was opened. Until a pane knows its id it has no tab of its own.
+- **Its own pane.** Herdr omits the pane id from mod props. Review learns its
+  tab when the pane receives layout bounds. It takes the last unclaimed
+  Review pane in that tab, or uses `focused().pane` when it has the keyboard
+  if several are unclaimed. A dialog uses the tab where it was opened.
 - **Files panel.** It publishes its repository under the shared key
   `pane.folders` (`{ [pane]: { cwd, on } }`, dropped on close). Files Plus
   and Changes Plus show that folder while the pane is focused.
@@ -162,15 +164,17 @@ palette:
   - For each comment, by file and line: `path:start-end` (with ` (removed)`
     for the old side), the quoted lines with their markers, then the comment.
 
-  Send picks its target in order:
-  1. The only agent in its tab.
-  2. The agents in its space whose folder is in the repo.
-  3. Any agent in its space.
-
-  With several, it asks once and remembers the choice per repo in shared
-  state. `S` or To… picks any agent. It
-  uses `hc send`, which pastes and presses Enter. A blocked agent is refused.
-  Sent comments are removed; on failure they stay. Copy (`y`) puts the same
+  Send looks for agents in this worktree and space, preferring the current
+  tab. Review remembers the receiving process per repository after a
+  successful send. If the process changes, choose a recipient again.
+  Use `Shift+S` or **Send to another…** to send to an agent in the list.
+  Review checks the process shown in the list again before pasting and
+  pressing Enter. A blocked agent is refused.
+  Only one send per repository and machine runs at a time. If you recently
+  typed in the terminal, Herdr can hold the review for up to a minute by default.
+  Switching tabs keeps the send active. Closing Review asks Herdr to cancel
+  a pending send. Check the conversation before retrying an unconfirmed send.
+  Review removes comments after confirmed delivery. Copy (`y`) puts the same
   text on the clipboard.
 - **Keys.** These work while the pane has the keyboard; `?` lists them all.
   - Moving: `j`/`k`/arrows, shift extends, PageUp/PageDown, Ctrl+U/D half
@@ -184,11 +188,13 @@ palette:
   - Search: `/` search, Ctrl+F find, `:` go to line.
   - Comments: `c` comment, `e` edit, `d` delete, `n`/`N` next/previous
     comment, `l` list.
-  - Sending: `s` send, `S` send to…, `y` copy.
+  - Sending: `s` send, `Shift+S` send to…, `y` copy.
   - Other: `o` opens the PR, `r` refresh, `,` settings, Esc clears or closes.
 
   The same names work as `review.<command>` in `keys.json` (see `KEYS` in
-  `main.ts`).
+  `commands.ts`). Commands go to the frontmost Review dialog or the focused
+  Review pane. If the tab has only one Review pane, it can receive commands
+  while the terminal has focus.
 
 ## Built from
 
@@ -198,7 +204,7 @@ palette:
     and the agents.
   - Also: `watchFolder`, `cx.timer.every(1000)`, `cx.timer.after` (search
     debounce), and `shared`/`setShared` (`review.state`).
-  - Also: `hc(["send", …])`, `run("terminal.open", …)`, `cx.open_url`,
+  - Also: `hc(["read", …])`, `run("terminal.open", …)`, `cx.open_url`,
     `cx.write_to_clipboard`, and `nextCommand()` for `focus` and
     `review.<command>`.
   - The diff is one `v_virtual_list` with per-item heights and
@@ -208,8 +214,8 @@ palette:
 - `git.ts`: `git` and `gh` through `exec` (with `on` for remote spaces).
   - Reads use `--no-optional-locks`, `core.fsmonitor=false` and
     `diff.autoRefreshIndex=false`.
-  - The snapshot runs `sh -c` with `GIT_INDEX_FILE` on a temp copy of the
-    index.
+  - The snapshot uses a command-scoped Git alias with `GIT_INDEX_FILE` on
+    a temporary copy of the index. Git for Windows supplies its own shell.
   - The PR comes from `gh pr view --json …` plus one `gh api graphql` query
     for review threads.
 - `diff.ts`: rows, split pairing, wrapping, comment anchors, the message, and
@@ -234,13 +240,18 @@ palette:
   width. Very long words can clip.
 - The highlighter keeps no state between lines, so the middle of a block
   comment or a multi-line string reads as code.
-- The snapshot needs `sh` on the repo's machine (not native Windows). It
-  hashes changed files into `.git/objects`, as `git add` does.
+- The snapshot hashes changed files into `.git/objects`, as `git add` does.
 - Last turn records only while a Review copy is alive. When no folder watch
   fires, edits you make up to one poll (10 s) before a turn you start in the
   agent itself land in that turn.
-- Diffs and files stop at 6,000 rows, lines at 4,000 characters, and file
-  reads at 1 MiB.
+- Diffs and files stop at 6,000 rows. Diff lines stop at 4,000 UTF-16 units.
+  All files shows complete source lines from the first 512 KiB when a file
+  exceeds Herdr's 1 MiB text limit. If the first line alone exceeds 512 KiB,
+  its beginning appears as a read-only preview.
+- Sending requires Python 3.9+ and `hc connect` on the machine running Herdr.
+  Agent Chat and Review share a helper that watches for changes to the
+  receiving agent and its terminal input while delivery is pending.
+  Large reviews are split across temporary files and sent as one message.
 - There's no rename detection, no posting comments back to GitHub, and no AI
   review.
 

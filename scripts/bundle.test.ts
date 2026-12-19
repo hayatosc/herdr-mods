@@ -51,6 +51,7 @@ for (const [name, limit] of Object.entries(budgets)) {
     assert.ok(bytes <= limit, `${name}: ${bytes} exceeds ${limit} bytes`);
     assert.equal(code.indexOf("\0"), -1, `${name}: Herdr rejects embedded null bytes in JavaScript source`);
     const strings = inspectBundle(`${output}/main.js`, code);
+    if (name === "review") await checkEmbeddedPython(strings, "src/shared/message_delivery.py");
     for (const asset of await readdir(source, { recursive: true })) {
       if (asset.endsWith(".py") && !asset.includes("node_modules")) {
         await checkEmbeddedPython(strings, `${source}/${asset}`);

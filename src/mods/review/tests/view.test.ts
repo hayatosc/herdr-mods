@@ -279,6 +279,45 @@ await test("a standalone Review follows the originating terminal across moves, r
   assert.doesNotMatch(JSON.stringify([...shared]), /review3/);
 });
 
+function selectedTarget(agent: typeof local) {
+  return {
+    address: agent.address,
+    process: JSON.stringify([fixture.pid, agent.app, 1, null, agent.app, agent.pane, agent.app, null]),
+    child: null,
+  };
+}
+
+await test("a saved Windows recipient remains selected when Git and the pane use different separators", (t) => {
+  const view = new Review();
+  view.pane = "review1";
+  view.repo = { root: "C:/Projects/App", on: null };
+  view.target = selectedTarget(local);
+  const prior = layout.panes;
+  layout.panes = prior.map((p) => (p.terminal && p.pane === local.pane ? { ...p, cwd: "C:\\Projects\\app" } : p));
+  t.after(() => {
+    layout.panes = prior;
+  });
+  assert.equal(view.selectedAgent(view.candidates()), local);
+});
+
+await test("Review cannot silently replace a remembered agent or send to the only unrelated worktree", (t) => {
+  const view = new Review();
+  view.pane = "review1";
+  view.repo = { root: "/second", on: null };
+  assert.deepEqual(view.candidates(), []);
+  const second = { ...local, tab: "current", pane: "p2", address: "t2" };
+  agents.push(second);
+  t.after(() => {
+    agents.pop();
+  });
+  assert.deepEqual(view.candidates(), [second]);
+  assert.equal(view.selectedAgent(view.candidates()), second);
+  view.target = { ...selectedTarget(second), address: "gone" };
+  assert.equal(view.selectedAgent(view.candidates()), undefined);
+  view.target = selectedTarget(second);
+  assert.equal(view.selectedAgent(view.candidates()), second);
+});
+
 await test("a hidden Review records the resting tree without reloading its diff until visible", async (t) => {
   const { view, cx, run, loads, pending } = harness();
   const initial = local.status;
@@ -1301,6 +1340,449 @@ await test("staleness covers the entire selected code including earlier lines, c
   assert.equal(stale(" kept\n+new\n last"), false);
   view.setRows(diffRows("@@ -2,2 +2,2 @@\n new\n last"));
   assert.equal(stale(" kept\n+new\n last"), true);
+});
+
+await test("only one pane can deliver the shared review, even when the target refuses or the sender closes", async () => {
+  shared.clear();
+  writes.length = 0;
+  const a = harness(),
+    b = harness();
+  a.view.startComment(a.cx);
+  a.editor.set_value("send this once");
+  a.view.saveComment(a.cx);
+  a.view.send(a.cx);
+  b.view.send(b.cx);
+  assert.equal(b.pending(), 0);
+  fixture.pid++;
+  await a.run();
+  assert.equal(writes.length, 0);
+  a.view.send(a.cx);
+  await a.view.close();
+  b.view.send(b.cx);
+  await a.run();
+  await b.run();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(b.view.savedComments(), []);
+});
+
+await test("a second pane's additions and edits survive another pane's in-flight send", async () => {
+  shared.clear();
+  writes.length = 0;
+  const a = harness(),
+    b = harness();
+  a.view.startComment(a.cx);
+  a.editor.set_value("original");
+  a.view.saveComment(a.cx);
+  a.view.send(a.cx);
+  const first = a.view.savedComments()[0];
+  assert.ok(first);
+  b.view.startComment(b.cx, first);
+  b.editor.set_value("updated");
+  b.view.saveComment(b.cx);
+  b.view.startComment(b.cx);
+  b.editor.set_value("another");
+  b.view.saveComment(b.cx);
+  await a.run();
+  assert.match(writes[0]?.at(-1) ?? "", /original/);
+  assert.deepEqual(writes[0]?.slice(0, -1), ["send", "--", "t1"]);
+  assert.deepEqual(
+    a.view.savedComments().map((c) => c.text),
+    ["updated", "another"],
+  );
+});
+
+await test("an explicit stale target cannot fall back to another agent", () => {
+  shared.clear();
+  const a = harness();
+  a.view.startComment(a.cx);
+  a.editor.set_value("keep this");
+  a.view.saveComment(a.cx);
+  a.view.send(a.cx, { ...selectedTarget(local), address: "gone" });
+  assert.match(a.view.note?.text ?? "", /agent/i);
+  assert.equal(a.view.savedComments().length, 1);
+});
+
+await test("choosing a review recipient checks the process shown when the list opened", async (t) => {
+  const original = { ...fixture };
+  t.after(() => Object.assign(fixture, original));
+  for (const kind of ["foreground", "child", "batch"]) {
+    shared.clear();
+    writes.length = 0;
+    Object.assign(fixture, {
+      pid: 4,
+      state: "idle",
+      screen: emptyScreen,
+      foreground: kind === "batch" ? "cmd.exe" : kind === "child" ? "bash" : "pi",
+      argv: kind === "batch" ? ["cmd.exe", "/d", "/c", "pi.cmd"] : kind === "child" ? ["bash", "--rcfile", "qa", "-i"] : ["pi"],
+      codexChild: 91,
+      batchChildren: ["91 pi.exe", "92 pi.exe", "92 pi.exe", "92 pi.exe", "92 pi.exe"],
+    });
+    const { view, cx, editor, run, pending } = harness();
+    Object.assign(view, { pickerList: { scroll_to_item() {} }, pickerInput: { set_value() {}, value: () => "", focus() {} } });
+    view.startComment(cx);
+    editor.set_value("keep this in the original conversation");
+    view.saveComment(cx);
+    view.command("send-to", cx);
+    await run();
+    if (kind === "foreground") fixture.pid++;
+    if (kind === "child") fixture.codexChild++;
+    view.pickSelected(false, cx);
+    while (pending()) await run();
+    assert.equal(writes.length, 0, kind);
+    assert.equal(view.savedComments().length, 1, kind);
+    assert.match(view.note?.text ?? "", /agent|process|terminal/i, kind);
+    view.command("send-to", cx);
+    await run();
+    view.pickSelected(false, cx);
+    while (pending()) await run();
+    assert.equal(writes.length, 1, kind);
+    assert.equal(view.savedComments().length, 0, kind);
+  }
+});
+
+await test("review checks the current process and terminal editor before sending", async () => {
+  shared.clear();
+  writes.length = 0;
+  const { view, cx, editor, run } = harness();
+  view.startComment(cx);
+  editor.set_value("do not lose this");
+  view.saveComment(cx);
+  view.send(cx);
+  fixture.pid++;
+  await run();
+  assert.equal(writes.length, 0);
+  assert.equal(view.savedComments().length, 1);
+  fixture.screen = emptyScreen.replace("\n\n", "\nunfinished\n");
+  view.send(cx);
+  await run();
+  assert.equal(writes.length, 0);
+  assert.equal(view.savedComments().length, 1);
+  fixture.state = "idle";
+  fixture.screen = emptyScreen;
+  view.send(cx);
+  await run();
+  assert.deepEqual(writes[0]?.slice(0, -1), ["send", "--if", "idle", "--", "t1"]);
+  assert.deepEqual(view.savedComments(), []);
+});
+
+await test("a review refreshes the editor after exactly one finishing turn before it sends any comments", async (t) => {
+  const before = { ...fixture };
+  t.after(() => Object.assign(fixture, before));
+  for (const step of ["done", "idle", "draft", "blocked", "working", "two turns", "pid", "another turn", "closed"]) {
+    shared.clear();
+    writes.length = 0;
+    let reads = 0;
+    const { view, cx, editor, run } = harness();
+    fixture.state = "working";
+    fixture.screen = emptyScreen;
+    fixture.onRead = () => {
+      reads++;
+      if (reads === 1) {
+        fixture.turn += step === "two turns" ? 2 : 1;
+        fixture.state = ["idle", "blocked", "working"].includes(step) ? step : "done";
+        if (step === "draft") fixture.screen = emptyScreen.replace("\n\n", "\nkeep this\n");
+        if (step === "pid") fixture.pid++;
+      } else {
+        if (step === "another turn") fixture.turn++;
+        if (step === "closed") void view.close();
+      }
+    };
+    view.startComment(cx);
+    editor.set_value(step);
+    view.saveComment(cx);
+    view.send(cx);
+    await run();
+    const allowed = step === "done" || step === "idle";
+    assert.equal(writes.length, allowed ? 1 : 0, step);
+    assert.equal(view.savedComments().length, allowed ? 0 : 1, step);
+    if (allowed) {
+      assert.equal(reads, 2);
+      assert.deepEqual(writes[0]?.slice(0, -1), ["send", ...(step === "idle" ? ["--if", "idle"] : []), "--", "t1"]);
+    }
+  }
+});
+
+await test("a completed turn during Review connection setup rechecks the editor and preserves comments on a change", async (t) => {
+  const before = { ...fixture };
+  t.after(() => Object.assign(fixture, before));
+  for (const step of ["done", "idle", "draft", "pid", "repeated", "missing receipt", "delayed", "delayed draft"]) {
+    shared.clear();
+    writes.length = 0;
+    let helpers = 0,
+      reads = 0;
+    const { view, cx, editor, run } = harness();
+    fixture.state = "working";
+    fixture.screen = emptyScreen;
+    fixture.onRead = () => {
+      reads++;
+    };
+    fixture.beforeSend = () => {
+      if (++helpers > 1 && step !== "repeated") return;
+      if (step.startsWith("delayed")) {
+        setImmediate(() => {
+          fixture.turn++;
+          fixture.state = "done";
+          if (step === "delayed draft") fixture.screen = emptyScreen.replace("\n\n", "\nkeep this\n");
+        });
+        return { code: 3, stdout: "turn_completed_before_send\n", stderr: "" };
+      }
+      fixture.turn++;
+      fixture.state = step === "idle" ? "idle" : "done";
+      if (step === "draft") fixture.screen = emptyScreen.replace("\n\n", "\nkeep this\n");
+      if (step === "pid") fixture.pid++;
+      return step === "missing receipt"
+        ? { code: 0, stdout: "", stderr: "" }
+        : { code: 3, stdout: "turn_completed_before_send\n", stderr: "" };
+    };
+    view.startComment(cx);
+    editor.set_value(step);
+    view.saveComment(cx);
+    view.send(cx);
+    await run();
+    const allowed = step === "idle" || step === "done" || step === "delayed";
+    assert.equal(writes.length, allowed ? 1 : 0, step);
+    assert.equal(view.savedComments().length, allowed ? 0 : 1, step);
+    assert.ok(helpers <= 2, step);
+    if (allowed) assert.equal(reads, 2);
+  }
+});
+
+await test("review keeps comments while the foreground is a shell or the compact OpenCode editor is occupied", async (t) => {
+  const { app } = local;
+  const { screen } = fixture;
+  t.after(() => {
+    local.app = app;
+    Object.assign(fixture, { screen, foreground: "" });
+  });
+  shared.clear();
+  writes.length = 0;
+  const { view, cx, editor, run } = harness();
+  view.startComment(cx);
+  editor.set_value("please check");
+  view.saveComment(cx);
+  for (const foreground of ["-zsh", "C:\\Windows\\System32\\cmd.exe", "/usr/bin/nvim"]) {
+    fixture.foreground = foreground;
+    view.send(cx);
+    if (foreground === "-zsh") {
+      await run();
+      assert.match(view.note?.text ?? "", /could not confirm that the same agent/i);
+    } else assert.match(view.note?.text ?? "", /no longer available/i);
+    assert.deepEqual(writes, []);
+    assert.equal(view.savedComments().length, 1);
+  }
+  fixture.foreground = "opencode.exe";
+  local.app = "opencode";
+  const ready = " ┃\n ┃\n ┃\n ┃ QA Demo\n ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n /…/repo";
+  for (const [prompt, reason] of [
+    [ready.replace("QA Demo", "Shell"), /shell mode/i],
+    [ready.replace(" ┃\n ┃\n", " ┃\n ┃ draft\n"), /clear the text/i],
+    ["     part           esc\n\n     No sessions found\n\n       pin/unpin ctrl+f\n\n" + ready, /resolve the current/i],
+    ["    Rename esc\n    session\n\n    title\n       Submit\n\n" + ready, /resolve the current/i],
+    ["     Search mode  esc\n\n     Recent\n ┃ ▪ QA Two\n       favorite\n       ctrl+f\n\n" + ready, /resolve the current/i],
+    [
+      "     Help                                            esc/enter\n\n     Press ctrl+p to see all available actions\n     in any context.\n     ok enter\n\n" +
+        ready,
+      /resolve the current/i,
+    ],
+    ["     Status                         esc\n\n     No MCP servers\n     ok enter\n\n" + ready, /resolve the current/i],
+  ] as const) {
+    fixture.screen = prompt;
+    view.send(cx);
+    await run();
+    assert.match(view.note?.text ?? "", reason);
+    assert.deepEqual(writes, []);
+    assert.equal(view.savedComments().length, 1);
+  }
+  fixture.screen = ready;
+  view.send(cx);
+  await run();
+  assert.equal(writes.length, 1);
+  assert.equal(view.savedComments().length, 0);
+});
+
+await test("Review keeps a comment when a shell no longer has a Codex child", async (t) => {
+  const before = { ...local },
+    original = { ...fixture };
+  t.after(() => {
+    Object.assign(local, before);
+    Object.assign(fixture, original);
+  });
+  shared.clear();
+  writes.length = 0;
+  const { view, cx, editor, run } = harness();
+  local.app = "codex";
+  fixture.foreground = "bash";
+  fixture.state = "idle";
+  fixture.pid = 4;
+  fixture.screen = "› Ask Codex to do anything\n\n  gpt-5.4 default · /project";
+  view.startComment(cx);
+  editor.set_value("review on the same terminal");
+  view.saveComment(cx);
+  view.send(cx);
+  await run();
+  assert.deepEqual(writes, []);
+  assert.equal(view.savedComments().length, 1);
+  fixture.codexChild = 93;
+  view.send(cx);
+  await run();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(view.savedComments(), []);
+});
+
+await test("Review verifies the Windows launcher again when Pi moves to the next turn", async (t) => {
+  const before = { ...local },
+    original = { ...fixture };
+  t.after(() => {
+    Object.assign(local, before);
+    Object.assign(fixture, original);
+  });
+  for (const child of ["", "18 node.exe", "18 pi.exe\n20 pi.exe", "19 pi.exe", "18 pi.exe"]) {
+    shared.clear();
+    writes.length = 0;
+    const { view, cx, editor, run } = harness();
+    local.app = "pi";
+    local.status = "working";
+    fixture.state = "working";
+    fixture.pid = 4;
+    fixture.foreground = "cmd.exe";
+    fixture.argv = ["cmd.exe", "/d", "/c", "C:\\tools\\pi.cmd"];
+    fixture.batchChildren = ["18 pi.exe", child, child];
+    fixture.turn = 1;
+    fixture.screen = emptyScreen;
+    fixture.onRead = () => {
+      fixture.state = "idle";
+      local.status = "idle";
+      fixture.turn = 2;
+    };
+    view.startComment(cx);
+    editor.set_value("inspect the launch script");
+    view.saveComment(cx);
+    view.send(cx);
+    await run();
+    const sent = child === "18 pi.exe";
+    assert.equal(writes.length, Number(sent), child + " " + view.note?.text);
+    assert.equal(view.savedComments().length, Number(!sent), child);
+  }
+});
+
+await test("Windows Grok preserves review line breaks and keeps comments it cannot type", async (t) => {
+  const before = { ...local },
+    original = { ...fixture };
+  t.after(() => {
+    Object.assign(local, before);
+    Object.assign(fixture, original);
+  });
+  for (const body of ["First line\nSecond line", "𠮷野家"]) {
+    shared.clear();
+    writes.length = 0;
+    const { view, cx, editor, run } = harness();
+    local.app = "grok";
+    fixture.foreground = "grok.exe";
+    fixture.state = "idle";
+    fixture.screen = "minimal · /help\n❯\nLocal QA · auto-review · 1.3k / 200k (1%) · ctrl+o transcript";
+    view.startComment(cx);
+    editor.set_value(body);
+    view.saveComment(cx);
+    view.send(cx);
+    await run();
+    if (body.includes("𠮷")) {
+      assert.deepEqual(writes, []);
+      assert.equal(view.savedComments()[0]?.text, body);
+      assert.match(view.note?.text ?? "", /Grok.*Windows/);
+    } else {
+      assert.equal(writes.length, 1);
+      assert.match(writes[0]?.at(-1) ?? "", /First line\x1b\nSecond line/);
+      assert.deepEqual(view.savedComments(), []);
+    }
+  }
+});
+
+await test("Grok review delivery waits for an empty editor, including during a streaming turn", async (t) => {
+  const before = { ...local },
+    original = { ...fixture };
+  t.after(() => {
+    Object.assign(local, before);
+    Object.assign(fixture, original);
+  });
+  shared.clear();
+  writes.length = 0;
+  const { view, cx, editor, run } = harness();
+  local.app = "grok";
+  fixture.foreground = "MainThread";
+  fixture.state = "working";
+  view.startComment(cx);
+  editor.set_value("review from Grok");
+  view.saveComment(cx);
+  const ready =
+    "  ╭───────────────────────╮\n  │ ❯    │\n  ╰────────── Local QA · auto-review ─╯\n  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts";
+  for (const raw of [
+    ready.replace("❯", "❯ unsent").replace("Shift+Tab", "Enter:queue  │  Shift+Tab"),
+    "❯ draft\nLocal QA · auto-review · 136 / 200k (0%) · ctrl+o transcript",
+    "minimal · /help\n❯ private-draft\n  ❯\nLocal QA · auto-review · 136 / 200k (0%) · ctrl+o transcript",
+    "!\nRun shell command · ctrl+o transcript",
+    ready.replace("❯", "!").replace("Local QA · auto-review", "Run shell command"),
+    "  ┌─── [✗] ─┐\n  │  dialog │\n  └─────────┘\n" + ready,
+    "  ┌─── [✗] ─┐\n確│  dialog │\n  └─────────┘\n" + ready,
+    "Connecting…\nctrl+q  quit",
+  ]) {
+    fixture.screen = raw;
+    view.send(cx);
+    await run();
+    assert.deepEqual(writes, []);
+    assert.equal(view.savedComments().length, 1);
+  }
+  fixture.screen = ready;
+  view.send(cx);
+  await run();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(view.savedComments(), []);
+});
+
+await test("Copilot sign-in and unfinished input keep review comments until an editor is ready, including after an error", async () => {
+  const before = { ...local },
+    state = fixture.state,
+    screen = fixture.screen;
+  try {
+    shared.clear();
+    writes.length = 0;
+    const { view, cx, editor, run } = harness();
+    local.app = "copilot";
+    view.startComment(cx);
+    editor.set_value("one delivery");
+    view.saveComment(cx);
+    const ready = "──────────\n❯\n──────────\n Interactive · Manual Approval · / commands · tab next tab     demo-qa";
+    const framed = "╻▄▄▄▄▄▄▄▄▄▄\n┃\n╹▀▀▀▀▀▀▀▀▀▀\n ← open sidebar · Interactive · Manual Approval";
+    for (const prompt of [
+      "Please use /login to sign in to use Copilot\n /tmp/test    Run on: This computer ctrl+e change environment\n" + ready,
+      ready.replace("❯", "❯ partial"),
+      ready.replace("❯", "Start of Prompt Indicator unfinished"),
+      ready.replace(" Interactive", " -- NORMAL -- · Interactive"),
+      framed.replace("┃", "┃ first\n┃ second"),
+      framed.replace("Interactive", "Shell"),
+    ]) {
+      fixture.screen = prompt;
+      view.send(cx);
+      await run();
+      assert.equal(writes.length, 0);
+      assert.equal(view.savedComments().length, 1);
+    }
+    local.status = "blocked";
+    fixture.screen = ready;
+    fixture.state = "blocked";
+    view.send(cx);
+    assert.match(view.note?.text ?? "", /waiting at a prompt/);
+    assert.equal(writes.length, 0);
+    fixture.state = "error";
+    fixture.screen = framed;
+    view.send(cx);
+    await run();
+    assert.deepEqual(writes[0]?.slice(0, -1), ["send", "--", "t1"]);
+    assert.equal(view.savedComments().length, 0);
+  } finally {
+    Object.assign(local, before);
+    fixture.state = state;
+    fixture.screen = screen;
+  }
 });
 
 await test("switching to files scrolls the selected file into view, including after a full page of movement", () => {
