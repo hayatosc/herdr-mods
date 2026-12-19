@@ -18,10 +18,18 @@ export type Activity = {
   patch?: { added: number; removed: number; lines: string[]; hidden: number; file?: string };
   result?: Output;
 };
-export type Block =
-  | { kind: "markdown" | "proposal"; text: string }
-  | { kind: "activities"; items: Activity[] }
-  | { kind: "plan"; steps: Step[] };
+export type Overview = { ref: string; length: number; counts: Record<string, number>; failed: number; rejected: number };
+export type ActivityPage = Omit<Page, "text"> & { items: Activity[] };
+export type ActivityGroup = { kind: "activities"; items: Activity[]; overview?: Overview };
+export type Question = {
+  id: string;
+  text: string;
+  description?: string;
+  options: { label: string; description: string }[];
+  answers?: string[];
+};
+export type Questions = { kind: "questions"; questions: Question[]; pending: boolean; async: boolean; prompt?: string };
+export type Block = { kind: "markdown" | "proposal"; text: string } | ActivityGroup | Questions | { kind: "plan"; steps: Step[] };
 export type Message = {
   model?: string;
   id: string;

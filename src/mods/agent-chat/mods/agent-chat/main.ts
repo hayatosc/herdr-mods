@@ -1,7 +1,7 @@
 import type { Context, Entity, Size, ScrollWheelEvent, ClickEvent } from "gpui-kit";
 import type { Stack, Target, Live } from "./core/target.ts";
 import type { Conversation } from "./core/conversation.ts";
-import type { Activity, Entry, Message, Output, Page, Position, Receipt, Step, Range } from "./core/types.ts";
+import type { Activity, Entry, Message, Output, Page, Position, Receipt, Step, Range, Questions } from "./core/types.ts";
 import type { Request, Action } from "./screen/terminal-action.ts";
 import type { Picker, Prompt } from "./screen/types.ts";
 import type { Scope } from "./chat/composer-state.ts";
@@ -2463,6 +2463,110 @@ export default class AgentChat extends View {
       );
   }
 
+  renderQuestions(t: Theme, active: Target, key: string, block: Questions, latest: boolean) {
+    const canReply = latest && block.async && block.pending && !this.waitingForChoice(active);
+    const available = canReply ? this.draftContextOwner(active) : null;
+    const draft = (text: string, label: string, suffix: string) =>
+      chatButton(t, key + suffix, label, false, (_e, cx) => {
+        if (!available?.() || !this.entryOf(active.address)?.messages.at(-1)?.blocks?.includes(block)) return;
+        this.appendContext(text, cx);
+      });
+    return v_flex()
+      .w_full()
+      .p(12)
+      .gap(12)
+      .rounded(RADIUS.card)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .when(Boolean(block.prompt), (el) =>
+        el.child(
+          div()
+            .w_full()
+            .whitespace_normal()
+            .font_medium()
+            .text_size(TEXT.body)
+            .text_color(t.foreground)
+            .child(block.prompt ?? ""),
+        ),
+      )
+      .children(
+        block.questions.map((q, i) => {
+          const answer = q.answers?.map((s) => s.replace(/^user_note: /, "Note · ")).join("\n");
+          const quote = q.text
+            .split("\n")
+            .map((line) => "> " + line)
+            .join("\n");
+          return v_flex()
+            .w_full()
+            .gap(6)
+            .child(
+              div()
+                .text_size(TEXT.meta)
+                .text_color(t.muted)
+                .child(block.questions.length > 1 ? "Question " + (i + 1) + " of " + block.questions.length : "Question"),
+            )
+            .child(div().w_full().whitespace_normal().font_medium().text_size(TEXT.body).text_color(t.foreground).child(q.text))
+            .when(Boolean(q.description), (el) =>
+              el.child(
+                div()
+                  .w_full()
+                  .whitespace_normal()
+                  .text_size(TEXT.ui)
+                  .text_color(t.muted)
+                  .child(q.description ?? ""),
+              ),
+            )
+            .when(Boolean(answer), (el) =>
+              el.child(
+                h_flex()
+                  .gap(7)
+                  .items_start()
+                  .child(icon("check", 14, t.muted))
+                  .child(
+                    div()
+                      .flex_1()
+                      .whitespace_normal()
+                      .text_size(TEXT.body)
+                      .text_color(t.foreground)
+                      .child(answer ?? ""),
+                  ),
+              ),
+            )
+            .when(!answer, (el) =>
+              el.children(
+                q.options.map((choice, j) =>
+                  v_flex()
+                    .gap(2)
+                    .w_full()
+                    .child(
+                      canReply
+                        ? draft(quote + "\n\n" + choice.label, choice.label, "-q" + i + "-" + j)
+                        : div()
+                            .text_size(TEXT.ui)
+                            .text_color(t.foreground)
+                            .child("• " + choice.label),
+                    )
+                    .when(Boolean(choice.description), (row) =>
+                      row.child(div().text_size(TEXT.meta).text_color(t.muted).child(choice.description)),
+                    ),
+                ),
+              ),
+            )
+            .when(canReply && !answer, (el) =>
+              el.child(
+                h_flex()
+                  .items_center()
+                  .flex_wrap()
+                  .gap(8)
+                  .child(draft(quote, "Write a reply", "-reply-" + i))
+                  .child(div().text_size(TEXT.meta).text_color(t.muted).child("Choices are added to your draft.")),
+              ),
+            );
+        }),
+      );
+  }
+
   renderAssistantTurn(t: Theme, active: Target, msg: Message) {
     const addr = active.address;
     const rowKey = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
@@ -2504,6 +2608,13 @@ export default class AgentChat extends View {
           .children(
             blocks.map((block, bIdx) => {
               const key = rowKey + "-b" + bIdx;
+              if (block.kind === "questions") {
+                const latest = this.entryOf(addr)?.messages.at(-1) === msg;
+                return div()
+                  .w_full()
+                  .pl(30)
+                  .child(this.renderQuestions(t, active, key, block, latest));
+              }
               if (block.kind === "plan" || block.kind === "proposal") {
                 return div()
                   .w_full()

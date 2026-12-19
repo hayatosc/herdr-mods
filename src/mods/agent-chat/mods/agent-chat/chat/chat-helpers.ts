@@ -1,9 +1,8 @@
-import type { Message, Activity, Range, Block } from "../core/types.ts";
+import type { Message, Activity, Range } from "../core/types.ts";
 import { userMarkdown } from "./transcript-state.ts";
 
 const activitySummaryCache = new WeakMap<Activity[], string>();
 const userMarkdownCache = new WeakMap<Message, { text: string; value: ReturnType<typeof userMarkdown> }>();
-const assistantCopyCache = new WeakMap<Message, { blocks: Block[]; text: string }>();
 
 export function cachedUserMarkdown(msg: Message, range: Range | null = null) {
   const text = msg?.text ?? "";
@@ -16,15 +15,19 @@ export function cachedUserMarkdown(msg: Message, range: Range | null = null) {
 }
 
 export function assistantCopyText(msg: Message) {
-  const blocks = msg?.blocks ?? [];
-  const hit = msg && typeof msg === "object" ? assistantCopyCache.get(msg) : null;
-  if (hit && hit.blocks === blocks) return hit.text;
-  const text = blocks
-    .filter((b) => b.kind === "markdown")
-    .map((b) => ("text" in b ? b.text : ""))
+  return (msg.blocks ?? [])
+    .flatMap((b) => {
+      if (b.kind === "markdown") return [b.text];
+      if (b.kind === "questions")
+        return [
+          ...(b.prompt ? [b.prompt] : []),
+          ...b.questions.map((q) =>
+            [q.text, q.description, ...(q.answers ?? q.options.map((opt) => "- " + opt.label))].filter(Boolean).join("\n"),
+          ),
+        ];
+      return [];
+    })
     .join("\n\n");
-  if (msg && typeof msg === "object") assistantCopyCache.set(msg, { blocks, text });
-  return text;
 }
 
 export const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

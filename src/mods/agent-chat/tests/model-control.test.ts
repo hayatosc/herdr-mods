@@ -18,6 +18,10 @@ const ui = `
       if (name in target) return target[name];
       if (name === "when") return (ok, render) => ok ? render(element) : element;
       if (name === "id") return id => { globalThis.drawn?.set(id, target); return element; };
+      if (name === "child") return child => {
+        if (typeof child === "string") globalThis.visibleText?.push(child);
+        return element;
+      };
       if (name === "accessibility_label") return label => { target.label = label; return element; };
       if (name === "tab_stop") return value => { target.tabStop = value; return element; };
       if (name === "disabled") return value => { target.disabled = value; return element; };
@@ -52,11 +56,54 @@ declare global {
   var testNativeButtons: Set<string>;
   var testPlacement: { terminal?: string; stack?: string; overlay?: string; active?: boolean };
   var testWindow: { platform: string };
+  var visibleText: string[];
   var closedChat: string[];
   var fileDrop: (e: object, cx: object) => void;
   var outputTestExec: (bin: string, args: string[], options: { on: string }) => Promise<unknown>;
 }
 const Chat = await loadNativeView(ui + host);
+
+await test("an async question only appends to the current conversation draft while the original question is still present", () => {
+  const view = new Chat();
+  const active = { address: "q/t1", processId: 7 };
+  const block = {
+    kind: "questions",
+    async: true,
+    pending: true,
+    questions: [{ id: "q", text: "どれ？", options: [{ label: "赤", description: "暖色" }] }],
+  };
+  const entry = { sessionId: "s", processId: 7, messages: [{ id: "a", role: "assistant", blocks: [block] }] };
+  setEntry(view, active.address, entry);
+  view.currentAddress = active.address;
+  const draft: string[] = [];
+  let current = true;
+  Object.assign(view, {
+    waitingForChoice: () => false,
+    draftContextOwner: () => () => current,
+    appendContext: (text: string) => draft.push(text),
+  });
+  globalThis.drawn = new Map();
+  globalThis.visibleText = [];
+  try {
+    view.renderQuestions({}, active, "ask", block, true);
+    const pick = required(drawn.get("ask-q0-0")).click;
+    assert.ok(visibleText.includes("暖色"));
+    pick({}, {});
+    assert.deepEqual(draft, ["> どれ？\n\n赤"]);
+    current = false;
+    pick({}, {});
+    current = true;
+    setEntry(view, active.address, { ...entry, messages: [...entry.messages, { id: "b", role: "user", text: "Other" }] });
+    pick({}, {});
+    assert.equal(draft.length, 1);
+    drawn.clear();
+    view.renderQuestions({}, active, "ask", block, false);
+    assert.ok(!drawn.has("ask-q0-0"));
+  } finally {
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "visibleText");
+  }
+});
 
 await test("saved output paging keeps its focused controls and copies only the verified page", async (t) => {
   const source = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");

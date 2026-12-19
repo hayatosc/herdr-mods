@@ -89,6 +89,7 @@ export type NativeChat = {
   init: (props: object, cx: object) => void;
   render: (cx: object) => unknown;
   renderComposer: (theme: object, target: Target, entry: object | null, cx: object) => unknown;
+  renderQuestions: (theme: object, target: Target, key: string, block: object, latest: boolean) => unknown;
   renderPickerCard: (theme: object, target: Target, picker: Omit<Picker, "lines"> & { lines?: string[] }) => unknown;
   renderSavedOutput: (theme: object, address: string, message: string, block: number, item: number, result: object, key: string) => unknown;
   resolveActiveTarget: () => { active: Target | null; tabPanes?: Target[]; activeTabId?: string | null };
