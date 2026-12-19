@@ -357,6 +357,66 @@ class SessionTests(unittest.TestCase):
             )
             self.assertEqual(self.extract("codex")["messages"][-1]["text"], raw)
 
+    def test_copilot_questions_follow_schema_titles_in_detailed_results(self):
+        sid = str(uuid4())
+        tool = {
+            "toolName": "ask_user",
+            "toolCallId": "user-choice",
+            "arguments": {
+                "message": "Choose export settings.",
+                "requestedSchema": {
+                    "properties": {
+                        "formats": {
+                            "type": "array",
+                            "title": "Which formats?",
+                            "items": {
+                                "anyOf": [
+                                    {"const": "md", "title": "Markdown"},
+                                    {"const": "svg", "title": "SVG"},
+                                ]
+                            },
+                        },
+                        "preview": {"type": "boolean", "title": "Open preview?"},
+                        "name": {
+                            "type": "string",
+                            "title": "表の見出し",
+                            "description": "どの見出しを表示しますか？",
+                        },
+                    }
+                },
+            },
+        }
+        self.copilot_log(
+            sid,
+            [
+                ("user.message", {"content": "Export"}),
+                ("assistant.message", {"toolRequests": [{**tool, "name": "ask_user"}]}),
+                ("tool.execution_start", tool),
+                (
+                    "tool.execution_complete",
+                    {
+                        "toolCallId": "user-choice",
+                        "success": True,
+                        "result": {
+                            "content": "User responded: formats=md,svg, preview=false, name=結果",
+                            "detailedContent": "User responded:\nWhich formats?: Markdown, SVG\nOpen preview?: false\n表の見出し: 結果\n集計",
+                        },
+                    },
+                ),
+            ],
+        )
+        (block,) = self.extract("copilot", launchSessionId=sid)["messages"][-1][
+            "blocks"
+        ]
+        self.assertEqual(block["kind"], "questions")
+        self.assertEqual(block["prompt"], "Choose export settings.")
+        first, second, third = block["questions"]
+        self.assertEqual([q["label"] for q in first["options"]], ["Markdown", "SVG"])
+        self.assertEqual(first["answers"], ["Markdown, SVG"])
+        self.assertEqual(second["answers"], ["false"])
+        self.assertEqual(third["description"], "どの見出しを表示しますか？")
+        self.assertEqual(third["answers"], ["結果\n集計"])
+
     def test_large_activity_groups_page_without_discarding_prose_or_tool_output(self):
         log = self.rollout(str(uuid4()), "Read the files")
 
@@ -648,6 +708,33 @@ class SessionTests(unittest.TestCase):
         ]
         self.assertGreaterEqual(max(offsets, default=0), second_size)
 
+    def test_copilot_status_line_belongs_to_the_profile_even_before_the_first_turn(
+        self,
+    ):
+        profile = self.home / "profile"
+        profile.mkdir()
+        options = {"copilotConfigDir": str(profile)}
+        command = {"command": "printf PrivateStatusCommand"}
+        for status, footer, shown in [
+            (command, {}, True),
+            (dict(command, type="command"), {"showCustom": True}, True),
+            (dict(command, type="other"), {}, False),
+            (command, {"showCustom": False}, False),
+            ({"command": ""}, {}, False),
+            (None, None, False),
+        ]:
+            (profile / "settings.json").write_text(
+                json.dumps({"statusLine": status, "footer": footer})
+            )
+            result = self.extract("copilot", **options)
+            self.assertTrue(result["noSession"])
+            self.assertEqual(result["copilotStatusLine"], shown)
+            self.assertNotIn("PrivateStatusCommand", json.dumps(result))
+        self.assertNotIn(
+            "copilotStatusLine",
+            self.extract("copilot", **options, copilotRemote=True),
+        )
+
     def copilot_log(self, sid, events, cwd="/repo", profile=None):
         root = (profile or self.home / ".copilot") / "session-state" / sid
         root.mkdir(parents=True, exist_ok=True)
@@ -733,6 +820,257 @@ class SessionTests(unittest.TestCase):
         os.utime(other / f"inuse.{pid}.lock", (1, 1))
         self.assertTrue(self.extract("copilot", pid=pid, createdMs=60000)["noSession"])
 
+    def test_copilot_local_shell_has_its_own_turn_and_exit_status(self):
+        sid = str(uuid4())
+        call = {
+            "toolCallId": "local",
+            "toolName": "local_shell",
+            "arguments": {"command": "printf hello; false"},
+        }
+        session = self.copilot_log(
+            sid,
+            [
+                ("user.message", {"content": "earlier"}),
+                ("assistant.message", {"content": "previous answer"}),
+                ("tool.user_requested", call),
+            ],
+        )
+        first = self.extract("copilot", launchSessionId=sid)
+        messages = first["messages"]
+        self.assertEqual([row["role"] for row in messages], ["user", "assistant"] * 2)
+        self.assertEqual(messages[2]["text"], "!printf hello; false")
+        self.assertEqual(len(set(row["id"] for row in messages)), len(messages))
+        item = messages[3]["blocks"][0]["items"][0]
+        self.assertEqual(item["result"]["status"], "running")
+        with (session / "events.jsonl").open("a") as f:
+            for data in (
+                {
+                    "toolCallId": "local",
+                    "isUserRequested": True,
+                    "success": False,
+                    "shellExecution": {"exitCode": 1},
+                    "error": {"message": "hello"},
+                },
+                {**call, "toolCallId": "second", "arguments": {"command": "true"}},
+                {
+                    "toolCallId": "second",
+                    "isUserRequested": True,
+                    "success": True,
+                    "shellExecution": {"exitCode": 0},
+                    "result": {"content": ""},
+                },
+            ):
+                kind = (
+                    "tool.user_requested"
+                    if "toolName" in data
+                    else "tool.execution_complete"
+                )
+                f.write(json.dumps({"type": kind, "data": data}) + "\n")
+        rows = self.extract("copilot", launchSessionId=sid)["messages"]
+        self.assertEqual(rows[:3], messages[:3])
+        failed = rows[3]["blocks"][0]["items"][0]
+        self.assertEqual(failed["title"], "Shell command · exit 1")
+        self.assertEqual(failed["result"], {"status": "failed", "text": "hello"})
+        self.assertEqual(rows[4]["text"], "!true")
+        self.assertEqual(
+            rows[5]["blocks"][0]["items"][0]["result"]["status"], "completed"
+        )
+
+    def test_copilot_matches_only_a_visible_pending_shell_in_owned_sessions(self):
+        pid = self.target_process()
+        a, b, c = [str(uuid4()) for _ in range(3)]
+        command = "printf 'QA-確認' > /tmp/first file.txt"
+        options = {
+            "pid": pid,
+            "copilotCommand": ["printf 'QA-", "確認' >", "/tmp/fir", "st file.txt"],
+        }
+
+        def request(sid, text=command):
+            return (
+                "permission.requested",
+                {
+                    "requestId": "key",
+                    "ownerSessionId": sid,
+                    "permissionRequest": {"kind": "shell", "fullCommandText": text},
+                },
+            )
+
+        def owned(sid, events, cwd="/repo"):
+            root = self.copilot_log(sid, events, cwd)
+            (root / f"inuse.{pid}.lock").write_text(str(pid))
+
+        owned(a, [request(a), ("permission.completed", {"requestId": "key"})])
+        owned(b, [("user.message", {"content": "first"}), request(b)])
+        self.copilot_log(c, [request(c)])
+        self.assertEqual(self.extract("copilot", **options)["sessionId"], b)
+        self.assertTrue(
+            self.extract("copilot", **options, resetAt=1, clearedSessions=[b])[
+                "noSession"
+            ]
+        )
+        owned(a, [request(a)])
+        self.assertTrue(self.extract("copilot", **options)["noSession"])
+        owned(b, [request(b)], cwd="/other")
+        self.assertEqual(self.extract("copilot", **options)["sessionId"], a)
+        for event in [
+            request(b),
+            request(a, command + " more"),
+            request(a, command.replace("first file", "firstfile")),
+            (*request(a), {"agentId": "other"}),
+        ]:
+            owned(a, [event])
+            self.assertTrue(self.extract("copilot", **options)["noSession"])
+
+    def test_copilot_wrapped_turn_also_needs_a_unique_live_title(self):
+        pid = self.target_process()
+        a, b, c = [str(uuid4()) for _ in range(3)]
+        rows = [
+            ("user.message", {"content": "確認して🌸 first file.txt"}),
+            ("assistant.message", {"content": "了解"}),
+        ]
+        for sid in (a, b, c):
+            path = self.copilot_log(sid, rows)
+            if sid != c:
+                (path / f"inuse.{pid}.lock").write_text(str(pid))
+        title = "表示名 🌱\n\n  次の行"
+        req = dict(
+            pid=pid,
+            visibleTurn={"prompt": "確認して🌸 first\nfile.\ntxt"},
+            copilotTitle="表示名 🌱 次の行",
+        )
+        self.assertTrue(self.extract("copilot", **req)["noSession"])
+        with closing(sqlite3.connect(self.home / ".copilot/session-store.db")) as con:
+            con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, summary TEXT)")
+            con.executemany(
+                "INSERT INTO sessions VALUES (?, ?)",
+                [(a, "other"), (b, title), (c, title)],
+            )
+            con.commit()
+            self.assertEqual(self.extract("copilot", **req)["sessionId"], b)
+            for change in [
+                {"visibleTurn": None},
+                {"visibleTurn": {"prompt": "確認して🌸 firstfile.txt"}},
+                {
+                    "visibleTurn": {
+                        "prompt": rows[0][1]["content"],
+                        "reply": "different",
+                    }
+                },
+                {"copilotTitle": "表示名"},
+                {"resetAt": 1, "clearedSessions": [b]},
+                {"cwd": "/elsewhere"},
+            ]:
+                self.assertTrue(
+                    self.extract("copilot", **{**req, **change})["noSession"], change
+                )
+            con.execute("UPDATE sessions SET summary=? WHERE id=?", (title, a))
+            con.commit()
+            self.assertTrue(self.extract("copilot", **req)["noSession"])
+            self.assertTrue(
+                self.extract("copilot", **dict(req, copilotTitle="other"))["noSession"]
+            )
+
+    def test_copilot_multiple_locked_sessions_need_visible_root_messages(self):
+        pid = self.target_process()
+        a, b, c = [str(uuid4()) for _ in range(3)]
+        question = "A new Japanese question 🌸"
+        answer = "A response in this tab"
+        other = "An unrelated response in another terminal"
+        common = "The same full text shown by both conversations"
+        events = [
+            ("user.message", {"content": question}),
+            ("assistant.message", {"content": answer}),
+        ]
+        first = self.copilot_log(
+            a,
+            [
+                ("user.message", {"content": common}),
+                ("assistant.message", {"content": answer}, {"agentId": "child"}),
+            ],
+        )
+        second = self.copilot_log(b, [("user.message", {"content": common}), *events])
+        self.copilot_log(c, [*events, ("assistant.message", {"content": other})])
+        for folder in (first, second):
+            (folder / f"inuse.{pid}.lock").write_text(str(pid))
+        for samples in ([], [common], [other], [answer], [question]):
+            self.assertTrue(
+                self.extract(
+                    "copilot", pid=pid, fingerprint=samples, launchSessionId=a
+                )["noSession"]
+            )
+        opts = {"pid": pid, "fingerprint": [answer, question], "lastResolvedSession": a}
+        self.assertEqual(self.extract("copilot", **opts)["sessionId"], b)
+        self.assertTrue(
+            self.extract("copilot", **opts, resetAt=1, clearedSessions=[b])["noSession"]
+        )
+        second.joinpath("events.jsonl").unlink()
+        self.assertTrue(self.extract("copilot", **opts)["noSession"])
+
+    def test_copilot_short_visible_prompt_requires_a_matching_root_reply(self):
+        pid = self.target_process()
+        first, second, third = [str(uuid4()) for _ in range(3)]
+        prompt = "修正して"
+        answer = "A short response"
+        for sid, text in [(first, "First response"), (second, answer)]:
+            folder = self.copilot_log(
+                sid,
+                [
+                    ("user.message", {"content": prompt}),
+                    ("assistant.message", {"content": text}),
+                ],
+            )
+            (folder / f"inuse.{pid}.lock").write_text(str(pid))
+        opts = dict(pid=pid, visibleTurn=dict(prompt=prompt), fingerprint=[answer])
+        self.assertTrue(
+            self.extract("copilot", **{**opts, "visibleTurn": dict(prompt="別の質問")})[
+                "noSession"
+            ]
+        )
+        self.assertTrue(
+            self.extract("copilot", **{**opts, "fingerprint": []})["noSession"]
+        )
+        self.assertEqual(self.extract("copilot", **opts)["sessionId"], second)
+        other = self.copilot_log(
+            third,
+            [
+                ("user.message", {"content": prompt}),
+                ("assistant.message", {"content": answer}),
+            ],
+        )
+        (other / f"inuse.{pid}.lock").write_text(str(pid))
+        self.assertTrue(self.extract("copilot", **opts)["noSession"])
+
+    def test_copilot_uses_a_unique_short_final_pair_only_among_locked_sessions(self):
+        pid = self.target_process()
+        a, b, c = [str(uuid4()) for _ in range(3)]
+        pair = [
+            ("user.message", {"content": "はい"}),
+            ("assistant.message", {"content": "了解"}),
+        ]
+        self.copilot_log(c, pair)
+        opts = dict(pid=pid, visibleTurn=dict(prompt="はい", reply="了解"))
+        self.assertTrue(self.extract("copilot", **opts)["noSession"])
+        for sid, events in [
+            (
+                a,
+                [
+                    *pair,
+                    pair[0],
+                    ("assistant.message", {"content": "了解です"}),
+                    ("assistant.message", {"content": "了解"}, {"agentId": "child"}),
+                ],
+            ),
+            (b, pair),
+        ]:
+            root = self.copilot_log(sid, events)
+            (root / f"inuse.{pid}.lock").write_text(str(pid))
+        self.assertEqual(self.extract("copilot", **opts)["sessionId"], b)
+        self.assertTrue(
+            self.extract("copilot", **opts, clearedSessions=[b], resetAt=1)["noSession"]
+        )
+        self.copilot_log(a, pair)
+        self.assertTrue(self.extract("copilot", **opts)["noSession"])
+
     def test_copilot_submitted_root_tasks_keep_each_turn_and_identify_their_own_history(
         self,
     ):
@@ -774,6 +1112,102 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(
             [t["text"] for t in report["messages"] if t["role"] == "user"], prompts
         )
+
+    def test_copilot_restores_a_long_paste_only_from_the_submitting_session(self):
+        sid = str(uuid4())
+        session = self.copilot_log(sid, [])
+        folder = session / "files"
+        folder.mkdir()
+        payload = ("A line of 日本語 🌼\n" * 400) + "Last line"
+        raw = payload.encode()
+        destination = folder / "paste-1797492042651.txt"
+        destination.write_bytes(raw)
+        marker = f'<pasted_content file="{destination}" size="{len(raw) / 1024:.1f} KB" lines="401" />'
+        self.copilot_log(
+            sid,
+            [
+                ("user.message", {"content": marker, "hasSubmittedTask": True}),
+                ("assistant.message", {"content": "Read the attachment"}),
+                ("user.message", {"content": "Example " + marker}),
+                ("assistant.message", {"content": marker}),
+            ],
+        )
+        rows = self.extract("copilot", selectedSessionId=sid)["messages"]
+        self.assertEqual(rows[0]["text"], payload)
+        self.assertEqual(rows[2]["text"], "Example " + marker)
+        self.assertIn(marker, str(rows[3]))
+
+    def test_copilot_paste_tags_cannot_read_arbitrary_paths_or_follow_links(self):
+        sid = str(uuid4())
+        folder = self.copilot_log(sid, []) / "files"
+        folder.mkdir()
+        other = self.home / "paste-1797492042651.txt"
+        other.write_bytes(b"X" * 4096)
+        link = folder / other.name
+        link.symlink_to(other)
+        hard = folder / "paste-1797492042652.txt"
+        os.link(other, hard)
+        ordinary = folder / "notes.txt"
+        ordinary.write_bytes(other.read_bytes())
+        files = [link, hard, ordinary, other, folder / "paste-1797492042653.txt"]
+        markers = [
+            f'<pasted_content file="{path}" size="4.0 KB" lines="1" />'
+            for path in files
+        ]
+        self.copilot_log(
+            sid,
+            [
+                ("user.message", {"content": marker, "hasSubmittedTask": True})
+                for marker in markers
+            ],
+        )
+        rows = self.extract("copilot", selectedSessionId=sid)["messages"]
+        self.assertEqual([r["text"] for r in rows], markers)
+
+    def test_copilot_queue_keeps_its_delivery_kind_and_original_message(self):
+        sid = str(uuid4())
+        text = "続けて\n\n続けて"
+        self.copilot_log(
+            sid,
+            [
+                ("user.message", {"content": text, "delivery": "idle"}),
+                ("user.message", {"content": text, "delivery": "queued"}),
+            ],
+        )
+        rows = self.extract("copilot", launchSessionId=sid)["messages"]
+        self.assertEqual([row["text"] for row in rows], [text, text])
+        self.assertNotIn("queued", rows[0])
+        self.assertTrue(rows[1]["queued"])
+
+    def test_invalid_copilot_tool_events_leave_the_rest_of_a_command_visible(self):
+        for requests, result_id in ((True, "missing"), ([], {}), ([{}], [])):
+            with self.subTest(requests=requests, result_id=result_id):
+                sid = str(uuid4())
+                self.copilot_log(
+                    sid,
+                    [
+                        ("user.message", {"content": "/review local"}),
+                        (
+                            "assistant.message",
+                            {"toolRequests": requests, "content": "Starting"},
+                        ),
+                        (
+                            "tool.execution_complete",
+                            {
+                                "toolCallId": result_id,
+                                "result": {"content": "unrelated output"},
+                            },
+                        ),
+                        ("assistant.message", {"content": "Completed"}),
+                    ],
+                )
+                rows = self.extract("copilot", launchSessionId=sid)["messages"]
+                self.assertEqual(rows[0]["text"], "/review local")
+                self.assertEqual(
+                    rows[-1]["blocks"],
+                    [{"kind": "markdown", "text": "Starting\n\nCompleted"}],
+                )
+                self.assertNotIn("unrelated output", str(rows))
 
     def test_copilot_persisted_root_events_tool_results_and_pagination(self):
         sid = str(uuid4())

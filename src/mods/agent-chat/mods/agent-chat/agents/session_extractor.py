@@ -357,6 +357,7 @@ def process_start_ms(pid):
 AGENT = REQ.get("agent")
 CHECKPOINT_VERSION = {
     "codex": 9,
+    "copilot": 7,
 }.get(AGENT, 3)
 CWD = normpath(REQ["cwd"]) if REQ.get("cwd") else ""
 PID = REQ.get("pid")
@@ -1975,22 +1976,103 @@ def copilot_root_event(event, data):
     )
 
 
-def copilot_owner():
-    from pathlib import Path
-
-    # Copilot CLI puts the PID in both the filename and contents of its
-    # session lock. A freshly launched process can reuse a dead process's PID.
+def copilot_profile():
+    if REQ.get("copilotRemote"):
+        return None
     directory = (
         REQ.get("copilotConfigDir")
         or profile_setting("COPILOT_HOME")
-        or os.path.join(profile_home(), ".copilot")
+        or join(profile_home(), ".copilot")
     )
     if not os.path.isabs(directory):
         if not REQ.get("copilotLaunchCwd"):
             return None
-        directory = os.path.join(REQ["copilotLaunchCwd"], directory)
-    root = Path(directory) / "session-state"
-    if REQ.get("copilotRemote") or not root.is_dir():
+        directory = join(REQ["copilotLaunchCwd"], directory)
+    return Path(directory)
+
+
+def copilot_wrapped(text, lines):
+    # Copilot can wrap both between words and in the middle of a word.
+    rest = text.strip()
+    for row in lines:
+        part = row.strip()
+        if not rest.startswith(part):
+            return False
+        rest = rest[len(part) :].lstrip()
+    return not rest
+
+
+def copilot_pending_shell(path, lines):
+    completed = set()
+    for raw in reversed(tail_text(str(path), 256 * 1024).splitlines()):
+        event = _json_row(raw)
+        kind = event.get("type")
+        if kind not in ("permission.requested", "permission.completed"):
+            continue
+        data = event.get("data")
+        if not copilot_root_event(event, data):
+            continue
+        key = data.get("requestId")
+        if not isinstance(key, str) or not key:
+            continue
+        if kind == "permission.completed":
+            completed.add(key)
+            continue
+        if key in completed or data.get("ownerSessionId") != path.parent.name:
+            continue
+        request = data.get("permissionRequest")
+        if not isinstance(request, dict) or request.get("kind") != "shell":
+            continue
+        command = request.get("fullCommandText")
+        if not isinstance(command, str) or not command.strip():
+            continue
+        if copilot_wrapped(command, lines):
+            return True
+    return False
+
+
+def copilot_titled_path(profile, owned, candidates, turn):
+    title = REQ.get("copilotTitle")
+    prompt = (turn or {}).get("prompt")
+    if len(owned) < 2 or not title or not prompt:
+        return None
+
+    db = profile / "session-store.db"
+    titles = metadata_rows(
+        db,
+        "SELECT id, summary FROM sessions WHERE id IN ("
+        + ",".join("?" for _ in owned)
+        + ")",
+        owned,
+    )
+    ids = [
+        sid
+        for sid, summary in titles
+        if isinstance(summary, str) and summary.split() == title.split()
+    ]
+    if len(ids) != 1:
+        return None
+    path = next((p for p in candidates if p.parent.name == ids[0]), None)
+    if not path:
+        return None
+    # A stale title during a sidebar switch must never identify a session on its own.
+    lines = tail_text(str(path), 256 * 1024).splitlines()
+    reply = None
+    for is_user, text in reversed(list(copilot_text(lines, ids[0]))):
+        if is_user:
+            if turn.get("reply") and reply != turn["reply"]:
+                return None
+            return path if copilot_wrapped(text, prompt.splitlines()) else None
+        if not reply:
+            reply = text.strip()
+    return None
+
+
+def copilot_owner(profile):
+    # Copilot CLI puts the PID in both the filename and contents of its
+    # session lock. A freshly launched process can reuse a dead process's PID.
+    root = profile / "session-state"
+    if not root.is_dir():
         return None
     owned = []
     if PID:
@@ -2005,21 +2087,30 @@ def copilot_owner():
                 continue
     # On resume/switch the new lock can precede the new file. Wait for it
     # even if a sibling in the same repository already has a complete log.
-    if len(owned) > 1:
-        return None
-    selected = owned[0] if owned else SEL_ID
+    selected = owned[0] if len(owned) == 1 else None
+    if not owned:
+        selected = SEL_ID
     real_uuid = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
     if selected and not real_uuid.fullmatch(selected):
         return None
     cold = (
         LAUNCH_ID
-        if not RESET_AT and REQ.get("lastResolvedSession") in (None, LAUNCH_ID)
+        if not owned
+        and not RESET_AT
+        and REQ.get("lastResolvedSession") in (None, LAUNCH_ID)
         else None
     )
-    if not selected and not cold and (not CWD or not FPS):
+    turn = REQ.get("visibleTurn") if owned else None
+    command = REQ.get("copilotCommand") if len(owned) > 1 else None
+    if not selected and not cold and (not CWD or not (FPS or turn or command)):
         return None
     exact = selected or (cold if not FPS else None)
-    paths = [root / exact / "events.jsonl"] if exact else root.glob("*/events.jsonl")
+    ids = [exact] if exact else owned
+    paths = (
+        [root / sid / "events.jsonl" for sid in ids]
+        if ids
+        else root.glob("*/events.jsonl")
+    )
     candidates, launch = [], None
     for path in paths:
         sid = path.parent.name
@@ -2050,45 +2141,76 @@ def copilot_owner():
             if (
                 CWD
                 and isinstance(cwd, str)
-                and os.path.normcase(os.path.normpath(cwd)) == os.path.normcase(CWD)
+                and normcase(normpath(cwd)) == normcase(CWD)
             ):
                 candidates.append(path)
         except (OSError, ValueError, AttributeError):
             continue
-    if selected or not FPS:
+    if command:
+        pending = [path for path in candidates if copilot_pending_shell(path, command)]
+        if pending:
+            return (
+                pending[0]
+                if len(pending) == 1
+                else visible_session(pending, copilot_text, turn)
+            )
+    if selected or not (FPS or turn):
         return launch
-    # The prompt and session.start both contain workspace/model metadata.
-    # Only corroborate against visible root conversation text, never a tool
-    # result, injected skill, child task, or metadata shared by sibling tabs.
-    hits = []
+    return visible_session(candidates, copilot_text, turn) or copilot_titled_path(
+        profile, owned, candidates, turn
+    )
+
+
+def copilot_text(lines, _sid):
+    for event in map(_json_row, lines):
+        data = event.get("data")
+        if (
+            copilot_root_event(event, data)
+            and (
+                event.get("type") == "assistant.message"
+                or event.get("type") == "user.message"
+                and data.get("source") in (None, "user")
+            )
+            and isinstance(data.get("content"), str)
+        ):
+            yield event["type"] == "user.message", data["content"]
+
+
+def visible_session(candidates, read_text, turn):
+    # Sidebar sessions can share both the PID and cwd. Only compare root
+    # conversation text, excluding tool results, subagents and metadata.
+    hits, pairs = [], []
+    prompt = (turn or {}).get("prompt")
+    reply = (turn or {}).get("reply")
+    if not FPS and not (prompt and reply):
+        return None
     size = min(256 * 1024, (16 * 1024 * 1024) // max(1, len(candidates)))
     for path in candidates:
-        texts = []
-        for line in tail_text(str(path), size).splitlines():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            data = event.get("data")
-            if (
-                copilot_root_event(event, data)
-                and (
-                    event.get("type") == "assistant.message"
-                    or event.get("type") == "user.message"
-                    and data.get("source") in (None, "user")
-                )
-                and isinstance(data.get("content"), str)
-            ):
-                texts.append(data["content"])
+        messages = list(
+            read_text(tail_text(str(path), size).splitlines(), path.parent.name)
+        )
         matched = {
             fp
             for fp in FPS
-            if len(fp.strip()) >= 12 and any(fp in text for text in texts)
+            if len(fp.strip()) >= 12 and any(fp in text for _, text in messages)
         }
+        if prompt and (matched or reply):
+            answered = None
+            for is_user, text in reversed(messages):
+                if is_user:
+                    if answered and text.strip() == prompt:
+                        pairs.append(path)
+                    break
+                if text.strip() and answered is None:
+                    answered = (
+                        text.strip() == reply
+                        if reply
+                        else any(fp in text for fp in matched)
+                    )
         if matched:
             hits.append((path, matched))
+    if pairs:
+        return pairs[0] if len(pairs) == 1 else None
     best = sorted(hits, key=lambda item: len(item[1]), reverse=True)
     if best and (len(best) == 1 or len(best[0][1]) > len(best[1][1])):
         unique = best[0][1].difference(*(row[1] for row in best[1:]))
@@ -2097,7 +2219,42 @@ def copilot_owner():
     return None
 
 
-def _copilot_step(event, state, model, context, title):
+def copilot_paste(text, session):
+    # Copilot replaces a large paste in user.message with a session-local file tag.
+    if not text.startswith("<pasted_content "):
+        return text
+    tag = re.fullmatch(
+        r'<pasted_content file="([^"\r\n]+[/\\](paste-[0-9]{13}\.txt))" '
+        r'size="([0-9]{1,6}(?:\.[0-9]{1,2})?) (KB|MB)" lines="([0-9]{1,8})" />',
+        text,
+    )
+    if not tag:
+        return text
+    folder = session / "files"
+    path = folder / tag[2]
+    if str(path) != tag[1]:
+        return text
+    with suppress(OSError, ValueError, RuntimeError):
+        if session.is_symlink() or folder.resolve() != session.resolve() / "files":
+            return text
+        with _owned_reader(path, private=False) as stream:
+            st = os.fstat(stream.fileno())
+            unit = 1024 if tag[4] == "KB" else 1024 * 1024
+            scale = 10 ** len(tag[3].partition(".")[2])
+            reported = int(tag[3].replace(".", "")) * unit
+            if (
+                st.st_nlink != 1
+                or st.st_size > 8 * 1024 * 1024
+                or 2 * abs(st.st_size * scale - reported) > unit
+            ):
+                return text
+            raw = stream.read(st.st_size + 1)
+        if len(raw) == st.st_size and raw.count(b"\n") + 1 == int(tag[5]):
+            return raw.decode("utf-8")
+    return text
+
+
+def _copilot_step(event, state, model, context, title, session):
     data = event.get("data")
     if not copilot_root_event(event, data):
         return model, context, title
@@ -2119,7 +2276,11 @@ def _copilot_step(event, state, model, context, title):
         count = len(files) if isinstance(files, list) else 0
         if not isinstance(text, str) or not (text.strip() or count):
             return model, context, title
-        state.add_user(text, attachments=count, timestamp=ts, explicit_id=eid)
+        if data.get("hasSubmittedTask") is True:
+            text = copilot_paste(text, session)
+        row = state.add_user(text, attachments=count, timestamp=ts, explicit_id=eid)
+        if data.get("delivery") == "queued":
+            row["queued"] = True
     elif kind in (
         "assistant.message",
         "tool.execution_start",
@@ -2130,6 +2291,20 @@ def _copilot_step(event, state, model, context, title):
         "session.compaction_complete",
         "session.task_complete",
     ):
+        if kind == "tool.user_requested" and data.get("toolName") == "local_shell":
+            cid, args = data.get("toolCallId"), data.get("arguments")
+            command = as_dict(args).get("command")
+            if (
+                isinstance(cid, str)
+                and cid
+                and not state.has_pending(cid)
+                and isinstance(command, str)
+                and command.strip()
+            ):
+                state.add_user("!" + command, timestamp=ts, explicit_id=eid)
+                cur = state.ensure_cur(model, ts, "shell-" + cid)
+                state.pending[cid] = shell_result(cur, "", "running")
+                return model, context, title
         if kind == "assistant.message" and data.get("model"):
             if model != data["model"]:
                 context = None
@@ -2140,27 +2315,12 @@ def _copilot_step(event, state, model, context, title):
         if kind == "assistant.message":
             thinking, text = data.get("reasoningText"), data.get("content")
             if isinstance(thinking, str) and thinking.strip():
-                cur["raw_blocks"].append(
-                    {
-                        "kind": "activity",
-                        "item": {
-                            "kind": "thinking",
-                            "title": "Thought",
-                            "detail": thinking[:1200],
-                        },
-                    }
-                )
+                cur["raw_blocks"].append(thought(thinking))
             if isinstance(text, str) and text.strip():
-                cur["raw_blocks"].append({"kind": "markdown", "text": text})
+                cur["raw_blocks"].append(markdown(text))
         if kind in ("assistant.message", "tool.execution_start", "tool.user_requested"):
-            calls = (
-                (data.get("toolRequests") or [])
-                if kind == "assistant.message"
-                else [data]
-            )
-            for call in calls:
-                if not isinstance(call, dict):
-                    continue
+            calls = data.get("toolRequests") if kind == "assistant.message" else [data]
+            for call in object_rows(calls):
                 cid = call.get("toolCallId")
                 if not isinstance(cid, str) or not cid or state.has_pending(cid):
                     continue
@@ -2178,19 +2338,23 @@ def _copilot_step(event, state, model, context, title):
                 elif name == "powershell":
                     item["category"] = "command"
         elif kind == "tool.execution_complete":
-            result, error = data.get("result") or {}, data.get("error") or {}
+            result = as_dict(data.get("result"))
+            error = as_dict(data.get("error"))
             output = (
-                (result.get("content") or result.get("contents"))
-                if isinstance(result, dict)
-                else None
+                result.get("content") or result.get("contents") or error.get("message")
             )
-            if not output and isinstance(error, dict):
-                output = error.get("message")
-            attach_result(
-                state.get_pending(data.get("toolCallId")),
-                output,
-                "failed" if data.get("success") is False else "returned",
-            )
+            status = "returned"
+            if data.get("success") is False:
+                denied = error.get("code") == "rejected"
+                status = "rejected" if denied else "failed"
+            item = state.get_pending(data.get("toolCallId"))
+            if item and item.get("kind") == "notice" and data.get("isUserRequested"):
+                code = as_dict(data.get("shellExecution")).get("exitCode")
+                if status == "failed" and type(code) is int:
+                    item["title"] = f"Shell command · exit {code}"
+                if status == "returned" and data.get("success") is True:
+                    status = "completed"
+            attach_result(item, output, status, copilot_answers(item, result))
         elif kind == "session.error":
             notice(cur, "Provider error", data.get("message"), failed=True)
         elif kind == "abort":
@@ -2214,100 +2378,49 @@ def _copilot_step(event, state, model, context, title):
 
 
 def run_copilot():
-    path = copilot_owner()
+    profile = copilot_profile()
+    result = copilot_session(copilot_owner(profile) if profile else None)
+    if profile:
+        settings = local_json(profile / "settings.json")
+        status = settings.get("statusLine")
+        footer = settings.get("footer")
+        result["copilotStatusLine"] = (
+            isinstance(status, dict)
+            and status.get("type", "command") == "command"
+            and isinstance(status.get("command"), str)
+            and bool(status["command"].strip())
+            and not (isinstance(footer, dict) and footer.get("showCustom") is False)
+        )
+    return result
+
+
+def copilot_session(path):
     if not path:
-        return {"ok": False, "noSession": True, "error": "no active Copilot session"}
-    sid = path.parent.name
-    st = os.stat(path)
-    rev = f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
-    spath, sdir = str(path), os.path.dirname(str(path))
-    if PREV_REV == rev:
-        return {
-            "ok": True,
-            "unchanged": True,
-            "rev": rev,
-            "sessionId": sid,
-            "sessionPath": spath,
-            "sessionDir": sdir,
-        }
-    prev_ckpt, cpath = _load_ckpt("copilot", path, st)
-    for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
-        try:
-            if use_ckpt:
-                state = TurnState(use_ckpt)
-                model, context, title = (
-                    use_ckpt.get("model"),
-                    use_ckpt.get("context"),
-                    use_ckpt.get("title"),
-                )
-                offset = use_ckpt["offset"]
-            else:
-                state = TurnState()
-                model = context = title = None
-                offset = 0
-            lines, new_offset, tail_hex = _read_complete_lines(path, offset)
-            for line in lines:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(event, dict):
-                    model, context, title = _copilot_step(
-                        event, state, model, context, title
-                    )
-            snap_state = (
-                state.snapshot_for_ckpt(freeze=True)
-                if (
-                    not OUTPUT_PAGE
-                    and not REQ.get("searchHistory")
-                    and new_offset < st.st_size
-                    and offset == 0
-                )
-                else None
+        return no_session("no active Copilot session")
+
+    def read(events, state, saved, model, context):
+        title = saved.get("title")
+        for event in events:
+            model, context, title = _copilot_step(
+                event, state, model, context, title, path.parent
             )
-            if snap_state is not None:
-                with open(path, "rb") as f:
-                    f.seek(new_offset)
-                    tail_line = f.read().decode("utf-8", "replace")
-                try:
-                    event = json.loads(tail_line)
-                    if isinstance(event, dict):
-                        model, context, title = _copilot_step(
-                            event, state, model, context, title
-                        )
-                except ValueError:
-                    pass
-            ckpt_meta = (
-                {
-                    "offset": new_offset,
-                    "tailHex": tail_hex,
-                    "model": model,
-                    "context": context,
-                    "title": title,
-                }
-                if cpath
-                else None
-            )
-            page = _finish_page_and_ckpt(
-                state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state
-            )
-            resolved_title = title or (
-                state.first_user["text"][:64] if state.first_user else None
-            )
-            return {
-                "ok": True,
-                "agent": "copilot",
-                "sessionId": sid,
-                "sessionPath": spath,
-                "sessionDir": sdir,
-                "model": model,
-                "context": context,
-                "title": resolved_title,
-                "rev": rev,
-                **page,
-            }
-        except AbortIncremental:
-            continue
+        return model, context, title or state.title(), {"title": title}
+
+    return jsonl_history(path.parent.name, path, os.stat(path), read)
+
+
+def iso_millis(value):
+    import datetime
+
+    # Python 3.9 and 3.10 require exactly three or six fractional digits.
+    value = re.sub(
+        r"\.(\d{1,9})(?=Z?$|[+-]\d\d:\d\d$)",
+        lambda m: "." + m.group(1)[:6].ljust(6, "0"),
+        value,
+    )
+    return (
+        datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
+    )
 
 
 def grok_owner(root):
@@ -2809,20 +2922,6 @@ def run_grok():
             }
         except AbortIncremental:
             continue
-
-
-def iso_millis(value):
-    import datetime
-
-    # Python 3.9 and 3.10 require exactly three or six fractional digits.
-    value = re.sub(
-        r"\.(\d{1,9})(?=Z?$|[+-]\d\d:\d\d$)",
-        lambda m: "." + m.group(1)[:6].ljust(6, "0"),
-        value,
-    )
-    return (
-        datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
-    )
 
 
 def opencode_activity(block):
