@@ -490,6 +490,69 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(third["description"], "どの見出しを表示しますか？")
         self.assertEqual(third["answers"], ["結果\n集計"])
 
+    def test_antigravity_pairs_compact_and_full_questions_with_saved_answers(self):
+        questions = [
+            {
+                "question": "Which colour?",
+                "options": ["Blue", "Red"],
+                "is_multi_select": False,
+            },
+            {"question": "見出し", "options": [], "is_multi_select": False},
+        ]
+        header = "Created At: 10:00\nCompleted At: 10:01\nDuration: 1m\n"
+        reply = {
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": header + "A1: Red\nA2: お知らせ\n一覧",
+        }
+
+        def extend(uid, log, *records):
+            with log.open("a", encoding="utf-8") as stream:
+                for record in records:
+                    stream.write(json.dumps(record) + "\n")
+            saved = self.extract("antigravity", selectedSessionId=uid)
+            return saved["messages"][-1]["blocks"]
+
+        for encoded, name in [
+            (True, "transcript.jsonl"),
+            (False, "transcript_full.jsonl"),
+        ]:
+            uid = str(uuid4())
+            folder = (
+                self.home
+                / ".gemini/antigravity-cli/brain"
+                / uid
+                / ".system_generated/logs"
+            )
+            folder.mkdir(parents=True)
+            log = folder / name
+            args = {"questions": json.dumps(questions) if encoded else questions}
+            call = {"name": "ask_question", "args": args}
+            request = {"type": "PLANNER_RESPONSE", "tool_calls": [call]}
+
+            (pending,) = extend(
+                uid,
+                log,
+                request,
+                {**reply, "source": "USER_EXPLICIT"},
+                {**reply, "content": header + "A1: other"},
+            )
+            self.assertEqual(pending["kind"], "questions")
+            self.assertTrue(pending["pending"])
+            self.assertEqual(pending["questions"][0]["options"][1]["label"], "Red")
+            (answered,) = extend(uid, log, reply)
+            self.assertFalse(answered["pending"])
+            self.assertEqual(
+                [q["answers"] for q in answered["questions"]],
+                [["Red"], ["お知らせ\n一覧"]],
+            )
+            _, left, right = extend(
+                uid, log, {**request, "tool_calls": [call, call]}, reply
+            )
+            self.assertTrue(left["pending"])
+            self.assertTrue(right["pending"])
+
     def test_large_activity_groups_page_without_discarding_prose_or_tool_output(self):
         log = self.rollout(str(uuid4()), "Read the files")
 

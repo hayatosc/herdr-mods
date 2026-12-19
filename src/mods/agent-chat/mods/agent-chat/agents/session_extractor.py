@@ -359,6 +359,7 @@ CHECKPOINT_VERSION = {
     "codex": 9,
     "grok": 6,
     "copilot": 7,
+    "antigravity": 4,
 }.get(AGENT, 3)
 CWD = normpath(REQ["cwd"]) if REQ.get("cwd") else ""
 PID = REQ.get("pid")
@@ -2860,6 +2861,26 @@ def opencode_activity(block):
     return {"kind": "activity", "item": item}
 
 
+def antigravity_answers(event, count):
+    if event.get("source") != "MODEL" or event.get("status") != "DONE" or not count:
+        return None
+    lines = as_text(event.get("content")).splitlines()
+    header = ("Created At: ", "Completed At: ", "Duration: ")
+    if len(lines) < len(header) + count or not all(
+        lines[index].startswith(prefix) for index, prefix in enumerate(header)
+    ):
+        return None
+    answers = []
+    for line in lines[len(header) :]:
+        if line.startswith(f"A{len(answers) + 1}: "):
+            answers.append(line.partition(": ")[2])
+        elif not answers or re.match(r"^A\d+: ", line):
+            return None
+        else:
+            answers[-1] += "\n" + line
+    return answers if len(answers) == count else None
+
+
 def _agy_step(o, state, model, context):
     t = o.get("type")
     if t == "USER_INPUT" and o.get("source") == "USER_EXPLICIT":
@@ -2890,26 +2911,26 @@ def _agy_step(o, state, model, context):
         cur = state.ensure_cur(model, o.get("created_at"))
         th = (o.get("thinking") or "").strip()
         if th:
-            cur["raw_blocks"].append(
-                {
-                    "kind": "activity",
-                    "item": {
-                        "kind": "thinking",
-                        "title": "Thought",
-                        "detail": th[:1200],
-                    },
-                }
-            )
+            cur["raw_blocks"].append(thought(th))
         state.agy_calls.clear()
-        for tc in o.get("tool_calls") or []:
-            if isinstance(tc, dict):
-                name = tc.get("name") or "tool"
-                item = tool_activity(name, tc.get("args"))
-                cur["raw_blocks"].append({"kind": "activity", "item": item})
-                state.agy_calls.setdefault(str(name).upper(), []).append(item)
+        for tc in object_rows(o.get("tool_calls")):
+            name = tc.get("name") or "tool"
+            item = tool_activity(name, tc.get("args"))
+            cur["raw_blocks"].append(activity(item))
+            state.agy_calls.setdefault(str(name).upper(), []).append(item)
         cnt = (o.get("content") or "").strip()
         if cnt:
-            cur["raw_blocks"].append({"kind": "markdown", "text": cnt})
+            cur["raw_blocks"].append(markdown(cnt))
+    elif (
+        t == "GENERIC"
+        and set(state.agy_calls) == {"ASK_QUESTION"}
+        and len(state.agy_calls["ASK_QUESTION"]) == 1
+    ):
+        item = state.agy_calls["ASK_QUESTION"][0]
+        answers = antigravity_answers(o, len(item.get("questions") or []))
+        if answers:
+            state.agy_calls.clear()
+            attach_result(item, "", "completed", answers)
     elif t in state.agy_calls and len(state.agy_calls[t]) == 1:
         # A transcript step has a type but may omit its call ID.
         # Repeated same-name calls in a parallel batch are ambiguous.
@@ -2927,27 +2948,23 @@ def _agy_step(o, state, model, context):
 
 
 def _agy_prefer_full(p):
-    if os.path.basename(p) == "transcript.jsonl":
-        full = os.path.join(os.path.dirname(p), "transcript_full.jsonl")
-        try:
-            if os.path.isfile(full) and (
-                os.path.getsize(full) > 0 or os.path.getsize(p) == 0
-            ):
+    if basename(p) == "transcript.jsonl":
+        full = join(dirname(p), "transcript_full.jsonl")
+        with suppress(OSError):
+            if isfile(full) and (os.path.getsize(full) > 0 or os.path.getsize(p) == 0):
                 return full
-        except OSError:
-            pass
     return p
 
 
 def run_antigravity():
-    base = os.path.join(profile_home(), ".gemini", "antigravity-cli", "brain")
+    base = join(profile_home(), ".gemini", "antigravity-cli", "brain")
     target_uuid = SEL_ID
     if not target_uuid and PID:
         fd_dir = f"/proc/{PID}/fd"
         if os.path.isdir(fd_dir):
             for name in os.listdir(fd_dir):
                 try:
-                    lnk = os.readlink(os.path.join(fd_dir, name))
+                    lnk = os.readlink(join(fd_dir, name))
                 except Exception:
                     continue
                 m = re.search(
@@ -2958,7 +2975,7 @@ def run_antigravity():
                     break
     path = None
     cands = None
-    if target_uuid and not RESET_AT and PREV_PATH and os.path.isfile(PREV_PATH):
+    if target_uuid and not RESET_AT and PREV_PATH and isfile(PREV_PATH):
         parts = PREV_PATH.split(os.sep)
         if len(parts) >= 4 and parts[-4] == target_uuid:
             path = _agy_prefer_full(PREV_PATH)
@@ -2966,25 +2983,21 @@ def run_antigravity():
         import glob
 
         by_uid = {}
-        for p in glob.glob(
-            os.path.join(base, "*/.system_generated/logs/transcript.jsonl")
-        ):
+        for p in glob.glob(join(base, "*/.system_generated/logs/transcript.jsonl")):
             by_uid[p.split(os.sep)[-4]] = _agy_prefer_full(p)
         for p in glob.glob(
-            os.path.join(base, "*/.system_generated/logs/transcript_full.jsonl")
+            join(base, "*/.system_generated/logs/transcript_full.jsonl")
         ):
             by_uid.setdefault(p.split(os.sep)[-4], p)
         all_paths = paths_after_reset(
             list(by_uid.values()),
             lambda p: p.split(os.sep)[-4],
         )
-        all_paths.sort(key=os.path.getmtime, reverse=True)
+        all_paths.sort(key=getmtime, reverse=True)
         cands = []
         for p in all_paths[:8]:
             uid = p.split(os.sep)[-4]
-            cands.append(
-                {"id": uid, "title": uid[:8], "updated": int(os.path.getmtime(p))}
-            )
+            cands.append({"id": uid, "title": uid[:8], "updated": int(getmtime(p))})
         if target_uuid:
             path = next(
                 (p for p in all_paths if p.split(os.sep)[-4] == target_uuid), None
@@ -3005,91 +3018,21 @@ def run_antigravity():
                 require_match=bool(PID or CWD),
             )
     if not path or not os.path.exists(path):
-        return {"ok": False, "noSession": True, "error": "no antigravity transcript"}
+        return no_session("no antigravity transcript")
     st = os.stat(path)
     if not target_uuid and is_fresh_stale(st.st_mtime, path):
-        return {"ok": False, "noSession": True, "error": "stale antigravity transcript"}
+        return no_session("stale antigravity transcript")
 
     sid = path.split(os.sep)[-4]
-    rev = f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
-    sdir = os.path.dirname(path)
-    if PREV_REV == rev:
-        return {
-            "ok": True,
-            "unchanged": True,
-            "rev": rev,
-            "sessionId": sid,
-            "sessionPath": path,
-            "sessionDir": sdir,
-        }
     if cands is None:
         cands = [{"id": sid, "title": sid[:8], "updated": int(st.st_mtime)}]
 
-    prev_ckpt, cpath = _load_ckpt("antigravity", path, st)
-    if prev_ckpt:
-        state = TurnState(prev_ckpt)
-        model, context = prev_ckpt.get("model"), prev_ckpt.get("context")
-        offset = prev_ckpt["offset"]
-    else:
-        state = TurnState()
-        model = context = None
-        offset = 0
-    lines, new_offset, tail_hex = _read_complete_lines(path, offset)
-    for line in lines:
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(o, dict):
-            model, context = _agy_step(o, state, model, context)
-    snap_state = (
-        state.snapshot_for_ckpt(freeze=True)
-        if (
-            not OUTPUT_PAGE
-            and not REQ.get("searchHistory")
-            and new_offset < st.st_size
-            and offset == 0
-        )
-        else None
-    )
-    if snap_state is not None:
-        with open(path, "rb") as f:
-            f.seek(new_offset)
-            try:
-                o = json.loads(f.read().decode("utf-8", "replace"))
-                if isinstance(o, dict):
-                    model, context = _agy_step(o, state, model, context)
-            except Exception:
-                pass
-    ckpt_meta = (
-        {"offset": new_offset, "tailHex": tail_hex, "model": model, "context": context}
-        if cpath
-        else None
-    )
-    page = _finish_page_and_ckpt(
-        state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state
-    )
-    title = (
-        state.first_user["text"][:48]
-        if state.first_user and state.first_user.get("text")
-        else sid[:8]
-    )
-    res = {
-        "ok": True,
-        "unchanged": False,
-        "agent": "antigravity",
-        "sessionId": sid,
-        "sessionPath": path,
-        "sessionDir": sdir,
-        "title": title,
-        "model": model,
-        "context": context,
-        "rev": rev,
-        **page,
-    }
-    if not page.get("delta"):
-        res["candidates"] = cands
-    return res
+    def read(events, state, saved, model, context):
+        for event in events:
+            model, context = _agy_step(event, state, model, context)
+        return model, context, state.title(sid[:8]), {}
+
+    return jsonl_history(sid, path, st, read, cands)
 
 
 def append_prose(cur, block, *, api_error=False):
