@@ -1,6 +1,10 @@
 // The uncommitted changes of the focused pane's repository with a commit box. A file opens
 // in the review mod. Started from Herdr's shipped `changes` mod.
-import { paneFolder } from "../../../../shared/pane.ts";
+import { paneFolder, panelLocation, PANE_FOLDERS } from "../../../../shared/pane.ts";
+import { EditorFocus } from "../../../../shared/editor-focus.ts";
+import { gitRoot } from "../../../../shared/git-root.ts";
+import { gitPage } from "../../../../shared/git-page.ts";
+import { pathLabel } from "../../../../shared/paths.ts";
 import { changes } from "./status.ts";
 import type { FileChange } from "./status.ts";
 import type { Context } from "gpui-kit";
@@ -9,31 +13,36 @@ import { repoStatus, palette } from "../../../../shared/repository.ts";
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { checking, spaces, panes, focused, exec, watchFolder, window, props, run, shared, setShared } from "herdr";
+import { checking, spaces, panes, focused, exec, watchFolder, window, props, run, shared, setShared, nextCommand } from "herdr";
 import { HEIGHT, RADIUS, TEXT, changeColor } from "../../../../shared/look.ts";
 
-// The review mod owns these keys (review main.js): the folder each review pane shows, by pane
-// id ({ [pane]: { cwd, on } }), and a request for a pane to open a file.
-const PANE_FOLDERS = "pane.folders";
 const OPEN_KEY = "review.open";
 
 function location() {
-  const space = spaces().find((s) => s.active),
-    f = focused();
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  const shown = pane?.mod ? paneFolder(shared(PANE_FOLDERS), pane.pane) : null;
-  if (shown?.cwd) return { cwd: shown.cwd, on: shown.on ?? null };
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? (f.terminal.split("/")[0] ?? null) : null) : (space?.machine ?? null);
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  return panelLocation({ spaces, panes, focused, shared });
 }
 const key = () => JSON.stringify(location());
-// Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
-// the folder watch would see it, and every refresh would start the next one.
+// An index refresh or fsmonitor cookie would trigger another folder watch.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
+type Draft = { message: string; range: { start: number; end: number } };
+
+function insertPending(saved: Draft | undefined, typed: Draft): Draft {
+  if (!saved) return typed;
+  // A selection that was hidden during Git discovery must not be overwritten.
+  const at = saved.range.end;
+  return {
+    message: saved.message.slice(0, at) + typed.message + saved.message.slice(at),
+    range: { start: at + typed.range.start, end: at + typed.range.end },
+  };
+}
+
 export default class Changes extends View {
+  editorFocus = new EditorFocus();
   files: FileChange[] = [];
   message = "";
+  drafts = new Map<string, Draft>();
+  pendingDrafts = new Map<string, Draft>();
   seq = 0;
   declare handle: ReturnType<Context["focus_handle"]>;
   declare input: ReturnType<typeof InputState.new>;
@@ -60,15 +69,28 @@ export default class Changes extends View {
     this.input.on("submit", (_e, cx) => this.commit(cx));
     this.input.on("focus", (_e, cx) => {
       this.typing = true;
+      this.editorFocus.focus("changes-plus", key(), "message");
       cx.notify();
     });
     this.input.on("blur", (_e, cx) => {
       this.typing = false;
+      this.editorFocus.blur("message");
       cx.notify();
     });
     if (checking()) return;
+    cx.spawn(async () => {
+      for (;;) {
+        const name = await nextCommand();
+        if (this.editorFocus.accepts("changes-plus", name, key()) && window()?.active !== false) this.input.focus();
+      }
+    });
     this.refresh(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
+  }
+
+  async close() {
+    this.context?.watch?.pending?.cancel();
+    this.editorFocus.close();
   }
 
   refreshIfDue(cx: Context): void {
@@ -109,21 +131,44 @@ export default class Changes extends View {
     return this.context === context && key() === context.key;
   }
 
+  switchRepository(root: string | null, on: Machine) {
+    const location = this.context?.key;
+    const live = this.message ? { message: this.message, range: this.input.selected_range() } : undefined;
+    if (this.root) {
+      const repo = JSON.stringify([this.on, this.root]);
+      if (live) this.drafts.set(repo, live);
+      else this.drafts.delete(repo);
+    } else if (location && live) {
+      this.pendingDrafts.set(location, insertPending(this.pendingDrafts.get(location), live));
+    }
+    let draft = root ? this.drafts.get(JSON.stringify([on, root])) : undefined;
+    if (root && location) {
+      const pending = this.pendingDrafts.get(location);
+      if (pending) draft = insertPending(draft, pending);
+      this.pendingDrafts.delete(location);
+    }
+    this.root = root;
+    this.on = on;
+    this.files = [];
+    this.picked = null;
+    if (draft !== live) {
+      this.message = draft?.message ?? "";
+      this.input.set_value(this.message);
+      if (draft) this.input.set_selected_range(draft.range);
+    }
+    this.error = null;
+    this.note = null;
+    this.limited = false;
+  }
+
   refresh(cx: Context, force = false): void {
     const { cwd, on } = location(),
       next = key();
     const visiting = next !== this.context?.key;
     if (visiting) {
       this.context?.watch?.pending?.cancel();
+      this.switchRepository(null, on);
       this.context = { key: next, on, dirtyAt: 0, pollAt: 0, watchAt: 0, catchUp: false };
-      this.root = null;
-      this.files = [];
-      this.picked = null;
-      this.message = "";
-      this.input.set_value("");
-      this.error = null;
-      this.note = null;
-      this.limited = false;
       this.loading = false;
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
@@ -149,16 +194,19 @@ export default class Changes extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        const root = await gitRoot(exec, cwd, on);
         if (!this.current(context)) return;
-        if (top.code !== 0) {
-          this.root = null;
-          this.files = [];
+        if (root !== this.root) {
+          context.watch?.pending?.cancel();
+          context.watch = null;
+          this.switchRepository(root, on);
+          cx.notify();
+        }
+        if (!root) {
           this.error = "Not a git repository";
           return;
         }
-        const root = top.stdout.trim(),
-          git = (args: string[]) => exec("git", [...READ, ...args], { cwd: root, on });
+        const git = (args: string[]) => exec("git", gitPage([...READ, ...args], on), { cwd: root, on });
         this.watch(root, context, cx);
         const scan = await repoStatus(root, on, request, cx, () => this.context === context);
         if (!scan || !this.current(context)) return;
@@ -172,21 +220,10 @@ export default class Changes extends View {
         if (!status) throw new Error("Git status unavailable");
         if (status.code !== 0) throw new Error(status.stderr);
         if (request.urgent && request.after > started) context.catchUp = true;
-        const entries = status.stdout.split("\0").filter(Boolean),
-          shown = entries.slice(0, 1000);
-        const tracked = shown.some((entry) => !entry.startsWith("??"));
-        const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
-        const results = !tracked
-          ? []
-          : hasHead
-            ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])]
-            : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
-        const files = changes(shown, results);
+        const { files, limited } = await changes(status.stdout, git, () => cx.sleep(1));
         if (!this.current(context)) return;
-        this.root = root;
-        this.on = on;
         this.files = files;
-        this.limited = entries.length > 1000;
+        this.limited = limited;
         this.error = null;
       } catch (e) {
         if (this.current(context)) this.error = String(e);
@@ -199,21 +236,24 @@ export default class Changes extends View {
 
   /** Shows the file in this space's review pane of the repository, or in a new Review tab. */
   review(path: string, cx: Context): void {
-    if (!this.root) return;
+    if (!this.root || this.context?.key !== key() || !this.files.some((f) => f.path === path)) return;
     const root = this.root,
       on = this.on ?? null;
     const folders = shared(PANE_FOLDERS) ?? {};
     const space = spaces().find((s) => s.active);
     const inSpace = new Set(space?.tabs.map((t) => t.id) ?? []);
-    const pane = panes().find((p) => {
+    const reviews = panes().filter((p) => {
       const folder = paneFolder(folders, p.pane);
       return p.mod === "review" && inSpace.has(p.tab) && folder?.cwd === root && folder.on === on;
     });
+    const current = focused();
+    const visible = reviews.filter((p) => p.tab === current?.tab);
+    const pane = visible.find((p) => p.pane === current?.pane) ?? visible[0] ?? reviews[0];
     this.picked = path;
     this.note = null;
     if (pane) {
       setShared(OPEN_KEY, { id: `${Date.now()}:${++this.seq}`, pane: pane.pane, root, on, path });
-      run("tab.select", { id: pane.tab });
+      if (pane.tab !== current?.tab) run("tab.select", { id: pane.tab });
       run("pane.focus", { pane: pane.pane });
     } else {
       run("tab.new", { name: "Review", mod: "review", props: { folder: root, machine: on, file: path } });
@@ -221,9 +261,14 @@ export default class Changes extends View {
     cx.notify();
   }
 
+  canCommit() {
+    return Boolean(this.message.trim() && this.root && this.files.length && !this.busy && !this.loading && !this.error);
+  }
+
   commit(cx: Context): void {
-    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
-    const root = this.root,
+    if (!this.canCommit() || !this.root || this.context?.key !== key()) return;
+    const { cwd } = location(),
+      root = this.root,
       on = this.on,
       context = this.context,
       message = this.message.trim();
@@ -231,6 +276,7 @@ export default class Changes extends View {
     this.note = null;
     cx.spawn(async (cx) => {
       try {
+        if (!cwd || (await gitRoot(exec, cwd, on)) !== root || !this.current(context)) return;
         for (const args of [
           ["add", "-A"],
           ["commit", "-m", message],
@@ -238,7 +284,9 @@ export default class Changes extends View {
           const r = await exec("git", args, { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         }
-        if (this.current(context)) {
+        const repo = JSON.stringify([on, root]);
+        if (this.drafts.get(repo)?.message.trim() === message) this.drafts.delete(repo);
+        if (this.current(context) && this.message.trim() === message) {
           this.message = "";
           this.input.set_value("");
         }
@@ -276,9 +324,9 @@ export default class Changes extends View {
               .min_w(0)
               .text_color(t.dim)
               .truncate()
-              .child(parts.length ? parts.join("/") + "/" : ""),
+              .child(parts.length ? pathLabel(parts.join("/")) + "/" : ""),
           )
-          .child(div().flex_shrink_0().max_w(220).truncate().child(name)),
+          .child(div().flex_shrink_0().max_w(220).truncate().child(pathLabel(name))),
       )
       .when(f.add > 0, (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${f.add}`)))
       .when(f.del > 0, (e) => e.child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${f.del}`)));
@@ -290,9 +338,9 @@ export default class Changes extends View {
     const t = palette(),
       add = this.files.reduce((n, f) => n + f.add, 0),
       del = this.files.reduce((n, f) => n + f.del, 0);
-    const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
+    const enabled = this.canCommit();
     const bare = props()?.bare === true;
-    const count = this.files.length === 1 ? "1 file" : `${this.files.length} files`;
+    const count = this.limited ? `${this.files.length} shown` : this.files.length === 1 ? "1 file" : `${this.files.length} files`;
     return v_flex()
       .id("changes")
       .size_full()
@@ -341,7 +389,9 @@ export default class Changes extends View {
                       ? "Loading changes…"
                       : this.root
                         ? "No uncommitted changes"
-                        : "Open a terminal in a Git repository to see its changes"),
+                        : location().pendingReview
+                          ? "Click inside a Review pane to see its changes"
+                          : "Open a terminal in a Git repository to see its changes"),
                 ),
             ),
           )
@@ -369,16 +419,16 @@ export default class Changes extends View {
           ),
       )
       .when(this.limited, (el) =>
-        el.child(div().px(14).py(4).text_size(TEXT.meta).text_color(t.dim).child("Showing the first 1,000 changed files")),
+        el.child(div().px(14).py(4).text_size(TEXT.meta).text_color(t.dim).child("Totals cover only the files shown")),
       )
-      .when(Boolean(this.note), (e) =>
+      .when(Boolean(this.note || (this.files.length && this.error)), (e) =>
         e.child(
           div()
             .px(14)
             .pb(8)
             .text_size(TEXT.meta)
             .text_color(t.ansi1)
-            .child(this.note ?? ""),
+            .child(this.note ?? this.error ?? ""),
         ),
       )
       .child(
@@ -417,7 +467,7 @@ export default class Changes extends View {
               .text_color(enabled ? t.solid_foreground : t.dim)
               .when(enabled, (e) => e.cursor_pointer().hover((s) => s.opacity(0.9)))
               .on_click((_e, cx) => this.commit(cx))
-              .child(this.busy ? "Committing…" : "Commit"),
+              .child(this.busy ? "Committing…" : this.limited ? "Commit all" : "Commit"),
           ),
       );
   }

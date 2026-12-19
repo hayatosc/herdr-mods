@@ -1,6 +1,7 @@
 import type { Context, Task } from "gpui-kit";
 import type { ExecResult } from "herdr";
 import { exec, window, theme, type watchFolder } from "herdr";
+import { gitPage } from "./git-page.ts";
 // The panels share data in one VM, but their host tasks belong to separate copies.
 export type Machine = string | null;
 type Scan = { task?: Task; started?: number; pollAt?: number; watchAt?: number; status?: ExecResult; error?: unknown };
@@ -52,16 +53,19 @@ export async function repoStatus(
         try {
           next.status = await exec(
             "git",
-            [
-              "--no-optional-locks",
-              "-c",
-              "core.fsmonitor=false",
-              "status",
-              "--porcelain=v1",
-              "-z",
-              "--no-renames",
-              "--untracked-files=all",
-            ],
+            gitPage(
+              [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+              ],
+              on,
+            ),
             { cwd: root, on },
           );
         } catch (error) {
@@ -88,31 +92,31 @@ export async function repoStatus(
   return null;
 }
 
+function requireColors<K extends string>(colors: Record<string, string>, names: K[]): asserts colors is Record<K, `#${string}`> {
+  for (const name of names) if (!colors[name]?.startsWith("#")) throw new Error(`Missing theme color: ${name}`);
+}
+
 export function palette() {
-  const t = theme();
-  function color(name: string): `#${string}` {
-    const value = t[name];
-    if (!value?.startsWith("#")) throw new Error(`Missing theme color: ${name}`);
-    return `#${value.slice(1)}`;
-  }
-  return {
-    foreground: color("foreground"),
-    background: color("background"),
-    border: color("border"),
-    dim: color("dim"),
-    raised: color("raised"),
-    selected: color("selected"),
-    hover: color("hover"),
-    accent: color("accent"),
-    solid: color("solid"),
-    solid_foreground: color("solid_foreground"),
-    ansi1: color("ansi1"),
-    ansi2: color("ansi2"),
-    ansi3: color("ansi3"),
-    ansi5: color("ansi5"),
-    ansi6: color("ansi6"),
-    canvas: color("canvas"),
-    muted: color("muted"),
-    ansi4: color("ansi4"),
-  };
+  const colors = theme();
+  requireColors(colors, [
+    "foreground",
+    "background",
+    "border",
+    "dim",
+    "raised",
+    "selected",
+    "hover",
+    "accent",
+    "solid",
+    "solid_foreground",
+    "ansi1",
+    "ansi2",
+    "ansi3",
+    "ansi4",
+    "ansi5",
+    "ansi6",
+    "canvas",
+    "muted",
+  ]);
+  return colors;
 }

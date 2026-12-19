@@ -1,25 +1,56 @@
-type Stat = { add: number; del: number; binary?: boolean };
-export type FileChange = Stat & { path: string; fresh: boolean; status: "A" | "D" | "M" | "U" };
+import { diffPages, parseNumstat } from "../../../../shared/git-diff.ts";
+import { changeStatus, worktreeEntries } from "../../../../shared/git-status.ts";
 
-// NUL-terminated porcelain and numstat, both with --no-renames. Paths can contain tabs.
-export function changes(entries: string[], results: { code: number; stdout: string; stderr: string }[]): FileChange[] {
-  const stats = new Map<string, Stat>();
-  for (const result of results) {
-    if (result.code !== 0) throw new Error(result.stderr);
-    for (const entry of result.stdout.split("\0")) {
-      const [a, d, ...parts] = entry.split("\t");
-      if (!parts.length) continue;
-      const path = parts.join("\t"),
-        old = stats.get(path) ?? { add: 0, del: 0 };
-      stats.set(path, { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" });
-    }
+type Git = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
+export type FileChange = {
+  add: number;
+  del: number;
+  path: string;
+  status: ReturnType<typeof changeStatus>;
+  fresh: boolean;
+  binary?: boolean;
+};
+
+// Git for Windows supplies the shell for Git aliases. Intent-to-add makes untracked
+// files visible to numstat without staging any content in the user's index.
+export const worktreeStats = [
+  "-c",
+  `alias.herdr-numstat=!set -e
+d=$(mktemp -d)
+trap 'rm -f "$d/index" "$d/index.lock"; rmdir "$d"' EXIT
+idx=$(git rev-parse --git-path index)
+if [ -f "$idx" ]; then cp "$idx" "$d/index"; fi
+export GIT_INDEX_FILE="$d/index"
+git -c core.hooksPath=/dev/null -c core.fsmonitor=false add -N -A
+base=$(git rev-parse --verify -q HEAD || git hash-object -t tree --stdin </dev/null)
+git diff "$base" --no-renames --numstat -z`,
+  "herdr-numstat",
+];
+
+export async function changes(output: string, git: Git, pause: () => Promise<unknown>) {
+  const { rows, limited, untracked } = worktreeEntries(output, 1000);
+  const files = new Map<string, FileChange>();
+  for (const [path, xy] of rows) files.set(path, { path, status: changeStatus(xy), fresh: xy === "??", add: 0, del: 0 });
+  if (files.size) {
+    const args =
+      untracked || (await git(["rev-parse", "--verify", "HEAD"])).code !== 0
+        ? worktreeStats
+        : ["diff", "HEAD", "--numstat", "-z", "--no-renames"];
+    await diffPages(
+      "--numstat",
+      async (from) => {
+        const result = await git([...args, ...(from ? ["--skip-to=" + from] : []), "--"]);
+        if (result.code !== 0) throw new Error(result.stderr);
+        return result.stdout;
+      },
+      (chunk) => {
+        for (const [path, stats] of Object.entries(parseNumstat(chunk))) {
+          const file = files.get(path);
+          if (file) Object.assign(file, stats);
+        }
+      },
+      pause,
+    );
   }
-  return entries.map((entry) => {
-    const xy = entry.slice(0, 2),
-      path = entry.slice(3),
-      fresh = xy === "??";
-    const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
-    const status = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
-    return { path, status, fresh, ...(stats.get(path) ?? { add: 0, del: 0 }) };
-  });
+  return { files: [...files.values()], limited };
 }

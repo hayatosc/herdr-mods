@@ -27,9 +27,12 @@ uncommitted file (status letter, folder, name, `+`/`−` counts, at most
 - **Folder.** The focused pane's repository. For a mod pane, the folder it
   publishes under the shared key `pane.folders` (`{ [pane]: { cwd, on } }`;
   a review pane publishes its repository), else the space's folder.
+  For Review the panel waits for its repository before showing changes
+  or enabling Commit.
 - **Clicking a file.** A review pane in the active space that shows this
   repository (by `pane.folders`) gets the shared request `review.open`
-  (`{ id, pane, root, on, path }`), and its tab and pane are selected. With
+  (`{ id, pane, root, on, path }`). A focused Review takes priority, followed
+  by a Review in the current tab, then one in another tab of the space. With
   none, `tab.new` opens a Review tab with `props: { folder, machine, file }`.
   The review shows the file in Changes when its scope lists it, else in All
   files.
@@ -46,8 +49,8 @@ view and with the folder lookup and the click handoff above.
 ## Watch out
 
 - Herdr updates to the shipped `changes` mod are not merged in.
-- A review pane that has not yet worked out its pane id has not published a
-  folder, so a click opens a new Review tab.
+- When several Review panes share a tab, click inside one to give it
+  keyboard focus and identify its repository.
 
 ## Done when
 

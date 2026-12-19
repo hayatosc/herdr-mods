@@ -5,19 +5,18 @@ type GitColors<T> = { ansi1: T; ansi2: T; ansi4: T };
 // accent is focus and the primary action.
 // Everything else is foreground, muted or dim.
 
-/** Type sizes: metadata; controls and toolbars; body text and list items; a conversation read at length; titles. */
 export const TEXT = { meta: 11, ui: 12, body: 13, read: 14, title: 15 };
 
-/** Corner radii: badges; rows, buttons and fields; cards, popovers and the composer. */
 export const RADIUS = { badge: 4, control: 6, card: 10 };
 
-/** Heights: a list row, a panel header, a toolbar of segmented controls. */
 export const HEIGHT = { row: 28, bar: 32, toolbar: 36 };
+export const SCROLLBAR_HEIGHT = 16;
 
-/** The colour of a Git change letter: A added, D deleted, U conflicted, anything else modified. */
+// GPUI rounds every virtual item to a whole window pixel before adding its height to the scroll offset.
+export function virtualHeight(height: number, zoom: number) {
+  return Math.round(height * zoom) / zoom;
+}
+
 export function changeColor<T extends string>(t: GitColors<T>, letter: string): T {
-  const key = letter === "A" ? "ansi2" : letter === "D" || letter === "U" ? "ansi1" : "ansi4";
-  const color = t[key];
-  if (!color) throw new Error(`Missing theme color: ${key}`);
-  return color;
+  return letter === "A" ? t.ansi2 : letter === "D" || letter === "U" ? t.ansi1 : t.ansi4;
 }
