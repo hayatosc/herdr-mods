@@ -7,6 +7,10 @@ import { withOptimisticPrompts, promptsForSession } from "../chat/prompt-receipt
 import { terminalView } from "../chat/transcript-state.ts";
 import { sessionTelemetry } from "../screen/model-picker.ts";
 import { ViewTrust } from "./screen.ts";
+import { backgroundPreview } from "./transcript-cache.ts";
+import type { PastedImage } from "../chat/clipboard-images.ts";
+
+const PAGE_SIZE = 40;
 
 /**
  * Everything the chat knows about one conversation: a terminal address
@@ -19,19 +23,25 @@ export class Conversation {
   address: string;
   identity: string | null;
   agentKey: string | null;
-  alive: boolean;
-  epoch: number;
-  entry: Entry | null;
-  screen: Screen | null;
-  session: Session | null;
-  lookup: Lookup | null;
-  sessionError: string | null;
-  receipts: Receipt[];
-  reset: Reset | null;
-  turnLimit: number;
-  lastResolvedSession: string | null;
-  watch: { paths: string[] | null; sig: unknown };
-  stateDir: string | null;
+  alive = true;
+  epoch = 0;
+  entry: Entry | null = null;
+  screen: Screen | null = null;
+  session: Session | null = null;
+  lookup: Lookup | null = null;
+  sessionError: string | null = null;
+  receipts: Receipt[] = [];
+  reset: Reset | null = null;
+  freshAt: number | null = null;
+  freshDraftId: string | null = null;
+  piBeforeChat: string[] | null = null;
+  copilotStatusLine = false;
+  turnLimit = PAGE_SIZE;
+  lastResolvedSession: string | null = null;
+  sessionCheck: { screenRead: boolean } | null = null;
+  openCodePrompt: string | null = null;
+  watch: { paths: string[] | null; sig: unknown } = { paths: null, sig: null };
+  stateDir: string | null = null;
   lane: {
     running: boolean;
     issued: number;
@@ -43,50 +53,31 @@ export class Conversation {
     watching?: boolean;
     immediate?: boolean;
     noFeed?: boolean;
+  } = { running: false, issued: 0, applied: 0, again: false, force: false };
+  screenRead: { busy: boolean; at: number; view: string | null; key: string | null; stitched: boolean } = {
+    busy: false,
+    at: 0,
+    view: null,
+    key: null,
+    stitched: false,
   };
-  screenRead: { busy: boolean; at: number; view: string | null; key: string | null };
-  prefetchedSeq: number | null;
-  viewTrust: ViewTrust;
-  sending: boolean;
-  attaching: { paths: Set<string>; available: () => boolean } | null;
-  error: string | null;
-  readingPosition: Position | null;
-  seenEpoch: string | null;
-  markingSeen: boolean;
-  loadingOlder: boolean;
-  sendingAnswer: string | null;
+  prefetchedSeq: number | null = null;
+  viewTrust = new ViewTrust();
+  sending: { start: number; delayed: boolean } | null = null;
+  attaching: { paths: Set<string>; available: () => boolean; pastes: Promise<{ image: PastedImage } | { error: string }>[] } | null = null;
+  error: string | null = null;
+  readingPosition: Position | null = null;
+  seenEpoch: string | null = null;
+  markingSeen = false;
+  loadingOlder = false;
+  sendingAnswer: string | null = null;
+
   constructor(target: Target) {
     this.address = target.address;
     this.identity = harnessIdentity(target);
     this.agentKey = agentKeyOf(target);
-    this.alive = true;
-    this.epoch = 0;
-    this.entry = null;
-    this.screen = null;
-    this.session = null;
-    this.lookup = null;
-    this.sessionError = null;
-    this.receipts = [];
-    this.reset = null;
-    this.turnLimit = 40;
-    this.lastResolvedSession = null;
-    this.watch = { paths: null, sig: null };
-    this.stateDir = null;
-    this.lane = { running: false, issued: 0, applied: 0, again: false, force: false };
-    this.screenRead = { busy: false, at: 0, view: null, key: null };
-    this.prefetchedSeq = null;
-    this.viewTrust = new ViewTrust();
-    this.sending = false;
-    this.attaching = null;
-    this.error = null;
-    this.readingPosition = null;
-    this.seenEpoch = null;
-    this.markingSeen = false;
-    this.loadingOlder = false;
-    this.sendingAnswer = null;
   }
 
-  /** True while `token` (from capture()) still names this conversation's current state. */
   owns(token: { conv: Conversation; epoch: number } | null) {
     return this.alive && token?.conv === this && token.epoch === this.epoch;
   }
@@ -95,30 +86,85 @@ export class Conversation {
     return { conv: this, epoch: this.epoch };
   }
 
+  checkResumedScreen(view: string | null) {
+    this.openCodePrompt = null;
+    if (!this.agentKey || !(this.session?.id || this.lastResolvedSession || this.reset || this.screen?.parsed.meta.fresh)) return;
+    if (view && view === this.screen?.controlScreen && !this.sessionCheck && !this.screen.parsed.meta.openCodeEnd) return;
+    this.sessionCheck = { screenRead: false };
+  }
+
+  get redrawing() {
+    return Boolean(this.agentKey && this.screen?.controlScreen === "");
+  }
+
   get sessionId() {
     return this.entry?.sessionId ?? null;
   }
 
-  /** Starts over inside the same process after the harness cleared its conversation. */
+  get startedHere() {
+    if (this.receipts.length) return true;
+    if (this.freshAt === null || !this.session || this.session.hasEarlier || this.lookup?.piResumed) return false;
+    // Claude can create the new log before its first prompt has a timestamp.
+    if (
+      this.agentKey === "claude" &&
+      this.screen?.parsed.meta.fresh &&
+      !this.session.messages.length &&
+      this.lookup?.resetAt === this.freshAt
+    )
+      return true;
+    // A first prompt entered in the terminal has no chat receipt. Resuming an older log can show the same screen.
+    const first = this.session.messages.find((message) => message.role === "user")?.timestamp;
+    const time = typeof first === "number" ? first : Date.parse(first ?? "");
+    return time >= this.freshAt;
+  }
+
   clear(reset: Reset | null) {
     this.epoch++;
     this.reset = reset;
+    this.freshAt = reset?.at ?? null;
+    this.freshDraftId = null;
+    this.piBeforeChat = null;
     this.entry = null;
     this.screen = null;
     this.session = null;
     this.lookup = null;
     this.sessionError = null;
+    this.sessionCheck = null;
+    this.openCodePrompt = null;
     this.receipts = [];
-    this.turnLimit = 40;
+    this.turnLimit = PAGE_SIZE;
     this.watch = { paths: null, sig: null };
     this.readingPosition = null;
+    this.sending = null;
+    this.sendingAnswer = null;
+    this.error = null;
+    this.attaching = null;
+    this.loadingOlder = false;
+    this.prefetchedSeq = null;
+  }
+
+  expandHistory() {
+    this.loadingOlder = true;
+    this.turnLimit += PAGE_SIZE;
+  }
+
+  compactHistory() {
+    if (!this.session || this.session.restored || this.loadingOlder || this.sending || this.attaching) return;
+    const recent = backgroundPreview(this.session);
+    if (recent === this.session) return;
+    this.session = recent;
+    this.watch.sig = null;
+    this.lane.applied = ++this.lane.issued;
+    this.entry = composeEntry(this, null);
   }
 
   /** The harness began a new conversation: forget the shown one, and never pick its session again. */
-  startOver(turn: number, baseline: string[], sessionIds: (string | null | undefined)[] = []) {
+  startOver(turn: number, baseline: string[], draftId: string | null = null) {
     const clearedSessions = new Set(this.reset?.clearedSessions);
-    for (const id of [...sessionIds, this.entry?.sessionId, this.session?.id]) if (id) clearedSessions.add(id);
+    for (const id of [this.entry?.sessionId, this.session?.id, this.lastResolvedSession]) if (id) clearedSessions.add(id);
+    this.lastResolvedSession = null;
     this.clear({ at: Date.now(), turn, baseline, clearedSessions });
+    this.freshDraftId = draftId;
   }
 
   retire() {
@@ -126,16 +172,29 @@ export class Conversation {
   }
 }
 
+const MAX_CONVERSATIONS = 64;
+
 export class ConversationStore {
-  byAddress: Map<string, Conversation>;
+  byAddress = new Map<string, Conversation>();
   onCreate?: (conv: Conversation, target: Target) => void;
-  constructor() {
-    this.byAddress = new Map<string, Conversation>();
-  }
 
   get(address: string | null | undefined) {
     if (!address) return null;
     return this.byAddress.get(address) ?? null;
+  }
+
+  pruneClosed(terminals: { address: string }[], active: string | null) {
+    if (this.byAddress.size < MAX_CONVERSATIONS) return;
+    const live = new Set(terminals.map((t) => t.address));
+    for (const [address, conv] of this.byAddress) {
+      if (address === active || live.has(address)) continue;
+      conv.retire();
+      this.byAddress.delete(address);
+    }
+  }
+
+  canPrefetch(address: string) {
+    return this.byAddress.size < MAX_CONVERSATIONS || this.byAddress.has(address);
   }
 
   /** The conversation for this target, replacing one whose harness identity changed. */
@@ -150,7 +209,7 @@ export class ConversationStore {
     const conv = new Conversation(target);
     this.byAddress.set(target.address, conv);
     this.onCreate?.(conv, target);
-    if (this.byAddress.size > 64) {
+    if (this.byAddress.size > MAX_CONVERSATIONS) {
       const pair = this.byAddress.entries().next().value;
       if (!pair) throw new Error("Missing conversation");
       const [oldest, stale] = pair;
@@ -168,7 +227,6 @@ export class ConversationStore {
   }
 }
 
-/** Converts parsed PTY turns into the block shape session transcripts use. */
 function terminalMessagesToBlocks(parsed: Parsed["messages"]): Message[] {
   return (parsed ?? []).map((m) => {
     if (m.role === "user") return { id: m.id, role: "user", text: m.text, attachments: 0 };
@@ -187,6 +245,7 @@ export function mergeSessionMessages(previous: Session | null, result: Result, p
   if (result.delta !== true) return result.messages ?? [];
   if (!(
     previous &&
+    !previous.restored &&
     previous.id === result.sessionId &&
     previous.rev === prevRev &&
     Array.isArray(previous.messages) &&
@@ -237,7 +296,22 @@ export function composeEntry(conv: Conversation, target: Target | null, now = Da
     epoch: conv.epoch,
   };
 
-  // Codex keeps only the parent thread on disk while its side chat shows.
+  if (
+    (conv.sessionCheck && (screen?.error || conv.sessionError)) ||
+    (!conv.session && conv.agentKey === "codex" && conv.sessionError && !meta?.sideChat)
+  ) {
+    return {
+      ...base,
+      source: "terminal",
+      pendingHistory: true,
+      sessionId: null,
+      sessionTitle: null,
+      sessionMessages: [],
+      sessionError: conv.sessionError,
+      messages: [],
+    };
+  }
+
   if (meta?.sideChat) {
     return {
       ...base,
@@ -265,7 +339,7 @@ export function composeEntry(conv: Conversation, target: Target | null, now = Da
       historyRev: session.historyRev,
       sessionTitle: session.title,
       sessionMessages: session.messages,
-      messages: withOptimisticPrompts(session.messages, receipts, now, "session"),
+      messages: withOptimisticPrompts(session.messages, receipts, now, "session", meta?.piShell?.command),
       hasEarlier: session.hasEarlier,
       firstUser: session.firstUser,
       worktreeRoot: session.worktreeRoot,
@@ -295,7 +369,14 @@ export function composeEntry(conv: Conversation, target: Target | null, now = Da
     sessionId: null,
     sessionTitle: null,
     sessionMessages: [],
-    messages: withOptimisticPrompts(terminalMessagesToBlocks(fallback.messages), conv.receipts, now),
+    messages: withOptimisticPrompts(
+      terminalMessagesToBlocks(fallback.messages),
+      conv.receipts,
+      now,
+      "terminal",
+      meta?.piShell?.command,
+      screen?.turn,
+    ),
     candidates: [],
     sessionError: conv.sessionError,
     model: meta?.model || null,
@@ -304,27 +385,33 @@ export function composeEntry(conv: Conversation, target: Target | null, now = Da
   };
 }
 
-/**
- * Whether a screen change alters anything the chat draws for a session-backed conversation,
- * apart from the working line and the recent output (see `liveLineChanged`).
- */
 export function visibleControlsChanged(prev: Screen | null, next: Screen) {
   const pm = prev?.parsed?.meta,
     nm = next?.parsed?.meta;
   if (!pm || !nm) return pm !== nm;
   if (!prev || prev.status !== next.status || (prev.error ?? null) !== (next.error ?? null)) return true;
-  if (pm.sideChat !== nm.sideChat) return true;
-  if (pm.model !== nm.model || pm.activeModel !== nm.activeModel || pm.modelProvider !== nm.modelProvider || pm.context !== nm.context)
+  if (prev.parsed?.retryControls !== next.parsed?.retryControls || prev.parsed?.controlEpoch !== next.parsed?.controlEpoch) return true;
+  if (
+    pm.sideChat !== nm.sideChat ||
+    pm.claudeInterrupt !== nm.claudeInterrupt ||
+    pm.piShell?.command !== nm.piShell?.command ||
+    pm.piScrolled !== nm.piScrolled ||
+    pm.sessionSlot !== nm.sessionSlot
+  )
+    return true;
+  if (
+    pm.model !== nm.model ||
+    pm.activeModel !== nm.activeModel ||
+    pm.modelProvider !== nm.modelProvider ||
+    pm.modelClipped !== nm.modelClipped ||
+    pm.context !== nm.context
+  )
     return true;
   if (pm.approvalKind !== nm.approvalKind || pm.approvalContext !== nm.approvalContext) return true;
   if (JSON.stringify(pm.approvalLines ?? []) !== JSON.stringify(nm.approvalLines ?? [])) return true;
   return JSON.stringify(pm.picker ?? null) !== JSON.stringify(nm.picker ?? null);
 }
 
-/**
- * Whether the working line or the recent output changed. Both change many times a second while
- * an agent works, so the chat redraws only the part that shows them.
- */
 export function liveLineChanged(prev: Screen | null, next: Screen) {
   const pm = prev?.parsed?.meta,
     nm = next?.parsed?.meta;
@@ -355,14 +442,14 @@ export function conversationField<K extends "error" | "attaching" | "sendingAnsw
     },
     add(addr: string) {
       const conv = store.get(addr);
-      if (conv && field === "sending") conv.sending = true;
+      if (conv && field === "sending") conv.sending = { start: Date.now(), delayed: false };
       return this;
     },
     delete(addr: string | null | undefined) {
       const conv = store.get(addr);
       const had = present(conv?.[field]);
       if (conv) {
-        if (field === "sending") conv.sending = false;
+        if (field === "sending") conv.sending = null;
         else if (field === "error") conv.error = null;
         else if (field === "attaching") conv.attaching = null;
         else if (field === "sendingAnswer") conv.sendingAnswer = null;

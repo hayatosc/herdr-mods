@@ -10,14 +10,20 @@ type Host = { hc: typeof hc; terminalRows: typeof terminalRows; readTextFile: ty
 type Hooks = {
   target: (c: Conversation) => Target | null;
   visible: (c: Conversation) => boolean;
+  beforePageShift?: (c: Conversation) => void;
   changed: (c: Conversation, cx: Context, kind: string) => void;
 };
 import type { Result, Entry, Lookup, Session } from "../core/types.ts";
-import { readScreen, readView, HISTORY_LINES } from "./screen.ts";
+import { machineOf, matchesGrid, readScreen } from "../../../../../shared/terminal-io.ts";
+import { terminalEditor } from "../../../../../shared/terminal-editor.ts";
+import { retireReturnedCommand } from "../chat/prompt-receipts.ts";
+import { prepareMarkdown } from "../chat/chat-helpers.ts";
+import { readView, readViewPages, HISTORY_LINES } from "./screen.ts";
 import { composeEntry, liveLineChanged, mergeSessionMessages, visibleControlsChanged } from "./conversation.ts";
 import { parseTerminalOutput, reconcileLiveControls, terminalResetBaseline } from "../screen/terminal-parser.ts";
+import { copilotCommandBox } from "../screen/terminal-request.ts";
 import { fetchAgentSession } from "../agents/session.ts";
-import { machineOf } from "../../../../../shared/terminal-io.ts";
+import { launchSessionOptions } from "../agents/launch-options.ts";
 
 const WATCH_MS = 20000;
 const NO_SESSION_RETRY_MS = 1500;
@@ -30,15 +36,8 @@ const FEED_SECONDS = 60;
 // Windows rounds timers up to its ~16 ms tick, which then sets the pace.
 const FEED_LIVE_MS = 8;
 const FEED_IDLE_MS = 150;
+const REMOTE_FEED_IDLE_MS = 1500;
 let feedSerial = 0;
-
-// Each view keeps its own feeds, so two chats showing one terminal never take turns owning one.
-function feedKey(scope: string, conv: Conversation) {
-  let hash = 2166136261;
-  const text = scope + "\n" + conv.address + "\n" + conv.identity;
-  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
 
 function parseFeed(text: string | null) {
   try {
@@ -56,7 +55,55 @@ function parseFeed(text: string | null) {
 }
 
 export function controlEpoch(target: Target) {
-  return JSON.stringify([target.app || target.program?.key, target.processId, target.status, target.reportedAt ?? target.seq, target.turn]);
+  return JSON.stringify([
+    target.app || target.program?.key,
+    target.processId,
+    target.status,
+    target.statusKind,
+    target.reportedAt ?? target.seq,
+    target.turn,
+  ]);
+}
+
+function unsavedPiMessages(conv: Conversation, target: Target, parsed: Parsed) {
+  const { messages, meta } = parsed;
+  const previous = conv.screen?.parsed.messages ?? [];
+  if (meta.piScrolled) return previous;
+  const first = messages.findIndex((row) => row.role === "user");
+  if (!conv.receipts.length && first < 0) {
+    // Without a log Pi's existing grid cannot say which lines are questions. Only new rows can echo a subsequent send.
+    if (!meta.picker && !meta.approvalKind) conv.piBeforeChat = terminalResetBaseline(meta.rawClean.trimEnd());
+    return [];
+  }
+  const tail = messages[0];
+  if (
+    tail?.role !== "assistant" ||
+    !tail.markdown ||
+    (meta.picker && !meta.picker.terminalInput) ||
+    meta.approvalKind ||
+    meta.fresh ||
+    meta.piShell
+  )
+    return first > 0 ? messages.slice(first) : messages;
+  const [prior, reply, following] = previous;
+  const next = messages[first];
+  // The next draft can appear in Pi's editor before the new user row reaches the grid.
+  if (prior?.role === "user" && reply?.role === "assistant" && reply.markdown.endsWith(tail.markdown)) {
+    const sameTurn = first < 0 && !following && conv.screen?.turn === target.turn;
+    const sameNext = first === 1 && next?.role === "user" && (!following || (following.role === "user" && following.text === next.text));
+    if (sameTurn || sameNext) return [prior, ...messages];
+  }
+  if (first < 0) {
+    if (meta.picker) return messages;
+    // A fast reply can push the question off the grid before even the first read.
+    const working = target.status === "working";
+    const turn = target.turn == null ? null : target.turn - (working ? 0 : 1);
+    const prompt = conv.receipts.findLast((r) => r.terminalTurn === turn && (r.echoedIn === "terminal" || (!working && r.piDelivered)));
+    if (prompt && !prompt.text.startsWith("!") && (working || target.status === "idle" || target.status === "done"))
+      return [{ role: "user" as const, id: prompt.id, text: prompt.text }, ...messages];
+    return messages;
+  }
+  return messages.slice(first);
 }
 
 /** A blocked terminal whose request this view has not yet read from its current screen. */
@@ -67,7 +114,12 @@ export function pendingBlockedRequest(target: Target | null, entry: Entry | null
     !parsed ||
     Boolean(entry.error || parsed.retryControls) ||
     (parsed.controlEpoch != null && parsed.controlEpoch !== controlEpoch(target)) ||
-    !(parsed.meta.picker || parsed.meta.approvalLines?.length)
+    !(
+      parsed.meta.picker ||
+      parsed.meta.approvalLines?.length ||
+      parsed.meta.approvalKind === "auth" ||
+      parsed.meta.approvalKind === "permission"
+    )
   );
 }
 
@@ -87,21 +139,27 @@ export class ConversationSync {
    */
   host: Host;
   hooks: Hooks;
-  feedScope: string;
+  // Each view shows one transcript. A tab switch must displace its previous watcher even if the old transcript stays idle.
+  readonly feedKey = Date.now().toString(16) + Math.random().toString(16).slice(2);
   constructor(host: Host, hooks: Hooks) {
     this.host = host;
     this.hooks = hooks;
-    this.feedScope = Date.now().toString(36) + Math.random().toString(36).slice(2);
   }
 
   needsHistory(conv: Conversation) {
     // Without a transcript the screen's scrollback is the conversation.
-    return !conv.session || Boolean(conv.lookup?.noSession);
+    return !conv.session || Boolean(conv.lookup?.noSession) || (conv.agentKey === "codex" && (!conv.screen || Boolean(conv.sessionCheck)));
+  }
+
+  coreHistory(conv: Conversation, target: Target, history: number) {
+    // hc read with history can send scroll input to a fullscreen application. Attached terminalRows reads are passive.
+    return history && conv.agentKey && launchSessionOptions(conv.agentKey, target.foregroundArgv).regularScreen ? history : 0;
   }
 
   /** Restarts the transcript lane after the chat was hidden. */
   resume(conv: Conversation, cx: Context) {
-    if (conv.agentKey && conv.session && !conv.lane.running && !conv.entry?.sideChat) this.requestRead(conv, cx);
+    if (conv.sessionCheck) return;
+    if (conv.agentKey && conv.session && conv.screen && !conv.lane.running && !conv.entry?.sideChat) this.requestRead(conv, cx);
   }
 
   /**
@@ -112,15 +170,16 @@ export class ConversationSync {
   pollScreen(conv: Conversation, target: Target, cx: Context, force = false) {
     if (!conv.alive) return;
     const history = this.needsHistory(conv) ? HISTORY_LINES : 0;
-    const key = JSON.stringify([controlEpoch(target), history]);
+    const key = JSON.stringify([controlEpoch(target), history, target.cols]);
     const rows = this.host.terminalRows;
-    const view = conv.viewTrust.usable() ? readView(rows, target.address, target.rows) : null;
-    if (view == null) return this.pollCore(conv, target, cx, history, key);
+    const physical = conv.agentKey === "opencode";
+    const view = conv.viewTrust.usable() ? readView(rows, target.address, target.rows, { physical }) : null;
+    if (view == null) return this.pollCore(conv, target, cx, this.coreHistory(conv, target, history), key);
     this.revalidate(conv, target, cx);
-    if (!force && conv.screen && conv.screenRead.key === key && conv.screenRead.view === view) return;
+    if (!force && !conv.sessionCheck && conv.screen && conv.screenRead.key === key && conv.screenRead.view === view) return;
     // History is the costly part of a view read, and it only moves with the screen.
-    const text = history ? readView(rows, target.address, target.rows, history) : view;
-    if (text == null) return this.pollCore(conv, target, cx, history, key);
+    const text = history ? readView(rows, target.address, target.rows, { history, physical }) : view;
+    if (text == null) return this.pollCore(conv, target, cx, this.coreHistory(conv, target, history), key);
     Object.assign(conv.screenRead, { view, key, at: Date.now() });
     this.applyScreen(conv, target, { text }, history ? { text: view } : null, cx);
   }
@@ -133,12 +192,25 @@ export class ConversationSync {
     if (!conv.alive || !conv.agentKey || conv.screenRead.busy || this.hooks.visible(conv)) return;
     const token = conv.capture();
     const history = this.needsHistory(conv) ? HISTORY_LINES : 0;
-    const view = conv.viewTrust.usable() ? readView(this.host.terminalRows, target.address, target.rows, history) : null;
+    let view = null;
+    if (conv.viewTrust.usable()) {
+      const { address, rows, cols, seq } = target;
+      const pages = readViewPages(this.host.terminalRows, address, rows, { history, physical: conv.agentKey === "opencode" });
+      let page = pages.next();
+      while (!page.done) {
+        await cx.sleep(1);
+        if (!conv.owns(token) || this.hooks.visible(conv)) return;
+        const live = this.hooks.target(conv);
+        if (!live || live.rows !== rows || live.cols !== cols || live.seq !== seq) return;
+        page = pages.next();
+      }
+      view = page.value;
+    }
     let read: Read = { text: view };
     if (view == null) {
       conv.screenRead.busy = true;
       try {
-        read = await readScreen(this.host.hc, target.address, history);
+        read = await this.readCore(conv, this.coreHistory(conv, target, history));
       } finally {
         conv.screenRead.busy = false;
       }
@@ -151,19 +223,30 @@ export class ConversationSync {
     await this.fetchAndApply(conv, cx, false);
   }
 
+  async readCore(conv: Conversation, history: number) {
+    const token = conv.capture();
+    const read = await readScreen(this.host.hc, conv.address, conv.screenRead.stitched ? 0 : history);
+    if (!history || read.how !== "stitched" || !conv.owns(token)) return read;
+    // A stitched snapshot can retain the pre-send editor after the next answer. Only --lines 0 reads this grid live.
+    conv.screenRead.stitched = true;
+    return readScreen(this.host.hc, conv.address);
+  }
+
   pollCore(conv: Conversation, target: Target, cx: Context, history: number, key: string) {
     if (conv.screenRead.busy) return;
     conv.screenRead.busy = true;
     const token = conv.capture();
+    const check = conv.sessionCheck;
     cx.spawn(async (cx) => {
       try {
-        const read = await readScreen(this.host.hc, target.address, history);
-        if (!conv.owns(token)) return;
+        const read = await this.readCore(conv, history);
+        if (!conv.owns(token) || conv.sessionCheck !== check) return;
         let controlRead = null;
         const prevParsed = conv.screen?.parsed;
         const wantsControls = target.status === "blocked" || prevParsed?.meta?.picker || prevParsed?.meta?.approvalLines?.length;
-        if (history && wantsControls && read.text != null) controlRead = await readScreen(this.host.hc, target.address, 0);
-        if (!conv.owns(token)) return;
+        if (history && !conv.screenRead.stitched && read.how !== "screen" && wantsControls && read.text != null)
+          controlRead = await readScreen(this.host.hc, target.address, 0);
+        if (!conv.owns(token) || conv.sessionCheck !== check) return;
         if (read.text != null) Object.assign(conv.screenRead, { view: null, key, at: Date.now() });
         this.applyScreen(conv, target, read, controlRead, cx);
       } finally {
@@ -181,13 +264,14 @@ export class ConversationSync {
     const rows = this.host.terminalRows;
     cx.spawn(async (cx) => {
       try {
-        const before = readView(rows, target.address, target.rows);
+        const padded = conv.agentKey === "opencode";
+        const before = readView(rows, target.address, target.rows, { padded });
         const core = await readScreen(this.host.hc, target.address, 0);
         if (!conv.owns(token) || core.text == null) return;
-        const after = readView(rows, target.address, target.rows);
+        const after = readView(rows, target.address, target.rows, { padded });
         // Output between the two view reads makes the comparison inconclusive.
         if (before == null || before !== after) return;
-        if (!trust.record(after === core.text)) {
+        if (!trust.record(padded ? matchesGrid(before, core.text) : before === core.text)) {
           conv.screenRead.key = null;
           const current = this.hooks.target(conv);
           if (current) this.pollScreen(conv, current, cx, true);
@@ -203,20 +287,36 @@ export class ConversationSync {
     const status = target.status;
     const epoch = controlEpoch(target);
     const statusKind = status === "blocked" ? (target.statusKind ?? null) : null;
-    const rawText = read.text ?? prev?.rawText ?? "";
+    const rawText = read.text ?? (conv.sessionCheck ? "" : (prev?.rawText ?? ""));
     const error = read.error ?? null;
     const options = {
       agentKey: conv.agentKey || target.app,
+      columns: target.cols,
+      copilotStatusLine: conv.copilotStatusLine,
       status,
       statusKind,
       sentPrompts: conv.receipts,
       beforeReset: conv.reset?.baseline,
+      piBeforeChat:
+        conv.receipts.length && conv.piBeforeChat?.length
+          ? {
+              lines: conv.piBeforeChat,
+              completed: conv.receipts.filter((r) => r.terminalTurn != null && r.terminalTurn < (target.turn ?? 0)).map((r) => r.text),
+            }
+          : null,
+      sideChatScreen: prev?.parsed?.meta.sideChat ? prev.controlScreen : null,
     };
     const controlScreen = controlRead ? (controlRead.text ?? null) : (read.text ?? null);
+    const piDelivery = conv.agentKey === "pi" && !conv.session ? conv.receipts.findLast((r) => r.piDelivered)?.id : undefined;
+    let checking = conv.sessionCheck && !conv.sessionCheck.screenRead;
     if (
+      !checking &&
       prev &&
       prev.rawText === rawText &&
+      prev.columns === target.cols &&
+      Boolean(prev.copilotStatusLine) === conv.copilotStatusLine &&
       prev.status === status &&
+      prev.piDelivery === piDelivery &&
       prev.epoch === epoch &&
       (prev.error ?? null) === error &&
       prev.controlScreen === controlScreen
@@ -231,33 +331,219 @@ export class ConversationSync {
     } else if (retryControls && (parsed.meta.sideChat || prev?.parsed?.meta?.sideChat)) {
       parsed = prev?.parsed?.meta?.sideChat ? prev.parsed : parsed;
     }
+    // Codex omits interrupted output from the rollout. A shorter read of the same grid must retain the question above it.
+    if (
+      conv.agentKey === "codex" &&
+      prev?.epoch === epoch &&
+      !checking &&
+      !controlRead &&
+      !error &&
+      read.text &&
+      prev.rawText.length > rawText.length &&
+      ((prev.controlScreen === rawText && prev.rawText.endsWith(rawText)) ||
+        (prev.controlScreen === prev.rawText && prev.rawText.endsWith("\n" + rawText)))
+    )
+      parsed.meta.fingerprint = prev.parsed.meta.fingerprint;
+    if (conv.agentKey === "pi" && !error) {
+      const launch = launchSessionOptions("pi", target.foregroundArgv);
+      // Pi can replace its argv with "pi" before Herdr observes --continue.
+      // A resumed lookup still requires a unique match against the visible history.
+      if (
+        status === "idle" &&
+        !conv.lastResolvedSession &&
+        !conv.receipts.length &&
+        !launch.piNoSession &&
+        !launch.piSessionArgs?.length &&
+        target.foregroundArgv?.length === 1 &&
+        Number.parseFloat(parsed.meta.context ?? "") > 0 &&
+        parsed.meta.rawClean.slice(parsed.meta.piHistoryStart).trim() &&
+        !parsed.meta.picker &&
+        !parsed.meta.activity &&
+        !parsed.meta.piTree &&
+        !parsed.meta.piShell
+      )
+        parsed.meta.piResumed = true;
+      if (
+        parsed.meta.piStartup &&
+        !launch.piSessionArgs?.some((arg) => ["--session", "--session-id", "--resume", "--continue", "-r", "-c"].includes(arg))
+      )
+        parsed.meta.fresh = true;
+      if (!conv.session && launch.piNoSession) parsed.messages = unsavedPiMessages(conv, target, parsed);
+    }
     parsed = { ...parsed, controlScreen, retryControls, controlEpoch: epoch };
-    const next = { rawText, parsed, status, epoch, error, controlScreen };
-    // A new conversation begun in the terminal leaves the session file alone, so only the screen tells.
-    if (parsed.meta.fresh && conv.session) {
-      conv.startOver(target.turn ?? 0, terminalResetBaseline(prev?.rawText ?? ""));
-      conv.screen = next;
-      conv.entry = composeEntry(conv, target);
-      this.hooks.changed(conv, cx, "session-switched");
-      this.requestRead(conv, cx, true);
+    // Copilot can replace the list with a partial editor before drawing the resumed prompt.
+    const selectingSession =
+      /^(?:Search sessions\b|Fork session$|Resume (?:a (?:previous |Pi )?)?session$|Select (?:a )?session$)/iu.test(
+        parsed.meta.picker?.title ?? "",
+      ) || Boolean(prev?.selectingSession && (parsed.meta.picker || error || !rawText.trim()));
+    const next = {
+      rawText,
+      parsed,
+      piDelivery,
+      selectingSession,
+      columns: target.cols,
+      copilotStatusLine: conv.copilotStatusLine,
+      turn: target.turn,
+      status,
+      epoch,
+      error,
+      controlScreen,
+    };
+    if (conv.sessionCheck && error) {
+      if (conv.sessionCheck.screenRead) conv.sessionCheck = { screenRead: false };
+      if (prev?.error !== error) {
+        conv.screen = next;
+        conv.entry = composeEntry(conv, target);
+        this.hooks.changed(conv, cx, "screen");
+      }
       return;
+    }
+    const sharedProcess = conv.agentKey === "grok" || conv.agentKey === "copilot";
+    // Grok's Ctrl+[/] and Copilot sidebar clicks can change sessions without a menu, PID change or turn increment.
+    const sent = conv.receipts.at(-1);
+    const promoted =
+      conv.reset &&
+      !prev?.selectingSession &&
+      sent &&
+      sent.terminalTurn === target.turn &&
+      parsed.meta.visibleTurn?.prompt === sent.text &&
+      parsed.meta.sessionSlot != null &&
+      prev?.parsed.meta.sessionSlot != null &&
+      parsed.meta.sessionSlot < prev.parsed.meta.sessionSlot;
+    const slotChanged =
+      prev && !selectingSession && !promoted && parsed.meta.sessionSlot != null && parsed.meta.sessionSlot !== prev.parsed.meta.sessionSlot;
+    // Copilot moves the sidebar highlight one redraw before replacing the previous timeline and its ready prompt.
+    if (
+      slotChanged &&
+      prev.parsed.meta.sessionSlot != null &&
+      parsed.meta.copilotTimeline != null &&
+      parsed.meta.copilotTimeline === prev.parsed.meta.copilotTimeline
+    ) {
+      conv.sessionCheck = { screenRead: false };
+      conv.screen = { ...next, selectingSession: true };
+      this.hooks.changed(conv, cx, "screen");
+      return;
+    }
+    const visibleSession =
+      sharedProcess &&
+      (slotChanged ||
+        (parsed.meta.conversationHint &&
+          (prev?.selectingSession || parsed.meta.conversationHint !== prev?.parsed.meta.conversationHint))) &&
+      !parsed.meta.picker &&
+      !parsed.meta.fresh &&
+      !parsed.meta.approvalLines.length &&
+      (status === "idle" || status === "done");
+    if ((slotChanged || (prev?.selectingSession && !selectingSession)) && !parsed.meta.fresh) {
+      conv.checkResumedScreen(null);
+      checking = Boolean(conv.sessionCheck);
+    }
+    if (
+      visibleSession &&
+      conv.reset &&
+      (checking || Boolean(conv.freshDraftId && conv.reset.turn === target.turn && !conv.receipts.length)) &&
+      parsed.messages.some((row) => row.role === "user")
+    )
+      conv.reset = null;
+    if (conv.agentKey === "opencode") {
+      const meta = parsed.meta;
+      const menu = meta.picker && !meta.picker.terminalInput;
+      if (menu || error || (status === "working" && prev?.status !== "working")) conv.openCodePrompt = null;
+      // OpenCode scrolls the question off the grid before persisting the streamed text.
+      if (status === "working" && !menu && !meta.openCodeEnd && !meta.openCodeHistory && meta.openCodeTurn && meta.conversationHint)
+        conv.openCodePrompt = meta.conversationHint;
+      if (status !== "working" && prev?.status !== "working" && meta.conversationHint && meta.conversationHint !== conv.openCodePrompt)
+        conv.openCodePrompt = null;
+    }
+    if (
+      conv.agentKey === "claude" &&
+      prev?.status === "working" &&
+      controlScreen &&
+      parsed.meta.picker?.kind === "terminal-only" &&
+      (status === "idle" || status === "done")
+    ) {
+      const editor = terminalEditor(terminalResetBaseline(controlScreen), "claude");
+      if (editor?.shell) retireReturnedCommand(conv.receipts, editor.value);
+    }
+    if (parsed.meta.fresh) {
+      // Grok shows each agent's UUID before creating its updates.jsonl. Claude can already have a matching empty log.
+      const draftId = parsed.meta.copilotNew
+        ? "copilot:" + target.processId + ":" + parsed.meta.copilotNew
+        : conv.agentKey === "grok"
+          ? parsed.meta.conversationHint
+          : null;
+      const start = draftId
+        ? draftId !== (conv.session?.id ?? conv.freshDraftId)
+        : conv.session
+          ? conv.session.messages.length > 0
+          : (target.turn ?? 0) > (conv.reset?.turn ?? 0);
+      if (start) conv.startOver(target.turn ?? 0, terminalResetBaseline(prev?.rawText ?? ""), draftId);
+      conv.freshAt ??= Date.now();
+      // Fullscreen clients replace the entire grid. The new view can repeat the same header or reopened conversation.
+      if (conv.reset && ["opencode", "copilot", "grok"].includes(conv.agentKey ?? "")) conv.reset.baseline = [];
+      if (start) {
+        conv.screen = next;
+        conv.entry = composeEntry(conv, target);
+        this.hooks.changed(conv, cx, "session-switched");
+        this.requestRead(conv, cx, true);
+        return;
+      }
     }
     conv.screen = next;
 
     const before = conv.entry;
     conv.entry = composeEntry(conv, target);
+    if (checking && conv.sessionCheck) {
+      if (conv.entry.sideChat || parsed.meta.fresh) conv.sessionCheck = null;
+      else conv.sessionCheck.screenRead = true;
+    }
     const statusChanged = prev?.status !== status || prev?.epoch !== epoch;
     const visible =
       !prev ||
       visibleControlsChanged(prev, next) ||
       (conv.entry.source !== "session" && messagesSignature(prev.parsed) !== messagesSignature(parsed)) ||
       Boolean(before?.sideChat) !== Boolean(conv.entry.sideChat);
-    if (visible) this.hooks.changed(conv, cx, "screen");
+    if (visible || checking) this.hooks.changed(conv, cx, "screen");
     else if (liveLineChanged(prev, next)) this.hooks.changed(conv, cx, "live");
 
     if (conv.agentKey && !conv.entry.sideChat) {
       const waitingForSession = !conv.session && Date.now() - (conv.lane.lastReadAt ?? 0) > NO_SESSION_RETRY_MS;
-      if (statusChanged || !conv.lane.started || (waitingForSession && rawText !== prev?.rawText)) this.requestRead(conv, cx);
+      // Resuming another log can replace the whole screen without starting a turn or writing either file.
+      const changedHistory =
+        (conv.agentKey === "pi" || conv.agentKey === "codex" || conv.agentKey === "opencode") &&
+        (status === "idle" || status === "done") &&
+        (!parsed.meta.picker ||
+          parsed.meta.piTree ||
+          parsed.meta.piResumed ||
+          (conv.agentKey === "codex" && conv.lookup?.noSession && parsed.meta.picker.terminalInput)) &&
+        !parsed.meta.approvalLines.length &&
+        (((conv.agentKey === "pi" || conv.agentKey === "opencode") && prev?.parsed.meta.picker && !parsed.meta.picker) ||
+          (parsed.meta.openCodeTurn &&
+            (!prev?.parsed.meta.openCodeTurn || parsed.meta.conversationHint !== prev.parsed.meta.conversationHint)) ||
+          JSON.stringify(parsed.meta.openCodeHistory) !== JSON.stringify(prev?.parsed.meta.openCodeHistory) ||
+          ((parsed.meta.piResumed || parsed.meta.piTree || parsed.meta.piInfo) && rawText !== prev?.rawText) ||
+          (parsed.meta.fingerprint.length > 0 &&
+            JSON.stringify(parsed.meta.fingerprint) !== JSON.stringify(prev?.parsed.meta.fingerprint)));
+      if (
+        changedHistory &&
+        conv.reset &&
+        target.turn === conv.reset.turn &&
+        !conv.receipts.length &&
+        (conv.agentKey === "pi"
+          ? parsed.meta.piResumed || parsed.meta.piInfo?.total
+          : conv.agentKey === "opencode"
+            ? parsed.meta.openCodeTurn
+            : /^›\s+.+\n[\s\S]*^[•■]\s+/mu.test(rawText))
+      )
+        conv.reset = null;
+      if (
+        checking ||
+        visibleSession ||
+        statusChanged ||
+        !conv.lane.started ||
+        changedHistory ||
+        (waitingForSession && rawText !== prev?.rawText)
+      )
+        this.requestRead(conv, cx);
     }
   }
 
@@ -271,10 +557,21 @@ export class ConversationSync {
       termMeta: { fgArgv: target.foregroundArgv, fgName: target.foregroundName, launchCwd: target.launchCwd },
       cwd: target.cwd || "",
       pid: target.processId ?? null,
-      conversationHint: meta?.conversationHint ?? null,
+      conversationHint: meta?.conversationHint ?? (status === "working" || meta?.openCodeEnd ? conv.openCodePrompt : null),
+      visibleTurn: meta?.visibleTurn,
+      copilotCommand:
+        conv.agentKey === "copilot" && status === "blocked" && target.statusKind === "permission" && meta?.approvalKind === "menu"
+          ? copilotCommandBox(meta.approvalLines)?.command
+          : undefined,
+      openCodeEnd: meta?.openCodeEnd,
+      openCodeHistory: meta?.openCodeHistory,
+      openCodeStreaming: conv.agentKey === "opencode" && status === "working",
       fingerprint: meta?.fingerprint ?? [],
-      screenText: conv.screen?.rawText ?? "",
+      screenText: meta?.rawClean.slice(meta.piHistoryStart) ?? "",
       spreadPiScreen: piStreaming && this.needsHistory(conv),
+      piResumed: meta?.piResumed,
+      piTree: meta?.piTree,
+      piInfo: meta?.piInfo,
       selectedSessionId: null,
       lastResolvedSession: conv.lastResolvedSession,
       progressSource: session?.progressSource,
@@ -318,12 +615,19 @@ export class ConversationSync {
       try {
         for (;;) {
           if (!conv.alive || !this.hooks.visible(conv)) break;
-          const canWatch = Boolean(conv.session && conv.watch.sig && conv.watch.paths?.length) && !conv.lane.force && !conv.lane.again;
+          if (conv.sessionCheck && !conv.sessionCheck.screenRead) break;
+          const canWatch =
+            !conv.sessionCheck &&
+            !conv.sessionError &&
+            Boolean(conv.session && conv.watch.sig && conv.watch.paths?.length) &&
+            !conv.lane.force &&
+            !conv.lane.again;
           conv.lane.again = false;
           const outcome =
             canWatch && conv.stateDir && !conv.lane.noFeed ? await this.followFeed(conv, cx) : await this.fetchAndApply(conv, cx, canWatch);
           if (outcome === "gone") break;
           if (outcome === "failed") {
+            conv.lane.again = true;
             await cx.sleep(FAILURE_RETRY_MS);
             continue;
           }
@@ -349,26 +653,27 @@ export class ConversationSync {
     if (!target) return "gone";
     const token = conv.capture();
     const on = machineOf(target.address);
-    const key = feedKey(this.feedScope, conv);
+    const key = this.feedKey;
     const id = Date.now().toString(36) + "-" + (++feedSerial).toString(36);
     const base = `${conv.stateDir}/feed-${key}`;
     const lookup = this.lookupFor(conv, target, false);
-    const feed = { ended: false };
+    const feed = { ended: false, needsRead: false };
     const started = Date.now();
     conv.lane.watching = true;
     cx.spawn(async () => {
       try {
-        await fetchAgentSession(target, {
+        const result = await fetchAgentSession(target, {
           ...lookup,
           watch: { paths: conv.watch.paths, sig: conv.watch.sig, timeoutMs: 0 },
           feed: { key, id, seconds: FEED_SECONDS },
         });
+        feed.needsRead = Boolean(result.needsRead);
       } finally {
         feed.ended = true;
       }
     });
     let applied = 0,
-      lastHead = null,
+      lastHead: string | null | undefined,
       generation = conv.lane.applied;
     // An immediate read already holds a sequence number. Applying a feed entry
     // would take a later number and the lane would drop that read as stale.
@@ -378,18 +683,24 @@ export class ConversationSync {
       return true;
     };
     // A page read before a newer read landed is not the transcript.
-    const newerReadLanded = () => conv.lane.applied !== generation;
+    const newerReadLanded = () => conv.lane.applied !== generation || Boolean(conv.sessionCheck);
+    const restart = () => !this.hooks.visible(conv) || conv.lane.force || conv.lane.again || newerReadLanded();
     try {
       for (;;) {
         if (!conv.owns(token)) return conv.alive ? "again" : "gone";
-        if (!this.hooks.visible(conv) || conv.lane.force || conv.lane.again || newerReadLanded()) return "again";
+        if (restart()) return "again";
         if (await waitForImmediateRead()) continue;
+        if (feed.needsRead) {
+          conv.lane.again = true;
+          return "again";
+        }
         const ended = feed.ended;
         const text = await this.host.readTextFile(base + ".head", { on });
         if (!conv.owns(token)) return conv.alive ? "again" : "gone";
-        if (!this.hooks.visible(conv) || conv.lane.force || conv.lane.again || newerReadLanded()) return "again";
+        if (restart()) return "again";
         if (await waitForImmediateRead()) continue;
-        const head = text === lastHead ? null : parseFeed(text);
+        const unchanged = text === lastHead;
+        const head = unchanged ? null : parseFeed(text);
         lastHead = text;
         if (head?.id === id && head.seq > applied) {
           // The helper inlines a small log into the head, saving a read.
@@ -402,9 +713,13 @@ export class ConversationSync {
           const entries = log?.id === id ? (log.entries ?? []).filter((entry) => entry.seq > applied) : [];
           if (!entries.length || entries[0]?.seq !== applied + 1) return "again";
           for (const entry of entries) {
+            const result = entry.result;
+            if (result.messages?.length) {
+              await prepareMarkdown(result.messages, () => cx.sleep(1));
+              if (newerReadLanded() || conv.lane.immediate) return "again";
+            }
             const current = this.hooks.target(conv);
             if (!conv.owns(token) || !current) return conv.alive ? "again" : "gone";
-            const result = entry.result;
             // A delta or unchanged reply only extends the exact revision it was read against.
             if ((result?.delta || result?.unchanged) && (entry.prevRev ?? null) !== (conv.session?.rev ?? null)) return "again";
             applied = entry.seq;
@@ -420,8 +735,25 @@ export class ConversationSync {
           if (!applied && Date.now() - started < 5000) conv.lane.noFeed = true;
           return "again";
         }
-        const live = ["working", "blocked"].includes(this.hooks.target(conv)?.status ?? "");
-        await cx.sleep(live ? FEED_LIVE_MS : FEED_IDLE_MS);
+        const status = this.hooks.target(conv)?.status;
+        const live = status === "working" || status === "blocked";
+        // Even checking for a missing remote head starts a process. The first change creates the file.
+        const interval = live ? FEED_LIVE_MS : FEED_IDLE_MS;
+        const wait = on && unchanged && !live ? REMOTE_FEED_IDLE_MS : interval;
+        const screen = conv.screen;
+        for (let elapsed = 0; elapsed < wait; elapsed += interval) {
+          await cx.sleep(interval);
+          if (
+            elapsed + interval >= wait ||
+            feed.ended ||
+            conv.lane.immediate ||
+            conv.screen !== screen ||
+            !conv.owns(token) ||
+            restart() ||
+            this.hooks.target(conv)?.status !== status
+          )
+            break;
+        }
       }
     } catch {
       return "failed";
@@ -434,6 +766,7 @@ export class ConversationSync {
     const target = this.hooks.target(conv);
     if (!target) return "gone";
     const token = conv.capture();
+    const check = conv.sessionCheck;
     const force = conv.lane.force;
     conv.lane.force = false;
     const seq = ++conv.lane.issued;
@@ -445,28 +778,40 @@ export class ConversationSync {
     conv.lane.lastReadAt = Date.now();
     let result;
     try {
-      result = await fetchAgentSession(target, request);
+      // Herdr's turn count belongs to the terminal. A new Pi process has no file until it saves a turn.
+      const meta = conv.screen?.parsed.meta;
+      result = meta?.piStartup && meta.fresh ? { ok: false, noSession: true } : await fetchAgentSession(target, request);
+      if (result.messages?.length) await prepareMarkdown(result.messages, () => cx.sleep(1));
     } catch (e) {
       result = { ok: false, error: String(e instanceof Error ? e.message : e) };
     } finally {
       if (watching) conv.lane.watching = false;
     }
     if (!conv.owns(token)) return conv.alive ? "again" : "gone";
+    if (conv.sessionCheck !== check || (check && !check.screenRead)) return "again";
     // A watch that waited while a newer immediate read was applied is stale.
     if (seq < conv.lane.applied) return "again";
     conv.lane.applied = seq;
-    return this.applySession(conv, target, lookup, result, cx);
+    const outcome = this.applySession(conv, target, lookup, result, cx);
+    if (check && conv.sessionCheck === check && outcome === "ok") {
+      conv.sessionCheck = null;
+      cx.notify();
+    }
+    return outcome;
   }
 
   applySession(conv: Conversation, target: Target, lookup: Lookup, result: Result, cx: Context) {
+    if (result.copilotStatusLine != null && result.copilotStatusLine !== conv.copilotStatusLine) {
+      conv.copilotStatusLine = result.copilotStatusLine;
+      conv.screenRead.key = null;
+    }
     if (result?.watchPaths) conv.watch = { paths: result.watchPaths, sig: result.watchSig ?? null };
     if (result?.stateDir) conv.stateDir = result.stateDir;
     if (result?.idle) return "idle";
     const prev = conv.session;
-    if (result?.ok && result.sessionId) conv.lastResolvedSession = result.sessionId;
 
     if (result?.ok && result.unchanged) {
-      if (prev && result.sessionId === prev.id) {
+      if (prev && !prev.restored && result.sessionId === prev.id) {
         Object.assign(prev, {
           rev: result.rev ?? prev.rev,
           historyRev: result.historyRev ?? result.rev ?? prev.historyRev,
@@ -491,13 +836,38 @@ export class ConversationSync {
     }
 
     if (result?.ok) {
-      const switched = Boolean(prev?.id && prev.id !== result.sessionId);
+      const previousId = prev?.id ?? conv.lastResolvedSession;
+      const switched = Boolean(previousId && previousId !== result.sessionId);
       const messages = mergeSessionMessages(prev, result, lookup.prevRev);
       if (!messages) {
         conv.lane.force = true;
         return "again";
       }
       const delta = result.delta === true;
+      if (prev && !switched && !conv.loadingOlder && result.hasEarlier && messages.length && prev.messages[0]?.id !== messages[0]?.id) {
+        const dropped = prev.messages.findIndex((row) => row.id === messages[0]?.id);
+        if (dropped > 0) {
+          this.hooks.beforePageShift?.(conv);
+          const anchor = conv.readingPosition;
+          if (
+            anchor?.sessionId === prev.id &&
+            prev.messages.slice(0, dropped).some((m) => m.id === (anchor.sourceId ?? anchor.messageId))
+          ) {
+            conv.expandHistory();
+            conv.lane.force = true;
+            return "again";
+          }
+        }
+      }
+      if (switched) {
+        const screen = conv.screen;
+        conv.clear(null);
+        conv.screen = screen;
+      }
+      if (result.sessionId) {
+        conv.lastResolvedSession = result.sessionId;
+        conv.reset = null;
+      }
       conv.session = {
         raw: result,
         id: result.sessionId ?? null,
@@ -530,14 +900,21 @@ export class ConversationSync {
 
     const error = result?.noSession ? null : (result?.error ?? "Could not read the conversation history.");
     const meta = conv.screen?.parsed?.meta;
-    // A model menu or a long unpersisted thought can hide the text that identifies a Pi log.
-    const piTransient =
-      conv.agentKey === "pi" &&
+    // A dialog or a long unpersisted thought can hide the rows that identify the log.
+    const obscured =
       result?.noSession &&
       !conv.reset &&
-      (meta?.picker?.kind === "pi" || target.status === "working" || target.status === "blocked" || Boolean(meta?.activity));
+      (((conv.agentKey === "opencode" || conv.agentKey === "copilot" || conv.agentKey === "grok") && meta?.picker) ||
+        (conv.agentKey === "pi" &&
+          !meta?.piResumed &&
+          !meta?.piTree &&
+          (meta?.picker ||
+            meta?.approvalLines.length ||
+            target.status === "working" ||
+            target.status === "blocked" ||
+            Boolean(meta?.activity))));
     conv.loadingOlder = false;
-    if ((error || piTransient) && prev && prev.processId === target.processId) {
+    if ((error || obscured) && prev && prev.processId === target.processId) {
       // A failed read must not replace a known conversation with an empty view.
       if (conv.sessionError !== error) {
         conv.sessionError = error;
@@ -547,11 +924,19 @@ export class ConversationSync {
       return error ? "failed" : "ok";
     }
     conv.session = null;
-    conv.lookup = { ...lookup, noSession: Boolean(result?.noSession) };
+    const noMatch = result?.noSession && (!conv.lookup?.noSession || Boolean(result.ambiguous) !== Boolean(conv.lookup.ambiguous));
+    conv.lookup = { ...lookup, noSession: Boolean(result?.noSession), ambiguous: Boolean(result?.ambiguous) };
     const before = conv.entry;
     conv.sessionError = error;
     conv.entry = composeEntry(conv, target);
-    if (!before || before.source !== "terminal" || before.sessionError !== error || before.pendingHistory !== conv.entry.pendingHistory) {
+    if (
+      !before ||
+      noMatch ||
+      before.source !== "terminal" ||
+      before.sessionError !== error ||
+      before.pendingHistory !== conv.entry.pendingHistory ||
+      before.messages.length !== conv.entry.messages.length
+    ) {
       this.hooks.changed(conv, cx, "session");
     }
     return error ? "failed" : "ok";
@@ -559,6 +944,7 @@ export class ConversationSync {
 
   trackWatchPaths(conv: Conversation, session: Session) {
     const paths = [session.path, session.dir].filter((path): path is string => !!path);
-    if (JSON.stringify(paths) !== JSON.stringify(conv.watch.paths)) conv.watch = { paths, sig: null };
+    // The extractor can also watch goal files and subagent status alongside the transcript.
+    if (!paths.length || paths.some((path, i) => conv.watch.paths?.[i] !== path)) conv.watch = { paths, sig: null };
   }
 }

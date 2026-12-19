@@ -1,5 +1,5 @@
 import type { ComposerState } from "../mods/agent-chat/chat/composer-state.ts";
-import type { Range, Lookup } from "../mods/agent-chat/core/types.ts";
+import type { Range, Lookup, Receipt } from "../mods/agent-chat/core/types.ts";
 import type { Parsed, Picker } from "../mods/agent-chat/screen/types.ts";
 export type Target = {
   address: string;
@@ -19,29 +19,51 @@ export type Tick = (cx: object) => void;
 type Row = { id: string; blocks: { text: string }[] };
 export type Conv = {
   address: string;
+  agentKey: string | null;
   alive: boolean;
   epoch: number;
+  turnLimit: number;
   receipts: object[];
+  sending: { start: number; delayed: boolean } | null;
+  sessionCheck: { screenRead: boolean } | null;
+  checkResumedScreen: (view: string | null) => void;
+  compactHistory: () => void;
+  lastResolvedSession: string | null;
+  lookup: Lookup | null;
+  sessionError: string | null;
   session: ({ id: string; messages: object[] } & Record<string, unknown>) | null;
   watch: object;
   lane: Record<string, boolean>;
   screenRead: { key: string | null };
-  viewTrust: { checkedAt: number; usable: () => boolean };
+  viewTrust: { checkedAt: number; usable: () => boolean; record: (matches: boolean) => boolean };
   screen: { rawText: string; parsed: Parsed };
   reset: { clearedSessions: Set<string>; turn: number };
-  clear: (reset: object) => void;
-  get entry(): { messages: Row[]; sessionId: string; source: string };
+  startOver: (turn: number, baseline: string[]) => void;
+  clear: (reset: object | null) => void;
+  get entry(): {
+    messages: Row[];
+    sessionId: string | null;
+    source: string;
+    error: string | null;
+    sessionError?: string | null;
+    pendingHistory?: boolean;
+  };
   set entry(entry: object | null);
 };
 export type Sync = {
+  lookupFor: (conv: Conv, target: Target, force: boolean) => Lookup;
+  applySession: (conv: Conv, target: Target, lookup: Lookup, result: object, cx: object) => string;
   applyScreen: (conv: Conv, target: Target, read: object, control: object | null, cx: object) => void;
   requestRead: (conv: Conv, cx: object, force?: boolean) => void;
   prefetch: (conv: Conv, target: Target, cx: object) => Promise<void>;
   pollScreen: (conv: Conv, target: Target, cx: object) => void;
   fetchAndApply: (conv: Conv, cx: object, watch: boolean) => Promise<string>;
   readOnce: (conv: Conv, cx: object) => void;
+  runLane: (conv: Conv, cx: object) => void;
 };
 export type SyncModule = {
+  controlEpoch: (target: Target) => string;
+  pendingBlockedRequest: (target: Target, entry: Conv["entry"]) => boolean;
   ConversationSync: new (
     host: { terminalRows: (addr: string, from: number, count: number) => unknown; hc: (args: string[]) => unknown; readTextFile: unknown },
     hooks: { target: (c: Conv) => Target | null; visible: () => boolean; changed: (c: Conv, cx: object, kind: string) => void },
@@ -117,7 +139,7 @@ export type NativeChat = {
   syncAnswer: (target: Target, entry: object | null) => void;
   saveAnswer: () => void;
   sendMessage: (cx: object, request?: object) => void;
-  promptReceipt: (addr: string, text: string) => object;
+  promptReceipt: (addr: string, text: string) => Receipt;
   recordSentPrompt: (addr: string, text: string, cx: object, receipt: object) => void;
   ownsPromptReceipt: (addr: string, receipt: object) => boolean;
   verifiedAction: (request: Target, action: object, cx: object | null) => Promise<unknown>;

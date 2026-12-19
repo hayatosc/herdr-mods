@@ -67,6 +67,11 @@ export type Position = {
 };
 export type Screen = {
   parsed: Parsed;
+  piDelivery?: string | undefined;
+  columns?: number | undefined;
+  copilotStatusLine?: boolean;
+  selectingSession?: boolean;
+  turn: number | null;
   status: string | null;
   epoch: string;
   rawText: string;

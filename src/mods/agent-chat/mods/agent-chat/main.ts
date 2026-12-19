@@ -466,8 +466,8 @@ export default class AgentChat extends View {
     return this.frameSnapshot ?? liveSnapshot({ spaces, panes, terminals, agents, focused });
   }
 
-  buildTargetRecord(address: string) {
-    return targetRecord(this.liveData(), address);
+  buildTargetRecord(address: string, live = this.liveData()) {
+    return targetRecord(live, address);
   }
 
   resolveActiveTarget() {
@@ -799,9 +799,11 @@ export default class AgentChat extends View {
    */
   prefetchHidden(cx: Context) {
     if (this.prefetching || checking() || props()?.overlay) return;
-    for (const term of this.liveData().terminals) {
-      if (term.address === this.currentAddress) continue;
-      const target = this.buildTargetRecord(term.address);
+    const live = this.liveData();
+    this.store.pruneClosed(live.terminals, this.currentAddress);
+    for (const term of live.terminals) {
+      if (term.address === this.currentAddress || !this.store.canPrefetch(term.address)) continue;
+      const target = this.buildTargetRecord(term.address, live);
       if (!target?.isAgent || !this.isConversationTarget(target)) continue;
       const { conv } = this.store.sync(target);
       if (!conv?.agentKey || conv.prefetchedSeq === target.seq) continue;
@@ -1094,7 +1096,7 @@ export default class AgentChat extends View {
       this.openCommands(active);
       return;
     }
-    conv.startOver(active.turn ?? 0, terminalResetBaseline(before?.rawText ?? ""), [before?.sessionId]);
+    conv.startOver(active.turn ?? 0, terminalResetBaseline(before?.rawText ?? ""));
     this.followLatest(cx);
   }
 
@@ -1125,8 +1127,18 @@ export default class AgentChat extends View {
   }
 
   promptReceipt(addr: string, text: string) {
-    const receipt = createPromptReceipt(this.entryOf(addr), text, "sent-" + ++this.sendSerial);
-    return { ...receipt, owner: this.conversation(addr)?.capture() ?? null };
+    const conv = this.conversation(addr);
+    const prompt =
+      conv?.agentKey === "pi"
+        ? text.replace(/^(!{1,2})[ \t]+(?=\S)/u, "$1")
+        : conv?.agentKey === "codex"
+          ? text.replace(/^![ \t]+(?=\S)/u, "!")
+          : text;
+    const receipt = createPromptReceipt(this.entryOf(addr), prompt, "sent-" + ++this.sendSerial);
+    const grid = conv?.screen;
+    if (grid?.turn != null && (conv?.agentKey === "pi" || conv?.agentKey === "grok" || conv?.agentKey === "copilot"))
+      receipt.terminalTurn = grid.turn + (grid.status === "working" ? 1 : 0);
+    return { ...receipt, owner: conv?.capture() ?? null };
   }
 
   ownsPromptReceipt(addr: string, receipt: OwnedReceipt) {
@@ -1140,7 +1152,10 @@ export default class AgentChat extends View {
     if (!this.ownsPromptReceipt(addr, receipt)) return;
     const conv = this.conversation(addr);
     if (!conv) return;
-    conv.receipts = [...conv.receipts, receipt].slice(-12);
+    const grid = conv.agentKey === "pi" && !conv.session ? conv.screen : null;
+    // In a terminal-only Pi chat the visible prompts still need their receipts to identify the speaker.
+    const visible = grid?.parsed.messages.filter((row) => row.role === "user").length ?? 0;
+    conv.receipts = [...conv.receipts, receipt].slice(-12 - visible);
     const target = this.liveTargetOf(conv);
     if (target) conv.entry = composeEntry(conv, target);
     if (this.currentAddress === addr) this.followLatest(cx);
@@ -1532,7 +1547,7 @@ export default class AgentChat extends View {
     }
     const machine = machineOf(addr);
     const wsl = Boolean(settings()?.wsl);
-    const batch = { available, paths: new Set(droppedPaths) };
+    const batch = { available, paths: new Set(droppedPaths), pastes: [] };
     this.attachingTo.set(addr, batch);
     const current = () => this.attachingTo.get(addr) === batch && available();
     cx.notify();
