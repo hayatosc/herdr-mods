@@ -362,6 +362,39 @@ await test("only modified Enter submits a textarea and plain Enter can complete 
   );
 });
 
+await test("retyping a dismissed file trigger opens a new list without applying the old Tab", () => {
+  const { view } = initializedView();
+  const active = { address: "t1", cwd: "/project" };
+  const files = { paths: [] as string[], loading: true, expires: Infinity };
+  const cx = { notify() {} };
+  Object.assign(view, {
+    currentAddress: active.address,
+    composerFocused: true,
+    waitingForChoice: () => false,
+    fileIndexes: new Map([[JSON.stringify([null, active.cwd]), files]]),
+    insertMention: () => assert.fail("the cancelled Tab completed a new mention"),
+    saveCurrentDraft() {},
+    suggestList: { scroll_to_item() {} },
+    draftContextOwner: () => () => true,
+  });
+  Object.assign(view.composer, input("確認 @"));
+  const change = required(view.composer.events.get("change"));
+  const type = (value: string) => {
+    view.composer.set_value(value);
+    change({}, cx);
+  };
+  assert.equal(view.handleMenuAction("complete", active, cx), true);
+  assert.equal(view.handleMenuAction("dismiss", active, cx), true);
+  assert.equal(view.composerControls().draft, null);
+  type("確認 ");
+  type("確認 @");
+  assert.ok(view.composerControls().draft);
+  files.paths.push("old.md");
+  files.loading = false;
+  view.resumeCompletion(files, cx);
+  assert.equal(view.composer.value(), "確認 @");
+});
+
 await test("resuming two conversations on one terminal switches drafts without resetting a selection on every poll", () => {
   const view = new AgentChat();
   const target = { address: "t1", app: "opencode", status: "idle", processId: 42 };

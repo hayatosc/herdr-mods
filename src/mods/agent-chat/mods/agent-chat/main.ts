@@ -153,6 +153,7 @@ import {
   CHAT_KEY,
   MENTION_KEY,
   checkedAttachmentPath,
+  completionEnd,
   localAttachmentPath,
   matchingFiles,
   panelMention,
@@ -260,6 +261,8 @@ export default class AgentChat extends View {
   cacheDirty = new Map<Conversation, boolean>();
   previousAddress: string | null = null;
   fileIndexes = new Map<string, FileIndex>();
+  visibleSuggestions: Suggestion[] = [];
+  #pendingCompletion: { index: FileIndex; apply: (cx: Context) => void } | null = null;
   rowHeights = new Map<string, number>();
   rowWindow: ReturnType<typeof transcriptWindow> = null;
   pendingRowSizes = new Map<string, Size>();
@@ -386,6 +389,7 @@ export default class AgentChat extends View {
     this.liveOutput = cx.new(LivePartView, { draw: () => this.drawLiveOutput() });
 
     this.composer.on("change", (_e, cx) => {
+      this.#pendingCompletion = null;
       if (!this.#dismissedTrigger?.completed) this.#dismissedTrigger = null;
       const before = this.#draftSnapshot;
       const automatic =
@@ -523,34 +527,56 @@ export default class AgentChat extends View {
     );
   }
 
+  filesTarget(active: Target | null) {
+    return this.isConversationTarget(active) && this.isChatShown() && this.acceptsFiles(active)
+      ? { address: active.address, cwd: active.cwd ?? null, on: machineOf(active.address) }
+      : null;
+  }
+
   syncFilesPanel(active: Target | null, cx: Context) {
     if (!this.publishesToFiles()) return;
-    const shown = this.isConversationTarget(active) && this.isChatShown();
-    const want = shown ? { address: active.address, cwd: active.cwd ?? null } : null;
+    const want = this.filesTarget(active);
     const have = shared(CHAT_KEY);
-    if (want?.address !== field(have, "address") || want?.cwd !== field(have, "cwd")) {
+    if (want?.address !== field(have, "address") || want?.cwd !== field(have, "cwd") || want?.on !== field(have, "on")) {
       // setShared re-renders every mod, so it waits until this frame is drawn.
-      cx.timer.after(0, () => setShared(CHAT_KEY, want));
+      cx.timer.after(0, () => {
+        const current = this.active();
+        if (current?.address !== active?.address || current?.cwd !== active?.cwd) return;
+        setShared(CHAT_KEY, this.filesTarget(current));
+      });
     }
-    const request = shown ? shared(MENTION_KEY) : null;
+    const request = shared(MENTION_KEY);
     if (!active || !isRecord(request) || typeof request.id !== "string" || !request.id || request.id === this.handledMention) return;
     this.handledMention = request.id;
+    const current = want ? this.draftContextOwner(active) : null;
     const target = { address: active.address, cwd: active.cwd ?? null, machine: machineOf(active.address) };
     cx.timer.after(0, (cx) => {
       if (field(shared(MENTION_KEY), "id") === request.id) setShared(MENTION_KEY, null);
+      if (!current?.()) return;
       const text = panelMention(request, target, Date.now());
       if (text) this.insertMention(text, cx);
     });
   }
 
-  insertMention(text: string, cx: Context) {
-    const { active } = this.resolveActiveTarget();
-    if (!this.isConversationTarget(active) || active.address !== this.currentAddress) return;
+  insertMention(file: string | Suggestion, cx: Context, token?: Mention) {
+    const active = this.currentTarget();
+    if (!active) return;
     const draft = this.composer.value();
-    const { start, end } = this.composer.selected_range();
-    const lead = start > 0 && !/\s$/u.test(draft.slice(0, start)) ? " " : "";
-    const tail = /^\s/u.test(draft.slice(end)) ? "" : " ";
-    this.composer.replace(lead + text + tail);
+    const text = typeof file === "string" ? file : file.dispatch;
+    const { start, end: selectedEnd } = token ?? this.composer.selected_range();
+    const end = token && typeof file !== "string" ? completionEnd(draft, token, file.name) : selectedEnd;
+    const lead = !token && start > 0 && !/\s$/u.test(draft.slice(0, start)) ? " " : "";
+    const after = draft.slice(end);
+    const space = /^[^\S\r\n]/u.test(after);
+    const pad = !after || (!token && !/^[\s\p{P}]/u.test(after));
+    if (token) this.composer.set_selected_range({ start, end });
+    this.composer.replace(lead + text + (pad ? " " : ""));
+    if (space) {
+      // Undo selects the replaced range. Keep the separator outside that edit.
+      const caret = start + lead.length + text.length + 1;
+      this.composer.set_selected_range({ start: caret, end: caret });
+    }
+    this.dismissMention(this.mentionTrigger(), true);
     this.composer.focus();
     this.saveCurrentDraft();
     cx.notify();
@@ -699,6 +725,7 @@ export default class AgentChat extends View {
     this.restoreEditor(this.composer, this.draftStore.draft(nextAddr), immediate ? undefined : cx);
     this.highlightedCommand = null;
     this.#dismissedTrigger = null;
+    this.#pendingCompletion = null;
     this.stickToBottom = !this.restorePosition;
     this.pendingScrollBottom = this.stickToBottom;
     this.scrollLockUntil = Date.now() + 900;
@@ -734,6 +761,7 @@ export default class AgentChat extends View {
     }
     this.answerScreen = null;
     this.pendingSlash = null;
+    this.#pendingCompletion = null;
     this.#dismissedTrigger = null;
     this.highlightedCommand = null;
     // The fresh screen and the write acknowledgement can arrive in either order.
@@ -836,6 +864,7 @@ export default class AgentChat extends View {
     this.restoreEditor(this.composer, draft);
     this.sendErrors.delete(address);
     this.pendingSlash = null;
+    this.#pendingCompletion = null;
     this.dismissMention();
     this.composer.focus();
     cx.notify();
@@ -1867,6 +1896,7 @@ export default class AgentChat extends View {
   }
 
   dismissMention(draft = this.mentionTrigger(), completed = false) {
+    this.#pendingCompletion = null;
     if (draft) this.#dismissedTrigger = { ...draft, value: this.composer.value(), completed };
   }
 
@@ -1897,11 +1927,19 @@ export default class AgentChat extends View {
         } finally {
           entry.expires = Date.now() + (entry.error ? 15000 : 60000);
           entry.loading = false;
+          this.resumeCompletion(entry, cx);
           cx.notify();
         }
       }),
     );
     return entry;
+  }
+
+  resumeCompletion(index: FileIndex, cx: Context) {
+    const pending = this.#pendingCompletion;
+    if (index.loading || pending?.index !== index) return;
+    this.#pendingCompletion = null;
+    pending.apply(cx);
   }
 
   suggestions(target: Target, draft: Mention, cx: Context, refresh = false) {
@@ -1927,6 +1965,7 @@ export default class AgentChat extends View {
             }
             index.items = best;
             index.searching = false;
+            this.resumeCompletion(index, cx);
             cx.notify();
           }),
         );
@@ -1996,14 +2035,30 @@ export default class AgentChat extends View {
       const transfer = this.currentTransfer();
       if (draft.slash && transfer?.value === draft.query) this.retractCommand(transfer);
     } else {
-      const { items } = this.suggestions(target, draft, cx);
+      const { index: files, items, loading } = this.suggestions(target, draft, cx);
       const complete = action === "complete" || action === "activate";
+      if (files && loading && complete && (!items.length || items !== this.visibleSuggestions)) {
+        const choice = requested === undefined ? this.highlightedCommand : requested;
+        const current = this.draftContextOwner(target);
+        const value = this.composer.value();
+        this.#pendingCompletion = {
+          index: files,
+          apply: (cx) => {
+            if (!this.composerFocused || !current() || this.composer.value() !== value) return;
+            const token = this.mentionTrigger();
+            if (token?.start !== draft.start || token.query !== draft.query) return;
+            if (!this.handleMenuAction(action, target, cx, false, choice) && !choice && action === "activate") this.composer.replace("\n");
+          },
+        };
+        return true;
+      }
       if (!items.length) return false;
+      this.#pendingCompletion = null;
       const index = this.suggestionIndex(items);
       if (complete) {
         const selected = requested ? items.find((item) => item.id === requested) : items[requested === null ? 0 : index];
         if (!selected) return false;
-        this.completeCommand(selected, draft, cx);
+        this.insertMention(selected, cx, draft);
         return true;
       }
       const step = action === "next" ? 1 : -1;
@@ -2013,15 +2068,6 @@ export default class AgentChat extends View {
     }
     cx.notify();
     return true;
-  }
-
-  completeCommand(item: Suggestion, draft: Mention, cx: Context) {
-    const text = this.composer.value();
-    const end = draft.end + (text[draft.end] === " " ? 1 : 0);
-    this.composer.set_selected_range({ start: draft.start, end });
-    this.composer.replace(item.dispatch + " ");
-    this.composer.focus();
-    cx.notify();
   }
 
   openUnderlyingTerminal(target: Target | null) {
@@ -4743,6 +4789,7 @@ export default class AgentChat extends View {
     const commandInput = draft?.slash && commands && this.composerFocused && !commandBusy;
     const canSuggest = Boolean(draft && !draft.slash && !waitingForChoice && canAttach);
     const { items, loading, error } = canSuggest && draft ? this.suggestions(active, draft, cx, openingMention) : { items: [] };
+    this.visibleSuggestions = items;
     const room = Math.max(
       56,
       (this.bodyHeight - this.headerHeight - (inputShown ? this.inputHeight : 0)) / this.zoom - 54 - (this.stickToBottom ? 0 : 32),

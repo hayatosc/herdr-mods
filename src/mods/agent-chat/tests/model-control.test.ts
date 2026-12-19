@@ -992,6 +992,33 @@ await test("Escape dismisses an empty or failed file search before the dialog wi
   assert.equal(dismissed, 3);
 });
 
+await test("Tab and Enter accept the displayed file while its folder refreshes", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t7", app: "pi", status: "idle", cwd: "/project" };
+  const draft = { start: 3, end: 8, query: "test" };
+  const items = [{ id: "file:test.txt", name: "test.txt", dispatch: "@test.txt" }];
+  const index = { paths: ["test.txt"], loading: true };
+  const accepted: string[] = [];
+  globalThis.drawn = new Map();
+  t.after(() => Reflect.deleteProperty(globalThis, "drawn"));
+  Object.assign(view, {
+    currentAddress: active.address,
+    composerFocused: true,
+    composerControls: () => ({ hasText: true, draft }),
+    mentionTrigger: () => draft,
+    draftContextOwner: () => () => true,
+    suggestions: () => ({ items, loading: true, index }),
+    insertMention: (file: { name: string }) => accepted.push(file.name),
+  });
+  for (const action of ["complete", "activate"]) {
+    view.renderComposer({}, active, null, {});
+    assert.ok(drawn.has("file-results"));
+    assert.equal(view.handleMenuAction(action, active, {}, true), true);
+  }
+  assert.deepEqual(accepted, ["test.txt", "test.txt"]);
+});
+
 await test("the editor keeps its press across turn completion but not across conversations", (t) => {
   const view = new Chat();
   view.init({}, { focus_handle: () => ({}), new: () => ({}) });

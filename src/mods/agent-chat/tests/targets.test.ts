@@ -353,6 +353,77 @@ await test("the stack controller rechecks deferred selection, keeps explicit ter
   assert.deepEqual(calls.slice(before), [["layout.select", { stack: stack.id, child: "chat" }]]);
 });
 
+await test("Files can address only the visible chat, including across a deferred tab or process switch", (t) => {
+  const view = new Chat();
+  const stack = { id: "main-stack", active: "chat" };
+  const state = new Map<string, unknown>();
+  const fixture = {
+    layout: stack,
+    props: { stack: stack.id },
+    run: (_name: string, args: { child: string }) => {
+      stack.active = args.child;
+    },
+  };
+  Object.assign(globalThis, { fixture, testSharedState: state });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "testSharedState");
+  });
+  const first = { address: "r/t1", app: "pi", processId: 101, cwd: "/repo", status: "idle", program: { agent: true } };
+  let active = first;
+  const timers: Tick[] = [];
+  const cx = { notify() {}, timer: { after: (_ms: number, callback: Tick) => timers.push(callback) } };
+  const flush = () => {
+    for (const timer of timers.splice(0)) timer(cx);
+  };
+  const insertions: string[] = [];
+  Object.assign(view, {
+    resolveActiveTarget: () => ({ active }),
+    insertMention: (text: string) => insertions.push(text),
+    rawChoices: new ComposerState(null),
+    currentAddress: first.address,
+  });
+  seed(view, first);
+  view.syncFilesPanel(first, cx);
+  flush();
+  assert.deepEqual(state.get("agent-chat.chat"), { address: first.address, cwd: "/repo", on: "r" });
+  const request = (id: string) => {
+    state.set("agent-chat.mention", { id, address: first.address, path: "/repo/README.md", on: "r", at: Date.now() });
+    view.syncFilesPanel(first, cx);
+  };
+  request("first");
+  flush();
+  assert.deepEqual(insertions, ["@README.md"]);
+  request("during-transition");
+  active = { ...first, status: "blocked" };
+  view.syncFilesPanel(active, cx);
+  flush();
+  assert.equal(state.get("agent-chat.chat"), null);
+  assert.equal(state.get("agent-chat.mention"), null);
+  assert.deepEqual(insertions, ["@README.md"]);
+  active = first;
+  Object.assign(view, { answer: { address: active.address } });
+  request("during-answer");
+  flush();
+  Object.assign(view, { answer: null });
+  view.syncFilesPanel(active, cx);
+  flush();
+  assert.deepEqual(state.get("agent-chat.chat"), { address: first.address, cwd: "/repo", on: "r" });
+  assert.deepEqual(insertions, ["@README.md"]);
+  request("second");
+  active = { ...first, address: "r/t2" };
+  view.currentAddress = active.address;
+  flush();
+  active = first;
+  view.currentAddress = first.address;
+  request("third");
+  seed(view, { ...first, processId: 202 });
+  flush();
+  assert.deepEqual(insertions, ["@README.md"]);
+  view.switchStack("terminal", cx);
+  assert.equal(stack.active, "main");
+  assert.equal(state.get("agent-chat.chat"), null);
+});
+
 await test("palette commands go to the open chat dialog, and a command reaches the shown terminal's own editor", async (t) => {
   const active = { address: "r/t1", app: "codex", processId: 34, program: { agent: true } };
   const stack = { id: "main-stack", active: "main" };
@@ -508,6 +579,62 @@ await test("quoting an excerpt replaces the selected draft text in one native ed
   view.appendContext("> reply🌿", { notify() {} });
   assert.equal(value, "前📝\n\n> 引用\n\n後\n\n> reply🌿\n\n");
   assert.equal(range.start, value.length);
+});
+
+await test("file completion and undo preserve adjacent prose and line references outside the edit", () => {
+  for (const separator of [" ", "　", "、", "。", "）", ", ", ". ", ":2-8 ", "\n", "の"]) {
+    const active = { address: "t7", cwd: "/project" };
+    let value = "前半 🐱、@10-edit" + separator + "後半 🐈";
+    const cursor = value.indexOf("edit");
+    let range = { start: cursor, end: cursor };
+    const replaced: string[] = [];
+    const view = Object.assign(new Chat(), {
+      currentAddress: active.address,
+      resolveActiveTarget: () => ({ active }),
+      isConversationTarget: () => true,
+      waitingForChoice: () => false,
+      saveCurrentDraft() {},
+      fileIndexes: new Map([[JSON.stringify([null, active.cwd]), { paths: ["10-edit 🐾.md"], expires: Infinity }]]),
+      composer: {
+        value: () => value,
+        selected_range: () => range,
+        set_selected_range: (next: typeof range) => {
+          range = next;
+        },
+        focus() {},
+        replace(text: string) {
+          replaced.push(value.slice(range.start, range.end));
+          value = value.slice(0, range.start) + text + value.slice(range.end);
+          range = { start: range.start + text.length, end: range.start + text.length };
+        },
+      },
+    });
+    assert.equal(view.handleMenuAction("complete", active, { notify() {} }, true), true);
+    assert.deepEqual(replaced, ["@10-edit"]);
+    assert.equal(value, '前半 🐱、@"10-edit 🐾.md"' + separator + "後半 🐈");
+    const caret = value.indexOf(separator + "後半") + Number(separator === " " || separator === "　");
+    assert.deepEqual(range, { start: caret, end: caret });
+  }
+});
+
+await test("redoing a completed reference keeps Enter available without hiding suggestions for other edits", () => {
+  const active = { address: "t7", cwd: "/project" };
+  let value = "@notes.md。次";
+  const completed = value;
+  const end = value.indexOf("。");
+  const view = Object.assign(new Chat(), {
+    currentAddress: active.address,
+    waitingForChoice: () => false,
+    composer: { value: () => value, selected_range: () => ({ start: end, end }) },
+    fileIndexes: new Map([[JSON.stringify([null, active.cwd]), { paths: ["notes.md"], expires: Infinity }]]),
+    suggestList: { scroll_to_item() {} },
+  });
+  const action = (key: string) => view.handleMenuAction(key, active, { notify() {} }, true);
+  assert.equal(action("dismiss"), true);
+  value = "@notes.md。別";
+  assert.equal(action("next"), true);
+  value = completed;
+  assert.equal(action("activate"), false);
 });
 
 await test("machine-local labels on a remote child resolve to that machine's workspace", () => {
@@ -780,6 +907,87 @@ await test("a slow file refresh keeps the last project matches available while r
     ["a-renamed"],
   );
   assert.equal(timers.length, 0);
+});
+
+await test("completion during an index read waits for ranking and only edits the same focused draft", async () => {
+  for (const scenario of [
+    "tab",
+    "enter",
+    "rename",
+    "renamed choice",
+    "edit",
+    "escape",
+    "blur",
+    "move",
+    "switch",
+    "no match",
+    "no match enter",
+  ]) {
+    const active = { address: "t1", cwd: "/repo" };
+    let value = "確認 @spec";
+    let start = value.length;
+    const timers: Tick[] = [];
+    const tasks: Promise<void>[] = [];
+    const cx = {
+      timer: { after: (_ms: number, fn: Tick) => timers.push(fn) },
+      spawn: (fn: Task) => tasks.push(Promise.resolve(fn(cx))),
+      sleep: async () => {},
+      notify() {},
+    };
+    const fixture: Fixture = {
+      exec: async () => ({
+        code: 0,
+        stdout:
+          Array.from({ length: 1200 }, (_, i) => "? doc" + i + "\0").join("") + (scenario.startsWith("no match") ? "" : "? spec.md\0"),
+      }),
+    };
+    Object.assign(globalThis, { fixture });
+    const view = Object.assign(new Chat(), {
+      currentAddress: active.address,
+      resolveActiveTarget: () => ({ active }),
+      composerFocused: true,
+      isConversationTarget: () => true,
+      waitingForChoice: () => false,
+      draftContextOwner: () => () => scenario !== "switch",
+      saveCurrentDraft() {},
+      composer: {
+        value: () => value,
+        selected_range: () => ({ start, end: start }),
+        set_selected_range: (range: { start: number }) => {
+          start = range.start;
+        },
+        focus() {},
+        replace(text: string) {
+          value = value.slice(0, start) + text;
+          start = value.length;
+        },
+      },
+    });
+    if (scenario.startsWith("rename")) {
+      view.fileIndexes.set(JSON.stringify([null, active.cwd]), { paths: ["spec-old.md"], expires: 0 });
+      if (scenario === "renamed choice") Object.assign(view, { highlightedCommand: "file:spec-old.md" });
+    }
+    const action = scenario.endsWith("enter") ? "activate" : "complete";
+    assert.equal(view.handleMenuAction(action, active, cx), true);
+    assert.equal(value, "確認 @spec");
+    if (scenario === "escape") view.handleMenuAction("dismiss", active, cx);
+    if (scenario === "edit") value += " later";
+    if (scenario === "blur") view.composerFocused = false;
+    if (scenario === "move") start--;
+    while (timers.length) {
+      required(timers.shift())(cx);
+      await Promise.all(tasks);
+    }
+    const expected =
+      scenario === "tab" || scenario === "enter" || scenario === "rename"
+        ? "確認 @spec.md "
+        : scenario === "edit"
+          ? "確認 @spec later"
+          : scenario === "no match enter"
+            ? "確認 @spec\n"
+            : "確認 @spec";
+    assert.equal(value, expected, scenario);
+  }
 });
 
 await test("large file menus yield outside render and a late search cannot replace a newer query", async () => {
