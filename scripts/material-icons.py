@@ -5,7 +5,7 @@ Usage: python scripts/material-icons.py [--force]
 The icons are not kept in the repository: `mise run deploy` runs this to put
 them in each mod's `material/` folder (Git-ignored) from the pinned npm
 package, downloaded once into the cache and checked against its integrity
-hash. `material-icons.js`, the name-to-icon tables, is kept in each mod: it
+hash. `material-icons.js`, the name lists for each icon, is kept in each mod: it
 comes out the same from the pinned package, so a diff there means the lists
 below changed. Only icons for the names below are written; the full set is
 over 5 MB. A stamp skips the work while the version and this script are
@@ -236,10 +236,14 @@ def main():
                 used.add(icon)
         names = pick(manifest["fileNames"], FILE_NAMES)
         folders = pick(manifest["folderNames"], FOLDERS)
+        if not all(icon.startswith("folder-") for icon in folders.values()):
+            sys.exit("Folder icon names no longer match the folder- prefix")
         open_folders = pick(manifest["folderNamesExpanded"], FOLDERS)
+        if open_folders != {name: f"{icon}-open" for name, icon in folders.items()}:
+            sys.exit("Expanded folder icon names no longer match the -open suffix")
 
         # Light themes swap some icons for darker variants (`<icon>_light`).
-        light_icons = {}
+        light_icons: dict[str, str] = {}
         for section in (
             "fileExtensions",
             "fileNames",
@@ -247,13 +251,13 @@ def main():
             "folderNamesExpanded",
         ):
             for icon in light.get(section, {}).values():
-                base = icon[: -len("_light")] if icon.endswith("_light") else None
-                if base in used:
+                base = icon.removesuffix("_light")
+                if base != icon and base in used:
                     light_icons[base] = icon
         for key in ("file", "folder", "folderExpanded"):
             icon = light.get(key)
             if icon and icon.endswith("_light"):
-                light_icons[icon[: -len("_light")]] = icon
+                light_icons[icon.removesuffix("_light")] = icon
 
         definitions = manifest["iconDefinitions"]
         icons = {}
@@ -266,8 +270,14 @@ def main():
                 sys.exit(f"refusing icon with active content: {icon}")
             icons[icon] = text
 
-    def table(name, value):
-        body = json.dumps(dict(sorted(value.items())), indent=0, separators=(",", ": "))
+    def table(name, value, prefix=""):
+        groups: dict[str, list[str]] = {}
+        for alias, icon in sorted(value.items()):
+            if " " in alias:
+                sys.exit(f"Unexpected space in icon alias: {alias}")
+            groups.setdefault(icon.removeprefix(prefix), []).append(alias)
+        aliases = {key: " ".join(names) for key, names in sorted(groups.items())}
+        body = json.dumps(aliases, indent=0, separators=(",", ": "))
         return f"export const {name} = {body};\n"
 
     script = (
@@ -276,9 +286,8 @@ def main():
         f"export const DEFAULTS = {json.dumps({'file': manifest['file'], 'folder': manifest['folder'], 'folderOpen': manifest['folderExpanded']})};\n"
         + table("EXTENSIONS", extensions)
         + table("FILE_NAMES", names)
-        + table("FOLDERS", folders)
-        + table("FOLDERS_OPEN", open_folders)
-        + table("LIGHT", light_icons)
+        + table("FOLDERS", folders, "folder-")
+        + f"export const LIGHT = {json.dumps(sorted(light_icons), indent=0)};\n"
     )
     for mod in TARGETS:
         out = mod / "material"
