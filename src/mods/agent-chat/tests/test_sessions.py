@@ -156,6 +156,60 @@ class SessionTests(unittest.TestCase):
         )
         self.assertEqual(patch["lines"][-2:], ["-Status: pending", "+Status: ready"])
 
+    def test_history_continuations_are_limited_to_private_reply_files(self):
+        state = self.home / ".herdr-agent-chat-state"
+        state.mkdir(mode=0o700)
+        other = state / "chk-example.json"
+        other.write_bytes(b"private")
+        reply = state / "reply-example.part"
+        reply.write_bytes(b"snapshot")
+        reply.chmod(0o600)
+        for args in [
+            {"readReply": other.name},
+            {"readReply": "../reply-example.part"},
+            {"readReply": reply.name, "offset": -1},
+            {"readReply": reply.name, "offset": True},
+        ]:
+            with (
+                self.subTest(args=args),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                self.extract("pi", **args)
+        if os.name == "posix":
+            link = state / "reply-link.part"
+            link.symlink_to(reply)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.extract("pi", readReply=link.name, offset=1)
+            reply.chmod(0o644)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.extract("pi", readReply=reply.name, offset=1)
+        self.assertEqual(other.read_bytes(), b"private")
+        self.assertEqual(reply.read_bytes(), b"snapshot")
+
+    def test_feed_yields_an_oversized_utf8_update_to_the_history_reader(self):
+        answer = "花🌸" * 155000
+        log = self.pi_file(
+            "feed.jsonl",
+            [
+                {"type": "message", "message": {"role": role, "content": body}}
+                for role, body in [("user", "確認"), ("assistant", answer)]
+            ],
+        )
+        args = {
+            "piSessionArgs": ["--session", str(log)],
+            "watch": {"paths": [str(log)], "sig": None, "timeoutMs": 0},
+        }
+        end = self.extract(
+            "pi", **args, feed={"key": "0123abcd", "id": "large", "seconds": 1}
+        )
+        self.assertTrue(end.get("needsRead"), end)
+        self.assertFalse(
+            list((self.home / ".herdr-agent-chat-state").glob("feed-0123abcd.*"))
+        )
+        direct = self.extract("pi", **args, pageReply=True)
+        self.assertEqual(direct["sessionId"], log.name)
+        self.assertEqual(direct["messages"][-1]["blocks"][-1]["text"], answer)
+
     def test_feed_publishes_each_change_once_and_yields_to_a_successor(self):
         uid = str(uuid4())
         sessions = self.home / ".claude/sessions"
@@ -182,6 +236,11 @@ class SessionTests(unittest.TestCase):
         )
         state = Path(first["stateDir"])
         self.assertEqual(state, self.home / ".herdr-agent-chat-state")
+        abandoned = state / "reply-abandoned.part"
+        pending = state / "reply-pending.part"
+        abandoned.touch()
+        os.utime(abandoned, (1, 1))
+        pending.touch()
         req = {
             "agent": "claude",
             "cwd": "/repo",
@@ -226,6 +285,8 @@ class SessionTests(unittest.TestCase):
         while not head() and time.monotonic() < deadline:
             time.sleep(0.02)
         published = head()
+        self.assertFalse(abandoned.exists())
+        self.assertTrue(pending.exists())
         entries = json.loads((base.parent / (base.name + ".log")).read_text())[
             "entries"
         ]
@@ -243,10 +304,10 @@ class SessionTests(unittest.TestCase):
         )
 
         # A successor takes the files over; this feed exits without writing or deleting them.
-        (base.parent / (base.name + ".owner")).write_text("two")
-        with log.open("a") as stream:
-            stream.write(say("user", "Third"))
-        self.assertIn('"feedEnded": true', feed.communicate(timeout=10)[0])
+        successor = state / "new-owner"
+        successor.write_text("two")
+        successor.replace(base.parent / (base.name + ".owner"))
+        self.assertIn('"feedEnded": true', feed.communicate(timeout=3)[0])
         self.assertEqual(head(), published)
         self.assertEqual((base.parent / (base.name + ".owner")).read_text(), "two")
         # The feed keeps checkpoints in memory and writes them back when it ends.

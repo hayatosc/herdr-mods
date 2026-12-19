@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -6,13 +7,14 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager, suppress
-from os.path import basename, dirname, isfile, join, normcase
+from os.path import basename, dirname, getmtime, isfile, join, normcase
 
 REQ = json.loads(sys.argv[1])
 
 
 # Remote hc exec wraps stdout in base64 and JSON inside Herdr's 8 MiB limit.
 REPLY_PAGE = 5 * 1024 * 1024
+FEED_LIMIT = 1024 * 1024
 REPLY_NAME = re.compile(r"reply-[A-Za-z0-9_-]+\.part")
 
 
@@ -47,14 +49,35 @@ def _sweep_transfers(root, feed_key=None):
                     os.unlink(path)
 
 
-# Feed: one process keeps extracting as the transcript changes and publishes
-# each result to <key>.log/<key>.head under the state dir, which the view polls
-# with a cheap file read. Starting a process per change costs far more than
-# the extraction itself, and the checkpoints keep each pass incremental.
+def _write_ckpt(cpath, ckpt):
+    d = dirname(cpath)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="chk-", suffix=".part", dir=d)
+        try:
+            with os.fdopen(fd, "wb") as s:
+                s.write(json.dumps(ckpt, separators=(",", ":")).encode("ascii"))
+            os.replace(tmp, cpath)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+        files = []
+        for name in os.listdir(d):
+            if name.startswith("chk-") and name.endswith(".json"):
+                fp = join(d, name)
+                with suppress(OSError):
+                    files.append((getmtime(fp), fp))
+        if len(files) > 16:
+            files.sort(reverse=True)
+            for _, old in files[16:]:
+                with suppress(OSError):
+                    os.unlink(old)
+    except Exception:
+        pass
+
+
 def _run_feed(req):
     import contextlib
     import io
-    import stat
 
     feed = req.pop("feed")
     req.pop("pageReply", None)
@@ -63,14 +86,8 @@ def _run_feed(req):
         r"[0-9a-z-]{1,64}", me
     ):
         raise ValueError("Invalid feed")
-    root = os.path.join(os.path.expanduser("~"), ".herdr-agent-chat-state")
-    os.makedirs(root, mode=0o700, exist_ok=True)
-    info = os.lstat(root)
-    if not stat.S_ISDIR(info.st_mode) or (
-        os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)
-    ):
-        raise PermissionError("State dir must be private to its owner")
-    base = os.path.join(root, "feed-" + key)
+    root = _state_dir()
+    base = join(root, "feed-" + key)
     owner = base + ".owner"
 
     def put(path, text):
@@ -87,35 +104,26 @@ def _run_feed(req):
             return False
 
     put(owner, me)
-    # Feeds of closed views end on their own; their files are swept later.
-    now = time.time()
-    for name in os.listdir(root):
-        if name.startswith("feed-") and not name.startswith("feed-" + key + "."):
-            try:
-                if now - os.stat(os.path.join(root, name)).st_mtime > 3600:
-                    os.unlink(os.path.join(root, name))
-            except OSError:
-                pass
+    _sweep_transfers(root, key)
     with open(__file__, encoding="utf8") as stream:
         code = compile(stream.read(), __file__, "exec")
     deadline = time.monotonic() + min(max(float(feed.get("seconds") or 0), 1), 600)
     watch = req.get("watch") or {}
     paths, sig = watch.get("paths") or [], watch.get("sig")
     entries, seq = [], 0
-    memo, ns = {}, {}
+    needs_read = False
+    memo = {}
 
     def flush():
         import marshal
 
         for cpath, (blob, dirty) in list(memo.items()):
-            write = ns.get("_write_ckpt")
-            if dirty and callable(write):
-                write(cpath, marshal.loads(blob))
+            if dirty:
+                _write_ckpt(cpath, marshal.loads(blob))
                 memo[cpath] = (blob, False)
 
     while time.monotonic() < deadline and owned():
         left = deadline - time.monotonic()
-        # Short waits let a replaced feed notice its successor and exit.
         req["watch"] = {
             "paths": paths,
             "sig": sig,
@@ -129,11 +137,11 @@ def _run_feed(req):
                 "__file__": __file__,
                 "_FEED_CHILD": True,
                 "_FEED_MEMO": memo,
+                "_FEED_OWNER": owner,
+                "_FEED_OWNED": owned,
             }
-            try:
+            with suppress(SystemExit):
                 exec(code, ns)
-            except SystemExit:
-                pass
         try:
             res = json.loads(out.getvalue())
         except ValueError:
@@ -148,19 +156,19 @@ def _run_feed(req):
         entries.append(
             {"seq": seq, "prevRev": req.get("prevRev"), "result": res, "at": now}
         )
-        # The reader polls far more often than this window, so the log stays
-        # small to read, and under readTextFile's 1 MiB limit. A reader that
-        # fell behind sees the gap and restarts the feed from its own state.
+        # readTextFile's 1 MiB limit includes the UTF-8 envelope.
         entries = [e for e in entries[-32:] if now - e["at"] < 3] or entries[-1:]
-        text = json.dumps({"id": me, "entries": entries}, ensure_ascii=False)
-        while len(entries) > 1 and len(text) > 600000:
+        while True:
+            text = _json_text({"id": me, "entries": entries})
+            if len(text) <= FEED_LIMIT // 4 or len(text.encode("utf8")) <= FEED_LIMIT:
+                break
+            if len(entries) == 1:
+                needs_read = True
+                break
             entries.pop(0)
-            text = json.dumps({"id": me, "entries": entries}, ensure_ascii=False)
-        if not owned():
+        if needs_read or not owned():
             break
-        text = re.sub(r"[\ud800-\udfff]", "�", text)
         put(base + ".log", text)
-        # A small log rides in the head, which the reader polls anyway.
         put(
             base + ".head",
             text[:-1] + f',"seq":{seq}}}'
@@ -178,15 +186,15 @@ def _run_feed(req):
             req["prevRev"] = res["rev"]
         if res.get("progressRev"):
             req["progressRev"] = res["progressRev"]
+        if "progressSource" in res:
+            req["progressSource"] = res["progressSource"]
         req["allowDelta"] = bool(req.get("prevSessionId") and req.get("prevRev"))
     flush()
     if owned():
         for suffix in (".log", ".head", ".owner"):
-            try:
+            with suppress(OSError):
                 os.unlink(base + suffix)
-            except OSError:
-                pass
-    print(json.dumps({"ok": True, "feedEnded": True}))
+    print(json.dumps({"ok": True, "feedEnded": True, "needsRead": needs_read}))
     sys.exit(0)
 
 
@@ -194,24 +202,33 @@ if isinstance(REQ.get("feed"), dict) and not globals().get("_FEED_CHILD"):
     _run_feed(REQ)
 
 
-# Long-poll: block until a watched path's stat changes, then extract. Readers
-# take complete JSONL lines only, so a write in progress needs no settling. The
-# caller passes back the signature from its last result, so a write that lands
-# while the previous extraction ran still wakes this call.
+def _wal_commit(wal):
+    # SQLite publishes committed frames in the first 48 bytes of the WAL index
+    # after writing the WAL. Its mtime need not change on a memory-mapped write.
+    index = wal[:-3] + "shm"
+    with suppress(OSError):
+        if stat.S_ISREG(os.lstat(index).st_mode):
+            with open(index, "rb", buffering=0) as stream:
+                return hashlib.blake2s(stream.read(48), digest_size=8).hexdigest()
+    return "-"
+
+
+# Concurrent writes must invalidate the pre-read signature.
 def _watch_sig(paths):
     parts = []
     for path in paths:
         try:
             st = os.stat(path)
             parts.append(f"{st.st_size}:{st.st_mtime_ns}:{st.st_ino}")
+            if path.endswith("-wal") and REQ.get("agent") in ("codex", "opencode"):
+                parts.append(_wal_commit(path))
         except OSError:
             parts.append("-")
     return "|".join(parts)
 
 
 def _inotify(paths):
-    # Wakes on the write itself. The stat signature stays the authority: the fd
-    # only shortens the wait, and filesystems without events fall back to polling.
+    # Only the stat signature identifies a revision.
     if not sys.platform.startswith("linux"):
         return None
     try:
@@ -237,19 +254,19 @@ def _inotify(paths):
 def _wait_for_change(paths, sig, deadline):
     import select
 
-    fd = _inotify(paths)
+    owner, owned = globals().get("_FEED_OWNER"), globals().get("_FEED_OWNED")
+    # Ownership changes wake a sleeping reader but are not transcript revisions.
+    fd = _inotify([*paths, owner] if owner else paths)
     try:
         while True:
             left = deadline - time.monotonic()
-            if left <= 0:
+            if left <= 0 or (owned and not owned()):
                 return sig
             if fd is None:
                 time.sleep(min(left, 0.1))
             elif select.select([fd], [], [], min(left, 1.0))[0]:
-                try:
+                with suppress(OSError):
                     os.read(fd, 65536)
-                except OSError:
-                    pass
             current = _watch_sig(paths)
             if current != sig:
                 return current
@@ -258,12 +275,13 @@ def _wait_for_change(paths, sig, deadline):
             os.close(fd)
 
 
+_WATCH_LIMIT = 256
 _WATCH = REQ.get("watch") if isinstance(REQ.get("watch"), dict) else None
 _WATCH_PATHS = [
     p
     for p in (_WATCH or {}).get("paths") or []
     if isinstance(p, str) and os.path.isabs(p)
-][:4]
+][:_WATCH_LIMIT]
 WATCH_SIG = _watch_sig(_WATCH_PATHS) if _WATCH_PATHS else None
 if _WATCH and _WATCH_PATHS and _WATCH.get("sig") == WATCH_SIG:
     _deadline = (
@@ -283,6 +301,7 @@ if _WATCH and _WATCH_PATHS and _WATCH.get("sig") == WATCH_SIG:
             )
         )
         sys.exit(0)
+
 
 AGENT = REQ.get("agent")
 CWD = os.path.normpath(REQ["cwd"]) if REQ.get("cwd") else ""
@@ -462,44 +481,6 @@ def _save_ckpt(cpath, ckpt):
         memo[cpath] = (marshal.dumps(ckpt, 2), True)
         return
     _write_ckpt(cpath, ckpt)
-
-
-def _write_ckpt(cpath, ckpt):
-    import tempfile
-
-    d = os.path.dirname(cpath)
-    try:
-        fd, tmp = tempfile.mkstemp(prefix="chk-", suffix=".part", dir=d)
-        try:
-            with os.fdopen(fd, "wb") as s:
-                s.write(
-                    json.dumps(ckpt, ensure_ascii=False, separators=(",", ":")).encode(
-                        "utf-8", "surrogatepass"
-                    )
-                )
-            os.replace(tmp, cpath)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        files = []
-        for name in os.listdir(d):
-            if name.startswith("chk-") and name.endswith(".json"):
-                fp = os.path.join(d, name)
-                try:
-                    files.append((os.path.getmtime(fp), fp))
-                except OSError:
-                    pass
-        if len(files) > 16:
-            files.sort(reverse=True)
-            for _, old in files[16:]:
-                try:
-                    os.unlink(old)
-                except OSError:
-                    pass
-    except Exception:
-        pass
 
 
 def _read_complete_lines(path, offset, as_bytes=False):
@@ -3606,6 +3587,8 @@ def _pi_step(
             model = msg.get("model") or model
             provider = msg.get("provider") or provider
             cur = state.ensure_cur(model, o.get("timestamp"))
+            if isinstance(c, str):
+                c = [{"type": "text", "text": c}]
             for b in c if isinstance(c, list) else []:
                 if not isinstance(b, dict):
                     continue
