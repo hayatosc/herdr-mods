@@ -112,6 +112,45 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(result["sessionId"], path.name)
             self.assertEqual([m["text"] for m in result["messages"]], ["This tab"])
 
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "Linux writer-lock ownership")
+    def test_codex_writer_lock_survives_stale_rollout_metadata(self):
+        uid = str(uuid4())
+        locks = self.home / ".codex/thread-writer-locks"
+        locks.mkdir(parents=True)
+        with (locks / f"{uid}.lock").open("w") as lock:
+            pid = self.target_process(lock.fileno())
+            first = self.rollout(uid, "Original")
+            sibling = self.rollout(str(uuid4()), "Another tab")
+            db = self.home / ".codex/state_5.sqlite"
+            with closing(sqlite3.connect(db)) as con:
+                con.execute(
+                    "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)"
+                )
+                con.execute("INSERT INTO threads VALUES (?, ?)", (uid, str(sibling)))
+                con.commit()
+                self.assertEqual(
+                    self.extract("codex", pid=pid)["sessionId"], first.name
+                )
+                revised = self.rollout(uid + "_" + str(uuid4()), "Rewound")
+                con.execute("UPDATE threads SET rollout_path=?", (str(revised),))
+                con.commit()
+                self.assertEqual(
+                    self.extract("codex", pid=pid)["sessionId"], revised.name
+                )
+
+    def test_attached_codex_side_chat_is_not_a_primary_transcript(self):
+        main_id = str(uuid4())
+        main = self.rollout(main_id, "First question")
+        side = self.rollout(str(uuid4()), "Side question")
+        rows = [json.loads(s) for s in side.read_text().splitlines()]
+        rows[0]["payload"].update(
+            thread_source="tui_side_chat", attached_thread=True, forked_from_id=main_id
+        )
+        side.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        result = self.extract("codex")
+        self.assertEqual(result["sessionId"], main.name)
+        self.assertEqual([c["id"] for c in result["candidates"]], [main.name])
+
     def test_claude_uses_pid_and_reports_requested_edits(self):
         uid = str(uuid4())
         sessions = self.home / ".claude/sessions"
@@ -155,6 +194,299 @@ class SessionTests(unittest.TestCase):
             (patch["file"], patch["added"], patch["removed"]), ("status.md", 1, 1)
         )
         self.assertEqual(patch["lines"][-2:], ["-Status: pending", "+Status: ready"])
+
+    def test_codex_questions_follow_results_and_delayed_replies(self):
+        path = self.rollout(str(uuid4()), "Choose the layout")
+
+        def send(**payload):
+            with path.open("a") as out:
+                print(
+                    json.dumps(
+                        {"type": "response_item", "payload": payload},
+                        ensure_ascii=False,
+                    ),
+                    file=out,
+                )
+
+        qs = [
+            {
+                "id": "tone",
+                "question": "テーマは？",
+                "options": [
+                    {"label": "青", "description": "落ち着いた配色"},
+                    {"label": "赤", "description": "強い配色"},
+                ],
+            },
+            {
+                "id": "copy",
+                "question": "Add a title?",
+                "options": [{"label": "Yes"}, {"label": "No"}],
+            },
+        ]
+        send(
+            type="function_call",
+            call_id="call",
+            name="request_user_input",
+            arguments=json.dumps({"questions": qs}),
+        )
+        initial = self.extract("codex")
+        group = initial["messages"][-1]["blocks"][0]
+        self.assertEqual(group["kind"], "questions")
+        self.assertTrue(group["pending"])
+        self.assertFalse(group["async"])
+        self.assertEqual(group["questions"][0]["options"], qs[0]["options"])
+        response = {
+            "answers": {
+                "copy": {"answers": ["Yes", "user_note: Use a short title"]},
+                "tone": {"answers": ["青"]},
+            }
+        }
+        send(type="function_call_output", call_id="call", output=json.dumps(response))
+        delta = self.extract(
+            "codex", prevSessionId=path.name, prevRev=initial["rev"], allowDelta=True
+        )
+        messages = merge_delta(initial["messages"], delta)
+        self.assertEqual(self.extract("codex")["messages"], messages)
+        answered = messages[-1]["blocks"][0]
+        self.assertFalse(answered["pending"])
+        self.assertEqual(
+            [q["answers"] for q in answered["questions"]],
+            [["青"], ["Yes", "user_note: Use a short title"]],
+        )
+        pending = {"title": "続けますか？", "options": ["はい", "いいえ"]}
+        send(
+            type="function_call",
+            call_id="ask",
+            name="request_user_input_async",
+            arguments=json.dumps({"questions": [pending, {"title": "Why?"}]}),
+        )
+        send(type="function_call_output", call_id="ask", output='{"accepted":true}')
+        group = self.extract("codex")["messages"][-1]["blocks"][-1]
+        self.assertTrue(group["async"])
+        self.assertTrue(group["pending"])
+        self.assertEqual(group["questions"][1]["options"], [])
+        self.assertEqual(
+            [opt["label"] for opt in group["questions"][0]["options"]],
+            ["はい", "いいえ"],
+        )
+
+        def reply(key, question="続けますか？", answer="いいえ"):
+            row = dict(questionItemId=json.dumps(key), question=question, answer=answer)
+            return (
+                "<send_user_message_question_reply>\n"
+                + json.dumps([row])
+                + "\n</send_user_message_question_reply>"
+            )
+
+        send(
+            type="message",
+            role="user",
+            content=[
+                {
+                    "type": "input_text",
+                    "text": reply(["request_user_input_async", "ask", 0]),
+                }
+            ],
+        )
+        first = self.extract("codex")
+        self.assertEqual(len(first["messages"]), 2)
+        block = first["messages"][-1]["blocks"][-1]
+        self.assertTrue(block["pending"])
+        self.assertEqual(block["questions"][0]["answers"], ["いいえ"])
+        self.assertNotIn("answers", block["questions"][1])
+        last = self.extract("codex", maxTurns=1)
+        self.assertEqual(last["messages"][-1]["text"], "続けますか？\nいいえ")
+        for key, title in [
+            (["request_user_input_async", "other", 1], "Why?"),
+            (["request_user_input_async", "ask", 1], "Elsewhere"),
+        ]:
+            send(
+                type="message",
+                role="user",
+                content=[{"type": "input_text", "text": reply(key, title)}],
+            )
+        prior = self.extract("codex")
+        self.assertTrue(prior["messages"][1]["blocks"][-1]["pending"])
+        self.assertEqual(prior["messages"][-1]["text"], "Elsewhere\nいいえ")
+        send(
+            type="message",
+            role="user",
+            content=[
+                {
+                    "type": "input_text",
+                    "text": reply(
+                        ["request_user_input_async", "ask", 1], "Why?", "Done"
+                    ),
+                }
+            ],
+        )
+        delta = self.extract(
+            "codex", prevSessionId=path.name, prevRev=prior["rev"], allowDelta=True
+        )
+        messages = merge_delta(prior["messages"], delta)
+        self.assertEqual(messages, self.extract("codex")["messages"])
+        answered = messages[1]["blocks"][-1]
+        self.assertFalse(answered["pending"])
+        self.assertEqual(messages[-1]["text"], "Why?\nDone")
+        self.assertEqual(
+            [q["answers"] for q in answered["questions"]], [["いいえ"], ["Done"]]
+        )
+        self.assertNotIn("questionItemId", json.dumps(messages))
+        self.assertNotIn('"ask"', json.dumps(messages))
+        with path.open("a") as stream:
+            print(
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {"type": "thread_rolled_back", "num_turns": 1},
+                    }
+                ),
+                file=stream,
+            )
+        self.assertEqual(self.extract("codex")["messages"], prior["messages"])
+        for raw in (
+            reply(["other", "ask", 0]),
+            reply(["request_user_input_async", "ask", -1], "Why?"),
+            "<send_user_message_question_reply>[</send_user_message_question_reply>",
+            "Keep my literal " + reply(["request_user_input_async", "ask", 0]),
+        ):
+            send(
+                type="message",
+                role="user",
+                content=[{"type": "input_text", "text": raw}],
+            )
+            self.assertEqual(self.extract("codex")["messages"][-1]["text"], raw)
+
+    def test_large_activity_groups_page_without_discarding_prose_or_tool_output(self):
+        log = self.rollout(str(uuid4()), "Read the files")
+
+        def write(kind, **fields):
+            row = {"type": "response_item", "payload": {"type": kind, **fields}}
+            with log.open("a") as stream:
+                print(json.dumps(row), file=stream)
+
+        def call(i):
+            write(
+                "function_call",
+                name="read_file",
+                arguments=json.dumps({"path": "file " + str(i)}),
+                call_id=str(i),
+            )
+            write(
+                "function_call_output",
+                call_id=str(i),
+                output=f"step {i} " + "💬" * 4100,
+            )
+
+        def prose(text):
+            write(
+                "message",
+                role="assistant",
+                content=[{"type": "output_text", "text": text}],
+            )
+
+        prose("Before")
+        for i in range(74):
+            call(i)
+        prose("After")
+        initial = self.extract("codex")
+        self.assertLess(len(json.dumps(initial)), 4000)
+        msg = initial["messages"][-1]
+        first, group, last = msg["blocks"]
+        self.assertEqual([first["text"], last["text"]], ["Before", "After"])
+        self.assertEqual(group["items"], [])
+        info = group["overview"]
+        self.assertEqual(info["counts"], {"read": 74})
+        target = {"sessionId": log.name, "messageId": msg["id"], "block": 1}
+        query = {**target, "ref": info["ref"], "offset": 0}
+        seen = []
+        for offset in (0, 64):
+            result = self.extract("codex", activityPage={**query, "offset": offset})
+            self.assertEqual(set(result), {"ok", "sessionId", "activityPage"})
+            page = result["activityPage"]
+            self.assertEqual(page["offset"], offset)
+            self.assertEqual(page["length"], 74)
+            self.assertLessEqual(len(page["items"]), 64)
+            seen.extend(page["items"])
+        self.assertEqual(
+            [it["title"] for it in seen], [f"read_file file {i}" for i in range(74)]
+        )
+        output_query = {
+            **target,
+            "ref": seen[45]["result"]["ref"],
+            "item": 45,
+            "offset": 0,
+        }
+        out = self.extract("codex", outputPage=output_query)
+        self.assertTrue(out["outputPage"]["text"].startswith("step 45 "))
+        for wrong in (
+            {"ref": "old"},
+            {"block": 0},
+            {"messageId": "changed"},
+            {"sessionId": "changed"},
+            {"offset": -1},
+            {"offset": True},
+            {"offset": 33},
+            {"offset": 96},
+        ):
+            with self.subTest(wrong=wrong):
+                denied = self.extract("codex", activityPage={**query, **wrong})
+                self.assertFalse(denied["ok"])
+                self.assertNotIn("activityPage", denied)
+        call(74)
+        delta = self.extract(
+            "codex", prevSessionId=log.name, prevRev=initial["rev"], allowDelta=True
+        )
+        self.assertTrue(delta["delta"])
+        self.assertEqual(delta["keepBlocks"], 3)
+        self.assertEqual(
+            delta["messages"][0]["blocks"][0]["items"][0]["title"], "read_file file 74"
+        )
+        self.assertTrue(self.extract("codex", activityPage=query)["ok"])
+        write(
+            "message",
+            role="user",
+            content=[{"type": "input_text", "text": "Continue"}],
+        )
+        prose("Ready")
+        completed = self.extract("codex")
+        self.assertEqual(completed["messages"], self.extract("codex")["messages"])
+        self.assertNotIn("packed", json.dumps(completed))
+        self.assertLess(
+            len(json.dumps(completed, ensure_ascii=False).encode("utf-8")), 7000
+        )
+        checkpoint = next((self.home / ".herdr-agent-chat-state").glob("chk-*.json"))
+        saved = json.loads(checkpoint.read_text())
+        completed_group = saved["turns"][1]["blocks"][1]
+        self.assertEqual(completed_group["overview"], info)
+        self.assertNotIn("packed", saved["window"][1]["blocks"][1])
+        self.assertEqual(completed_group["items"], [])
+        self.assertLess(checkpoint.stat().st_size, 50000)
+        self.assertNotIn("_offsets", json.dumps(completed))
+        offsets = saved["turns"][1]["_offsets"]
+        with log.open("rb") as stream:
+            stream.seek(offsets[output_query["ref"]])
+            self.assertEqual(json.loads(stream.readline())["payload"]["call_id"], "45")
+        self.assertEqual(self.extract("codex", outputPage=output_query), out)
+        self.assertFalse(
+            self.extract("codex", outputPage={**output_query, "item": 46})["ok"]
+        )
+        offsets[output_query["ref"]] = offsets[seen[46]["result"]["ref"]]
+        checkpoint.write_text(json.dumps(saved))
+        self.assertEqual(self.extract("codex", outputPage=output_query), out)
+        for corrupt in (False, True):
+            if corrupt:
+                completed_group["packed"] = "corrupt"
+                checkpoint.write_text(json.dumps(saved))
+            result = self.extract("codex", activityPage={**query, "offset": 64})
+            self.assertEqual(result["activityPage"]["items"], seen[64:])
+        log.write_bytes(log.read_bytes().replace(b"step 45 ", b"step XX "))
+        self.assertFalse(self.extract("codex", outputPage=output_query)["ok"])
+        self.assertFalse(self.extract("codex", activityPage=query)["ok"])
+        refreshed = self.extract("codex")
+        self.assertNotEqual(
+            refreshed["messages"][1]["blocks"][1]["overview"]["ref"], info["ref"]
+        )
 
     def test_history_continuations_are_limited_to_private_reply_files(self):
         state = self.home / ".herdr-agent-chat-state"
@@ -1292,7 +1624,11 @@ class SessionTests(unittest.TestCase):
 
     def test_saved_tool_pages_across_harnesses(self):
         sid = str(uuid4())
-        output = "先" * 4095 + "📝" + "the omitted error\n" + "z" * 4500
+        output = (
+            "先" * 4095
+            + "📝the omitted error\n"
+            + "\n".join(f"Sample {i:04d} 日本語🌻 text" for i in range(250))
+        )
         text = {"type": "text", "text": output}
 
         def jsonl(path, records, mode="w"):
@@ -1475,6 +1811,9 @@ class SessionTests(unittest.TestCase):
                     pages.append(page["outputPage"]["text"])
                     self.assertLessEqual(len(pages[-1]), 4096)
                 self.assertEqual("".join(pages), output)
+                self.assertEqual(pages[0], output[:4096])
+                self.assertTrue(pages[1].endswith("\n"))
+                self.assertTrue(pages[2].startswith("Sample "))
                 if agent == "claude":
                     for wrong in (
                         {"ref": "changed"},
@@ -1554,6 +1893,144 @@ class SessionTests(unittest.TestCase):
                 searchHistory={"query": query, "before": turns[2]["id"]},
             )
             self.assertEqual([turn["id"] for turn in found["messages"]], expected)
+
+    def test_codex_finished_turns_keep_the_harness_duration(self):
+        path = self.rollout(str(uuid4()), "Start the task")
+        events = [
+            {
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Also check this"},
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Done"}],
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "duration_ms": 2661},
+            },
+            {
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Try again"},
+            },
+            {
+                "type": "event_msg",
+                "payload": {"type": "turn_aborted", "duration_ms": 36782},
+            },
+        ]
+        with path.open("a") as file:
+            for row in events:
+                file.write(json.dumps(row) + "\n")
+        result = self.extract("codex")
+        self.assertEqual(
+            [
+                m.get("durationMs")
+                for m in result["messages"]
+                if m["role"] == "assistant"
+            ],
+            [2661, 36782],
+        )
+
+    def test_codex_keeps_task_completion_errors_once_across_turns(self):
+        path = self.rollout(str(uuid4()), "Try")
+        error = {"message": json.dumps({"error": {"message": "Invalid choice"}})}
+        self.extract("codex")
+        events = [
+            {"type": "task_complete", "error": error, "duration_ms": 51},
+            {"type": "user_message", "message": "Try again"},
+            {"type": "error", "message": "Service unavailable"},
+            {"type": "turn_complete", "error": {"message": "Service unavailable"}},
+            {"type": "user_message", "message": "Incomplete JSON"},
+            {"type": "task_complete", "error": {"message": '{"error":'}},
+            {"type": "user_message", "message": "Retry"},
+            {"type": "task_complete", "error": None},
+        ]
+        with path.open("a") as stream:
+            for event in events:
+                stream.write(json.dumps({"type": "event_msg", "payload": event}) + "\n")
+        rows = self.extract("codex")["messages"]
+        self.assertEqual(
+            [m["role"] for m in rows], ["user", "assistant"] * 3 + ["user"]
+        )
+        self.assertEqual(rows[1]["durationMs"], 51)
+        for m, detail in zip(
+            rows[1::2],
+            ["Invalid choice", "Service unavailable", '{"error":'],
+            strict=True,
+        ):
+            self.assertEqual(len(m["blocks"]), 1)
+            (item,) = m["blocks"][0]["items"]
+            self.assertEqual(item["title"], "Provider error")
+            self.assertEqual(item["result"], {"text": detail, "status": "failed"})
+
+    def test_codex_unavailable_tool_is_a_failed_attempt(self):
+        path = self.rollout(str(uuid4()), "Try the change")
+        unsupported = "unsupported custom tool call: apply_patch"
+        events = [
+            {
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "call_id": "patch",
+                "input": "*** Begin Patch\n*** Add File: note\n+test\n*** End Patch",
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "patch",
+                "output": unsupported,
+            },
+            {
+                "type": "function_call",
+                "name": "request_user_input",
+                "call_id": "ask",
+                "arguments": '{"questions":[]}',
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "ask",
+                "output": "request_user_input is unavailable in Default mode",
+            },
+            {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "print",
+                "arguments": '{"cmd":"cat log"}',
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "print",
+                "output": unsupported,
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Later turn"}],
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Done"}],
+            },
+        ]
+        with path.open("a") as writer:
+            for p in events:
+                writer.write(json.dumps({"type": "response_item", "payload": p}) + "\n")
+        items = self.extract("codex")["messages"][1]["blocks"][0]["items"]
+        self.assertEqual(
+            [i["result"]["status"] for i in items], ["failed", "failed", "returned"]
+        )
+        self.assertEqual(items[0]["result"]["text"], unsupported)
+
+        checkpoint = next((self.home / ".herdr-agent-chat-state").glob("chk-*.json"))
+        cached = json.loads(checkpoint.read_text())
+        cached["v"] = 2
+        cached["turns"][1]["blocks"][0]["items"][0]["result"]["status"] = "returned"
+        checkpoint.write_text(json.dumps(cached))
+        refreshed = self.extract("codex")["messages"][1]["blocks"][0]["items"]
+        self.assertEqual(refreshed, items)
 
     def test_codex_plan_revisions_and_tool_result(self):
         path = self.rollout(str(uuid4()), "Plan a change")
@@ -1703,6 +2180,59 @@ class SessionTests(unittest.TestCase):
                 )["noSession"]
             )
 
+    def test_codex_missing_decoder_only_matters_for_a_plausible_session(self):
+        (self.home / "compression.py").write_text("raise ImportError\n")
+        uid = str(uuid4())
+        plain = self.rollout(uid, "An archived request")
+        packed = plain.rename(plain.with_suffix(".jsonl.zst"))
+        now = int(time.time() * 1000)
+
+        def extract(**options):
+            return self.extract("codex", env={"PATH": ""}, createdMs=now, **options)
+
+        os.utime(packed, (1, 1))
+        self.assertTrue(extract()["noSession"])
+        self.assertTrue(extract(fingerprint=["Brand new request"])["noSession"])
+        for request in (
+            {"isResumed": True},
+            {"selectedSessionId": packed.name},
+            {"launchSessionId": uid, "isResumed": True},
+            {"prevSessionPath": str(packed)},
+        ):
+            self.assertIn("Python 3.14+ or zstd", extract(**request)["error"])
+
+        os.utime(packed)
+        with closing(sqlite3.connect(self.home / ".codex/state_5.sqlite")) as db:
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT, rollout_path TEXT)")
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?)", (uid, "/other", str(packed))
+            )
+            db.commit()
+            self.assertTrue(extract()["noSession"])
+            self.assertTrue(extract(isResumed=True)["noSession"])
+            self.assertIn("Python 3.14+ or zstd", extract(cwd="/other")["error"])
+            self.assertIn("Python 3.14+ or zstd", extract(launchSessionId=uid)["error"])
+            db.execute("UPDATE threads SET cwd='/repo'")
+            db.commit()
+            self.assertIn("Python 3.14+ or zstd", extract()["error"])
+
+        active = self.rollout(str(uuid4()), "New request")
+        self.assertEqual(extract()["sessionId"], active.name)
+        self.assertIn(
+            "Python 3.14+ or zstd", extract(selectedSessionId=packed.name)["error"]
+        )
+
+    def test_codex_corrupt_archive_does_not_abort_live_session_discovery(self):
+        if sys.version_info < (3, 14):
+            self.skipTest("compression.zstd requires Python 3.14+")
+        plain = self.rollout(str(uuid4()), "A corrupt archive")
+        packed = plain.rename(plain.with_suffix(".jsonl.zst"))
+        current = self.rollout(str(uuid4()), "The active tab")
+        self.assertEqual(self.extract("codex")["sessionId"], current.name)
+        failed = self.extract("codex", selectedSessionId=packed.name)
+        self.assertFalse(failed["ok"])
+        self.assertIn("compressed Codex history", failed["error"])
+
     def test_codex_rewinds_compressed_history_uses_uncompressed_offset(self):
         if sys.version_info < (3, 14):
             self.skipTest("compression.zstd requires Python 3.14+")
@@ -1720,6 +2250,319 @@ class SessionTests(unittest.TestCase):
         self.rollout(str(uuid4()), "Another thread")
         found = self.extract("codex", fingerprint=["Discarded suffix"])
         self.assertEqual(found["sessionId"], packed.name)
+
+    def test_codex_shell_messages_reconcile_in_either_order_across_partial_reads(self):
+        path = self.rollout(str(uuid4()), "previous")
+
+        def append(row):
+            with path.open("a") as out:
+                out.write(json.dumps(row) + "\n")
+            return self.extract("codex")["messages"]
+
+        def event(kind, **fields):
+            return {"type": "event_msg", "payload": {"type": kind, **fields}}
+
+        def response(role, text, **meta):
+            return {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{"type": "text", "text": text}],
+                    "internal_chat_message_metadata_passthrough": meta,
+                },
+            }
+
+        append(response("assistant", "first answer"))
+        for i, (code, status, output) in enumerate(
+            [
+                (0, "completed", "echo\n</user_shell_command>"),
+                (1, "failed", "bad"),
+                (-1, "interrupted", "command aborted by user"),
+            ]
+        ):
+            turn = f"turn-{i}"
+            command = "printf さくら"
+            text = (
+                f"<user_shell_command>\n<command>\n{command}\n</command>\n<result>\n"
+                f"Exit code: {code}\nDuration: 0.0123 seconds\nOutput:\n{output}\n</result>\n</user_shell_command>"
+            )
+            wrapper = response(
+                "user", text, turn_id=turn, content_item_kinds=["shell.user_command"]
+            )
+            native = event(
+                "item_completed",
+                turn_id=turn,
+                item={
+                    "type": "CommandExecution",
+                    "id": f"cmd-{i}",
+                    "source": "user_shell",
+                    "command": ["/usr/bin/zsh", "-lc", command],
+                    "status": "failed" if code else "completed",
+                    "aggregated_output": output,
+                    "exit_code": code,
+                },
+            )
+            append(event("task_started", turn_id=turn))
+            rows = [native, wrapper] if i == 0 else [wrapper, native]
+            rows.insert(1, {"payload": {}})
+            rows.append(
+                event(
+                    "turn_aborted" if code == -1 else "task_complete",
+                    turn_id=turn,
+                    duration_ms=1520,
+                )
+            )
+            for row in rows:
+                msgs = append(row)
+                self.assertEqual(len(msgs), 4 + 2 * i)
+                self.assertEqual(
+                    msgs[1]["blocks"], [{"kind": "markdown", "text": "first answer"}]
+                )
+                self.assertEqual(msgs[-2]["text"], "!" + command)
+                items = msgs[-1]["blocks"][0]["items"]
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]["result"], {"status": status, "text": output})
+            self.assertEqual(msgs[-1]["durationMs"], 1520)
+        append(event("task_started", turn_id="other"))
+        items = append(event("turn_aborted", turn_id="other"))[-1]["blocks"][0]["items"]
+        self.assertEqual(
+            [i["title"] for i in items], ["Shell command", "Turn interrupted"]
+        )
+        self.assertEqual(append(response("user", text))[-1]["text"], text)
+
+    def test_codex_reports_persisted_output_truncation_without_losing_either_end(self):
+        log = self.rollout(str(uuid4()), "existing")
+        body = (
+            "first\n"
+            + "x" * 32000
+            + "\n... command output truncated for persistence ...\n"
+            + "y" * 32000
+            + "\nlast\n"
+        )
+        row = {
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "run",
+                "item": {
+                    "source": "user_shell",
+                    "command": ["/bin/bash", "-lc", "seq 1 20000"],
+                    "type": "CommandExecution",
+                    "exit_code": 0,
+                    "status": "completed",
+                    "aggregated_output": body,
+                },
+            },
+        }
+        with log.open("a") as out:
+            out.write(json.dumps(row) + "\n")
+        item = self.extract("codex")["messages"][-1]["blocks"][0]["items"][0]
+        self.assertEqual(item["title"], "Shell command · output truncated")
+        self.assertEqual(item["result"]["status"], "completed")
+        self.assertTrue(item["result"]["text"].startswith("first\n"))
+        self.assertTrue(item["result"]["text"].endswith("\nlast"))
+
+    def test_codex_daemon_disambiguates_matching_visible_text_with_a_unique_thread_title(
+        self,
+    ):
+        a, b, c = (str(uuid4()) for _ in range(3))
+        prompt = "Same question and answer in a shared project"
+        first, second = self.rollout(a, prompt), self.rollout(b, prompt)
+        other = self.rollout(c, "A different visible message")
+        title = "Thread 桜 | one"
+        options = dict(codexTitle=title, fingerprint=[prompt])
+        self.assertTrue(self.extract("codex", **options)["noSession"])
+        db = self.home / ".codex/state_5.sqlite"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO threads VALUES (?, ?, ?)",
+                [
+                    (a, str(first), title),
+                    (b, str(second), "Second"),
+                    (c, str(other), "Other"),
+                ],
+            )
+            conn.commit()
+            self.assertEqual(self.extract("codex", **options)["sessionId"], first.name)
+            self.assertEqual(
+                self.extract("codex", **dict(options, codexTitle="Second"))[
+                    "sessionId"
+                ],
+                second.name,
+            )
+            self.assertTrue(
+                self.extract("codex", **dict(options, codexTitle="Other"))["noSession"]
+            )
+            self.assertTrue(
+                self.extract(
+                    "codex", **dict(options, fingerprint=["Not in either session"])
+                )["noSession"]
+            )
+            self.assertTrue(self.extract("codex", codexTitle=title)["noSession"])
+            conn.execute("UPDATE threads SET title=? WHERE id=?", (title, b))
+            conn.commit()
+            self.assertTrue(self.extract("codex", **options)["noSession"])
+            conn.execute("UPDATE threads SET title='Second' WHERE id=?", (b,))
+            conn.execute(
+                "UPDATE threads SET rollout_path=? WHERE id=?", (str(other), a)
+            )
+            conn.commit()
+            self.assertTrue(self.extract("codex", **options)["noSession"])
+
+    def test_codex_large_outputs_can_hide_all_turn_text_from_the_last_24_kib(self):
+        a = self.rollout(str(uuid4()), "old unrelated prompt")
+        b = self.rollout(str(uuid4()), "QA-手元の会話")
+        for file in [a, b]:
+            with file.open("a") as out:
+                out.write(
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "payload": {"type": "other", "data": "x" * 50000},
+                        }
+                    )
+                    + "\n"
+                )
+        picked = self.extract("codex", fingerprint=["QA-手元の会話"])
+        self.assertEqual(picked.get("sessionId"), b.name)
+        self.assertTrue(self.extract("codex", fingerprint=["x" * 20])["noSession"])
+
+    def test_partial_codex_activity_preserves_the_surrounding_messages(self):
+        path = self.rollout(str(uuid4()), "/review sample")
+
+        def event(kind, **data):
+            return {"type": "event_msg", "payload": {"type": kind, **data}}
+
+        def response(kind, **data):
+            return {"type": "response_item", "payload": {"type": kind, **data}}
+
+        entries = [
+            response("reasoning", summary=1),
+            response(
+                "reasoning",
+                summary=[
+                    {"text": {"partial": True}},
+                    {"type": "summary_text", "text": "Reading the file"},
+                ],
+            ),
+            event(
+                "item_completed",
+                item={
+                    "type": "CommandExecution",
+                    "id": "cmd",
+                    "command": ["git", None, "status"],
+                    "status": "completed",
+                    "aggregated_output": "result kept",
+                },
+            ),
+            event(
+                "item_completed",
+                item={
+                    "type": "FileChange",
+                    "id": "patch",
+                    "changes": True,
+                    "stdout": "patch output",
+                },
+            ),
+            response("function_call", name="read", call_id=[], arguments={}),
+            response("function_call_output", call_id={}, output="unrelated result"),
+            event("token_count", info={"total_token_usage": {"total_tokens": 12345}}),
+            event("token_count", info=["partial"]),
+            event("token_count", info={"total_token_usage": "partial"}),
+            event(
+                "token_count", info={"total_token_usage": {"total_tokens": "pending"}}
+            ),
+            response(
+                "message",
+                role="assistant",
+                content=[{"type": "output_text", "text": "Ready"}],
+            ),
+        ]
+        with path.open("a", encoding="utf-8") as stream:
+            for entry in entries:
+                stream.write(json.dumps(entry) + "\n")
+        result = self.extract("codex")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["messages"][0]["text"], "/review sample")
+        blocks = result["messages"][-1]["blocks"]
+        shown = json.dumps(blocks)
+        self.assertIn("Reading the file", shown)
+        self.assertIn("result kept", shown)
+        self.assertIn("patch output", shown)
+        self.assertNotIn("unrelated result", shown)
+        self.assertEqual(blocks[-1]["text"], "Ready")
+        self.assertEqual(result["context"], "12K tokens total")
+
+    def test_codex_image_wrappers_pair_with_the_native_user_item(self):
+        path = self.rollout(str(uuid4()), "literal <image> and </image>")
+        label = "[Image #1] [Image #2]  compare these"
+        opening = '<image name=[Image #1] path="/tmp/codex-clipboard-abc.png">'
+        content = [
+            {"type": "input_text", "text": opening},
+            {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+            {"type": "input_text", "text": "</image>"},
+            {"type": "input_text", "text": "<image name=[Image #2]>"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+            {"type": "input_text", "text": "</image>"},
+            {"type": "input_text", "text": label},
+        ]
+        records = [
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": content},
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [
+                            {"type": "local_image", "path": "hidden.png"},
+                            {"type": "image", "url": "hidden"},
+                            {"type": "text", "text": label},
+                        ],
+                    },
+                },
+            },
+        ]
+        previous = self.extract("codex")
+        for record in records:
+            with path.open("a") as out:
+                out.write(json.dumps(record) + "\n")
+            previous = self.extract(
+                "codex",
+                prevSessionId=previous["sessionId"],
+                prevSessionPath=previous["sessionPath"],
+                prevRev=previous["rev"],
+            )
+            users = [r for r in previous["messages"] if r["role"] == "user"]
+            self.assertEqual(
+                [r["text"] for r in users], ["literal <image> and </image>", label]
+            )
+            self.assertEqual(users[-1]["attachments"], 2)
+        self._assert_cold_parity("codex", previous)
+        with path.open("a") as out:
+            out.write(
+                json.dumps(
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [content[0], content[2]],
+                        },
+                    }
+                )
+                + "\n"
+            )
+        self.assertEqual(
+            self.extract("codex")["messages"][-1]["text"], opening + "\n</image>"
+        )
 
     def test_codex_native_items_and_exact_user_whitespace(self):
         path = self.rollout(str(uuid4()), "  same text\n")
@@ -1800,9 +2643,20 @@ class SessionTests(unittest.TestCase):
                 }
             ),
         ]
-        with path.open("a") as out:
-            out.writelines(json.dumps(record) + "\n" for record in records)
-        messages = self.extract("codex")["messages"]
+        partial = self.extract("codex")
+        self.assertEqual(partial["messages"][0]["text"], "  same text\n")
+        for batch in (records[:1], records[1:2], records[2:]):
+            with path.open("a") as out:
+                out.writelines(json.dumps(record) + "\n" for record in batch)
+            partial = self.extract(
+                "codex",
+                prevSessionId=partial["sessionId"],
+                prevSessionPath=partial["sessionPath"],
+                prevRev=partial["rev"],
+            )
+            self.assertEqual(sum(m["role"] == "user" for m in partial["messages"]), 1)
+        self._assert_cold_parity("codex", partial)
+        messages = partial["messages"]
         self.assertEqual(len(messages), 2)
         self.assertEqual(
             (messages[0]["text"], messages[0]["attachments"]), ("  same text\n", 1)
@@ -1810,7 +2664,9 @@ class SessionTests(unittest.TestCase):
         failed, patch, standalone = messages[1]["blocks"][0]["items"]
         self.assertEqual(failed["result"], {"status": "failed", "text": "bad flags"})
         self.assertEqual(patch["patch"]["file"], "a")
-        self.assertEqual(patch["result"]["status"], "failed")
+        self.assertEqual(
+            patch["result"], {"status": "rejected", "text": "Approval declined"}
+        )
         self.assertEqual(
             standalone["result"], {"status": "completed", "text": "README.md"}
         )
@@ -2336,6 +3192,23 @@ class SessionTests(unittest.TestCase):
         )
         return path
 
+    def watch_session(self, agent, initial, opts):
+        opts.update(
+            prevSessionId=initial["sessionId"],
+            prevSessionPath=initial["sessionPath"],
+            prevRev=initial["rev"],
+            watch={"paths": [initial["sessionPath"], initial["sessionDir"]]},
+        )
+        for _ in range(2):
+            seen = self.extract(agent, **opts)
+            self.assertTrue(seen["unchanged"])
+            opts["watch"] = {"paths": seen["watchPaths"], "sig": seen["watchSig"]}
+            if seen["watchSig"]:
+                break
+        self.assertTrue(seen["watchSig"])
+        self.assertTrue(self.extract(agent, **opts)["idle"])
+        return seen["watchPaths"]
+
     def test_pi_progress_reads_only_this_branch_and_polls_extension_files_between_turns(
         self,
     ):
@@ -2489,10 +3362,15 @@ class SessionTests(unittest.TestCase):
             initial["progress"]["members"],
             [{"name": "Mira", "detail": "reviewer", "status": "open"}],
         )
+        opts = {}
+        paths = self.watch_session("codex", initial, opts)
+        for db in ("goals_1.sqlite", "state_5.sqlite"):
+            self.assertIn(str(base / db), paths)
+            self.assertIn(str(base / db) + "-wal", paths)
         with closing(sqlite3.connect(base / "goals_1.sqlite")) as con:
             con.execute("DELETE FROM thread_goals WHERE thread_id=?", (thread,))
             con.commit()
-        updated = self.extract("codex", prevRev=initial["rev"])
+        updated = self.extract("codex", **opts)
         self.assertTrue(updated["unchanged"])
         self.assertIsNone(updated["progress"]["goal"])
 

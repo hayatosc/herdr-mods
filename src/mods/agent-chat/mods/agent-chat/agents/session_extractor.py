@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -6,16 +7,25 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, suppress
-from os.path import basename, dirname, getmtime, isfile, join, normcase
+import zlib
+from contextlib import closing, contextmanager, suppress
+from os.path import (
+    basename,
+    dirname,
+    getmtime,
+    isfile,
+    join,
+    normcase,
+    normpath,
+)
+from pathlib import Path
 
 REQ = json.loads(sys.argv[1])
 
-
 # Remote hc exec wraps stdout in base64 and JSON inside Herdr's 8 MiB limit.
 REPLY_PAGE = 5 * 1024 * 1024
-FEED_LIMIT = 1024 * 1024
 REPLY_NAME = re.compile(r"reply-[A-Za-z0-9_-]+\.part")
+FEED_LIMIT = 1024 * 1024
 
 
 def _json_text(value):
@@ -275,6 +285,7 @@ def _wait_for_change(paths, sig, deadline):
             os.close(fd)
 
 
+_EXTRA_WATCH_PATHS = []
 _WATCH_LIMIT = 256
 _WATCH = REQ.get("watch") if isinstance(REQ.get("watch"), dict) else None
 _WATCH_PATHS = [
@@ -303,25 +314,71 @@ if _WATCH and _WATCH_PATHS and _WATCH.get("sig") == WATCH_SIG:
         sys.exit(0)
 
 
+def process_start_ticks(pid):
+    stat = (Path("/proc") / str(pid) / "stat").read_text()
+    return int(stat.rsplit(")", 1)[1].split()[19])
+
+
+def process_start_ms(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return 0
+    if sys.platform != "win32":
+        try:
+            ticks = process_start_ticks(pid)
+            boot = next(
+                line.split()[1]
+                for line in Path("/proc/stat").read_text().splitlines()
+                if line.startswith("btime ")
+            )
+            return int((int(boot) + ticks / os.sysconf("SC_CLK_TCK")) * 1000)
+        except (OSError, ValueError, IndexError, StopIteration, AttributeError):
+            return 0
+    from ctypes import WinDLL, byref, c_uint64
+    from ctypes.wintypes import HANDLE
+
+    kernel = WinDLL("kernel32")
+    kernel.OpenProcess.restype = HANDLE
+    query_limited_information = 0x1000
+    process = HANDLE(kernel.OpenProcess(query_limited_information, False, pid))
+    if not process:
+        return 0
+    try:
+        # GetProcessTimes returns FILETIME values in 100 ns ticks since 1601.
+        created, exited, system, user = (c_uint64() for _ in range(4))
+        if not kernel.GetProcessTimes(
+            process, byref(created), byref(exited), byref(system), byref(user)
+        ):
+            return 0
+        return created.value // 10000 - 11644473600000
+    finally:
+        kernel.CloseHandle(process)
+
+
 AGENT = REQ.get("agent")
-CWD = os.path.normpath(REQ["cwd"]) if REQ.get("cwd") else ""
+CHECKPOINT_VERSION = {
+    "codex": 9,
+}.get(AGENT, 3)
+CWD = normpath(REQ["cwd"]) if REQ.get("cwd") else ""
 PID = REQ.get("pid")
 HINT = (REQ.get("conversationHint") or "").lower()
 FPS = [f for f in (REQ.get("fingerprint") or []) if f]
 SEL_ID = REQ.get("selectedSessionId")
 OUTPUT_PAGE = REQ.get("outputPage") or {}
 OUTPUT_PAGE_SIZE = 4096
+ACTIVITY_PAGE = REQ.get("activityPage") or {}
+ACTIVITY_PAGE_SIZE = 64
+INLINE_ACTIVITY_LIMIT = 32
+DETAIL_PAGE = ACTIVITY_PAGE or OUTPUT_PAGE
 captured_output_page = None
-PREV_REV = None if REQ.get("searchHistory") or OUTPUT_PAGE else REQ.get("prevRev")
-PREV_PATH = (
-    None if REQ.get("searchHistory") or OUTPUT_PAGE else REQ.get("prevSessionPath")
-)
-PREV_SID = None if REQ.get("searchHistory") or OUTPUT_PAGE else REQ.get("prevSessionId")
-ALLOW_DELTA = (
-    bool(REQ.get("allowDelta")) and not REQ.get("searchHistory") and not OUTPUT_PAGE
-)
+SEARCH = REQ.get("searchHistory")
+SYNC = {} if SEARCH or DETAIL_PAGE else REQ
+PREV_REV = SYNC.get("prevRev")
+PREV_PATH = SYNC.get("prevSessionPath")
+PREV_SID = SYNC.get("prevSessionId")
+ALLOW_DELTA = bool(SYNC.get("allowDelta"))
 MAX_TURNS = int(REQ.get("maxTurns") or 40)
-CREATED_MS = REQ.get("createdMs")
+# A shell terminal can predate the agent launched inside it.
+CREATED_MS = max(REQ.get("createdMs") or 0, process_start_ms(PID))
 IS_RESUMED = bool(REQ.get("isResumed"))
 RESET_AT = REQ.get("resetAt")
 CLEARED_SESSIONS = set(REQ.get("clearedSessions") or [])
@@ -393,12 +450,10 @@ if "readReply" in REQ:
 
 
 def _chk_path(agent, path, ino):
-    import hashlib
-
     digest = hashlib.sha256(
         f"{agent}:{path}:{ino}".encode("utf-8", "surrogatepass")
     ).hexdigest()[:24]
-    return os.path.join(_state_dir(), f"chk-{digest}.json")
+    return join(_state_dir(), f"chk-{digest}.json")
 
 
 def _tail_hex(path, offset):
@@ -412,44 +467,28 @@ def _tail_hex(path, offset):
 
 
 def _load_ckpt(agent, path, st):
-    if OUTPUT_PAGE or REQ.get("searchHistory") or str(path).endswith(".zst"):
+    if (OUTPUT_PAGE and agent != "codex") or SEARCH or str(path).endswith(".zst"):
         return None, None
-    import stat
 
     try:
         cpath = _chk_path(agent, str(path), st.st_ino)
     except Exception:
         return None, None
     try:
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_BINARY", 0)
-        )
         memo = globals().get("_FEED_MEMO")
         if memo is not None and cpath in memo:
             import marshal
 
             ckpt = marshal.loads(memo[cpath][0])
         else:
-            info = os.lstat(cpath)
-            if not stat.S_ISREG(info.st_mode) or (
-                os.name == "posix"
-                and (info.st_uid != os.getuid() or info.st_mode & 0o077)
-            ):
-                return None, cpath
-            with os.fdopen(os.open(cpath, flags), "rb") as s:
-                finfo = os.fstat(s.fileno())
-                if not stat.S_ISREG(finfo.st_mode) or (
-                    os.name == "posix"
-                    and (finfo.st_uid != os.getuid() or finfo.st_mode & 0o077)
-                ):
+            with _owned_reader(cpath) as s:
+                version = re.match(rb'\{\s*"v"\s*:\s*(\d+)\s*,', s.peek(48)[:48])
+                if version and int(version[1]) != CHECKPOINT_VERSION:
                     return None, cpath
                 ckpt = json.loads(s.read().decode("utf-8"))
         if (
             not isinstance(ckpt, dict)
-            or ckpt.get("v") != 1
+            or ckpt.get("v") != CHECKPOINT_VERSION
             or ckpt.get("agent") != agent
         ):
             return None, cpath
@@ -457,6 +496,11 @@ def _load_ckpt(agent, path, st):
             return None, cpath
         offset = ckpt.get("offset")
         if type(offset) is not int or offset <= 0 or st.st_size < offset:
+            return None, cpath
+        if (
+            offset == st.st_size
+            and ckpt.get("mtimeNs", st.st_mtime_ns) != st.st_mtime_ns
+        ):
             return None, cpath
         if int(ckpt.get("maxTurns") or 0) < MAX_TURNS:
             return None, cpath
@@ -473,14 +517,24 @@ def _save_ckpt(cpath, ckpt):
         return
     memo = globals().get("_FEED_MEMO")
     if memo is not None:
-        # A feed keeps its checkpoints in memory: JSON costs ~20 ms a pass on a
-        # long session. Version 2 stores no shared references, so like JSON the
-        # restored window cannot alias the turns that the next pass updates.
+        # Marshal v2 prevents the restored window from aliasing mutable turns.
         import marshal
 
         memo[cpath] = (marshal.dumps(ckpt, 2), True)
         return
     _write_ckpt(cpath, ckpt)
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def as_text(value):
+    return value if isinstance(value, str) else ""
 
 
 def _read_complete_lines(path, offset, as_bytes=False):
@@ -504,38 +558,55 @@ def _read_complete_lines(path, offset, as_bytes=False):
     return lines, new_offset, tail_hex
 
 
+def _json_row(line):
+    try:
+        return as_dict(json.loads(line))
+    except (ValueError, TypeError, RecursionError):
+        return {}
+
+
+def _read_jsonl(path, offset, end):
+    tail = _tail_hex(path, end)
+
+    def lines():
+        with open(path, "rb") as stream:
+            stream.seek(offset)
+            remaining = end - offset
+            while remaining > 0:
+                line = stream.readline(remaining)
+                if not line:
+                    raise OSError("Session changed while reading history")
+                remaining -= len(line)
+                yield line
+
+    # A complete JSON value may precede its newline. Only persist state at a record boundary.
+    return lines(), end if tail else 0, tail
+
+
 class TurnState:
     def __init__(self, ckpt=None):
         self.keep = max(MAX_TURNS + 4, 48) if ckpt is not None else None
-        if ckpt:
-            self.turns = list(ckpt.get("turns") or [])
-            self.total_turns = int(ckpt.get("totalTurns") or 0)
-            self.first_user = ckpt.get("firstUser")
-            self.cur = ckpt.get("cur")
-            self.pending_older = set(ckpt.get("pendingOlder") or [])
-            self.pending = {}
-            if self.cur:
-                blocks = self.cur.get("raw_blocks") or []
-                for cid, idx in (ckpt.get("pendingCur") or {}).items():
-                    if 0 <= idx < len(blocks) and blocks[idx].get("kind") == "activity":
-                        self.pending[cid] = blocks[idx]["item"]
-            self.agy_calls = {}
-            if self.cur and ckpt.get("agyCalls"):
-                blocks = self.cur.get("raw_blocks") or []
-                for k, idxs in ckpt["agyCalls"].items():
-                    self.agy_calls[k] = [
-                        blocks[i]["item"]
-                        for i in idxs
-                        if 0 <= i < len(blocks) and blocks[i].get("kind") == "activity"
-                    ]
-        else:
-            self.turns = []
-            self.total_turns = 0
-            self.first_user = None
-            self.cur = None
-            self.pending = {}
-            self.pending_older = set()
-            self.agy_calls = {}
+        saved = ckpt or {}
+        self.turns = list(saved.get("turns") or [])
+        self.total_turns = int(saved.get("totalTurns") or 0)
+        self.first_user = saved.get("firstUser")
+        self.cur = saved.get("cur")
+        self.pending_older = set(saved.get("pendingOlder") or [])
+        blocks = (self.cur or {}).get("raw_blocks") or []
+        items = {
+            i: block["item"]
+            for i, block in enumerate(blocks)
+            if block.get("kind") == "activity" and "item" in block
+        }
+        self.pending = {
+            cid: items[i]
+            for cid, i in (saved.get("pendingCur") or {}).items()
+            if i in items
+        }
+        self.agy_calls = {
+            name: [items[i] for i in indices if i in items]
+            for name, indices in (saved.get("agyCalls") or {}).items()
+        }
 
     def _trim(self):
         if self.keep is not None and len(self.turns) > self.keep:
@@ -552,11 +623,14 @@ class TurnState:
                 self.pending.clear()
             self.agy_calls.clear()
 
-    def add_user(self, row, explicit_id=None):
+    def add_user(self, text, *, explicit_id=None, **fields):
         self.finalize_cur()
-        row = dict(row)
-        if not row.get("id"):
-            row["id"] = explicit_id or f"u-{self.total_turns}"
+        row = {
+            "id": explicit_id or f"u-{self.total_turns}",
+            "role": "user",
+            "text": text,
+            **fields,
+        }
         self.turns.append(row)
         self.total_turns += 1
         if self.first_user is None:
@@ -564,64 +638,34 @@ class TurnState:
         self._trim()
         return row
 
+    def title(self, fallback=None):
+        text = (self.first_user or {}).get("text")
+        return text[: 48 if fallback else 64] if text else fallback
+
     def ensure_cur(self, model=None, ts=None, native_id=None):
         self.cur = ensure_assistant(self.cur, model, ts, native_id)
         return self.cur
 
-    def pop_pending(self, cid):
-        if isinstance(cid, str) and cid in self.pending_older:
+    def get_pending(self, cid, *, remove=False):
+        if not isinstance(cid, str):
+            return None
+        if cid in self.pending_older:
             raise AbortIncremental()
-        return self.pending.pop(cid, None)
-
-    def get_pending(self, cid):
-        if isinstance(cid, str) and cid in self.pending_older:
-            raise AbortIncremental()
-        return self.pending.get(cid)
+        return self.pending.pop(cid, None) if remove else self.pending.get(cid)
 
     def has_pending(self, cid):
         return isinstance(cid, str) and (
             cid in self.pending or cid in self.pending_older
         )
 
-    def clone_for_snap(self):
-        import copy
-
-        snap = TurnState()
-        snap.keep = max(MAX_TURNS + 4, 48)
-        keep_n = snap.keep
-        snap.turns = (
-            list(self.turns[-keep_n:]) if len(self.turns) > keep_n else list(self.turns)
-        )
-        snap.total_turns = self.total_turns
-        snap.first_user = self.first_user
-        snap.pending_older = set(self.pending_older)
-        by_id = (
-            {
-                id(b["item"]): i
-                for i, b in enumerate(self.cur.get("raw_blocks") or [])
-                if b.get("kind") == "activity" and "item" in b
-            }
-            if self.cur is not None
-            else {}
-        )
-        if self.cur is not None:
-            snap.cur = copy.deepcopy(self.cur)
-            s_blocks = snap.cur.get("raw_blocks") or []
-        else:
-            s_blocks = []
-        for cid, item in self.pending.items():
-            idx = by_id.get(id(item))
-            if idx is not None and idx < len(s_blocks):
-                snap.pending[cid] = s_blocks[idx]["item"]
-            else:
-                snap.pending_older.add(cid)
-        return snap
-
-    def snapshot_for_ckpt(self):
+    def snapshot_for_ckpt(self, *, freeze=False):
         keep_n = max(MAX_TURNS + 4, 48)
-        turns_out = (
-            self.turns[-keep_n:] if len(self.turns) > keep_n else list(self.turns)
-        )
+        current = self.cur
+        if freeze:
+            # A partial Codex record can still extend the current turn after the checkpoint boundary.
+            import copy
+
+            current = copy.deepcopy(current)
         pending_cur = {}
         older = set(self.pending_older)
         agy = {}
@@ -642,38 +686,55 @@ class TurnState:
                 if idxs:
                     agy[k] = idxs
         return {
-            "turns": turns_out,
+            "turns": self.turns[-keep_n:],
             "totalTurns": self.total_turns,
             "firstUser": self.first_user,
-            "cur": self.cur,
+            "cur": current,
             "pendingCur": pending_cur,
             "pendingOlder": list(older),
             "agyCalls": agy,
         }
 
 
+def _checkpoint(offset, tail, model, **fields):
+    return {"offset": offset, "tailHex": tail, "model": model, **fields}
+
+
 def _finish_page_and_ckpt(
-    state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta=None, snap_state=None
+    state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta=None, snapshot=None
 ):
-    resp_turns = list(state.turns)
+    saved = None
+    turns = state.turns
+    if cpath and not DETAIL_PAGE and ckpt_meta and ckpt_meta.get("offset", 0) > 0:
+        saved = snapshot or state.snapshot_for_ckpt()
+        # Current-turn tool results can still change, even after a new text block.
+        saved["turns"] = visible_messages(saved["turns"], archive=True)
+        saved.update(ckpt_meta)
+        if snapshot is None:
+            turns = saved["turns"]
+    resp_turns = list(turns)
     added = finalize_assistant(resp_turns, state.cur, state.total_turns)
     resp_total = state.total_turns + (1 if added else 0)
-    page = history_page(resp_turns, first_user=state.first_user, total_turns=resp_total)
-    if cpath and ckpt_meta and ckpt_meta.get("offset", 0) > 0:
-        save_st = snap_state or state
+    page = history_page(
+        resp_turns,
+        first_user=state.first_user,
+        total_turns=resp_total,
+        codex_source=path if AGENT == "codex" and state.keep is not None else None,
+    )
+    if saved is not None:
         _save_ckpt(
             cpath,
             {
-                "v": 1,
+                "v": CHECKPOINT_VERSION,
                 "agent": AGENT,
                 "path": str(path),
                 "ino": st.st_ino,
+                "mtimeNs": st.st_mtime_ns,
                 "rev": rev,
                 "maxTurns": MAX_TURNS,
                 "hasEarlier": page["hasEarlier"],
                 "window": page["messages"],
-                **save_st.snapshot_for_ckpt(),
-                **ckpt_meta,
+                **saved,
             },
         )
     if (
@@ -733,21 +794,24 @@ def _finish_page_and_ckpt(
                 delta_page["keepBlocks"] = keep_blocks
             if "firstUser" in page and not prev_ckpt.get("hasEarlier"):
                 delta_page["firstUser"] = page["firstUser"]
-            return delta_page, True
-    return page, False
+            return delta_page
+    return page
 
 
 def short(s, limit=90):
-    s = re.sub(r"\s+", " ", str(s or "")).strip().strip('"').strip("'")
+    s = " ".join(str(s or "").split()).strip('"').strip("'")
     return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def object_rows(value):
+    for row in as_list(value):
+        if isinstance(row, dict):
+            yield row
 
 
 def fmt_tool(name, args):
     if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except Exception:
-            return f"{name} {short(args, 70)}".strip() if args else str(name)
+        return f"{name} {short(args, 70)}".strip() if args else str(name)
     if not isinstance(args, dict):
         return str(name)
     for k in (
@@ -782,24 +846,12 @@ def tool_detail(args):
     return s[:900] + ("…" if len(s) > 900 else "") if s else None
 
 
-def plan_steps(name, args):
-    key = str(name).lower().split(".")[-1]
-    if key not in ("update_plan", "todowrite"):
-        return None
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except ValueError:
-            return None
-    if not isinstance(args, dict):
+def plan_steps(key, args):
+    if key not in ("update_plan", "todowrite") or not isinstance(args, dict):
         return None
     rows = args.get("plan") if key == "update_plan" else args.get("todos")
-    if not isinstance(rows, list):
-        return None
     steps = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
+    for row in object_rows(rows):
         label = row.get("step") or row.get("content")
         if not isinstance(label, str) or not label.strip():
             continue
@@ -873,26 +925,69 @@ def result_text(output):
     return output.strip()
 
 
-def attach_result(item, output, status="returned"):
+def output_page_text(output, offset):
+    size = OUTPUT_PAGE_SIZE
+    total = len(output)
+    start = 0
+    # Offsets identify fixed page numbers, even when a page ends at a newline.
+    for slot in range(0, offset + 1, size):
+        end = min(total, start + size)
+        if end < total:
+            remaining = (total - slot - 1) // size
+            earliest = max(start + size // 2, total - remaining * size)
+            split = output.rfind("\n", earliest - 1, end)
+            if split >= 0:
+                end = split + 1
+        if slot == offset:
+            return output[start:end]
+        start = end
+
+
+def text_blocks(content, kinds=("text",)):
+    for block in object_rows(content):
+        if (kinds is None or block.get("type") in kinds) and isinstance(
+            block.get("text"), str
+        ):
+            yield block["text"]
+
+
+def attach_result(item, output, status="returned", answers=None):
     global captured_output_page
     if item is None:
         return
     if isinstance(output, list):
         # Text blocks only. Tool responses can also contain base64 images and documents.
-        output = "\n".join(
-            b["text"]
-            for b in output
-            if isinstance(b, dict)
-            and b.get("type") in ("text", "input_text", "output_text")
-            and isinstance(b.get("text"), str)
-        )
+        output = "\n".join(text_blocks(output, ("text", "input_text", "output_text")))
+    if item.get("questions") and status in ("returned", "completed"):
+        obj = _json_row(output) if isinstance(output, str) else as_dict(output)
+        if item.get("async") and obj.get("accepted") is True:
+            return
+        answers = answers or obj.get("answers") or obj.get("answer")
+        if (
+            not answers
+            and isinstance(output, str)
+            and output.startswith("User answered: ")
+        ):
+            answers = output[len("User answered: ") :]
+        for i, question in enumerate(item["questions"]):
+            if isinstance(answers, dict):
+                value = answers.get(question.get("id")) or answers.get(question["text"])
+            elif isinstance(answers, list) and i < len(answers):
+                value = answers[i]
+            else:
+                value = answers if len(item["questions"]) == 1 else None
+            if isinstance(value, dict):
+                value = value.get("answers")
+            if isinstance(value, str):
+                value = [value]
+            texts = [s for s in as_list(value) if isinstance(s, str) and s.strip()]
+            if texts:
+                question["answers"] = texts
     if not isinstance(output, str):
         output = ""
     output = result_text(output)
     result = {"status": status, "text": output}
     if len(output) > 1200:
-        import hashlib
-
         digest = hashlib.sha256(output.encode("utf-8", "surrogatepass")).hexdigest()
         result.update(
             text=output[:720] + "\n…\n" + output[-440:], ref=digest, length=len(output)
@@ -906,7 +1001,7 @@ def attach_result(item, output, status="returned"):
             and offset % OUTPUT_PAGE_SIZE == 0
         ):
             captured_output_page = {
-                "text": output[offset : offset + OUTPUT_PAGE_SIZE],
+                "text": output_page_text(output, offset),
                 "offset": offset,
                 "size": OUTPUT_PAGE_SIZE,
                 "length": len(output),
@@ -915,17 +1010,30 @@ def attach_result(item, output, status="returned"):
     item["result"] = result
 
 
+def markdown(text):
+    return {"kind": "markdown", "text": text}
+
+
+def activity(item):
+    return {"kind": "activity", "item": item}
+
+
+def thought(text):
+    return activity({"kind": "thinking", "title": "Thought", "detail": text[:1200]})
+
+
 def record_call(cur, pending, call_id, name, args):
     item = tool_activity(name, args)
-    cur["raw_blocks"].append({"kind": "activity", "item": item})
+    cur["raw_blocks"].append(activity(item))
     if isinstance(call_id, str) and call_id:
         pending[call_id] = item
+        if AGENT == "codex" and item.get("async"):
+            item["_request"] = call_id
     return item
 
 
-def edit_preview(name, args):
+def edit_preview(key, args):
     # The tool's requested edit, including calls still awaiting approval.
-    key = str(name).lower().split(".")[-1]
     if key not in (
         "apply_patch",
         "edit",
@@ -935,14 +1043,8 @@ def edit_preview(name, args):
         "multi_replace_file_content",
     ):
         return None
-    if isinstance(args, str):
-        if args.startswith("*** Begin Patch"):
-            args = {"patch": args}
-        else:
-            try:
-                args = json.loads(args)
-            except ValueError:
-                return None
+    if isinstance(args, str) and args.startswith("*** Begin Patch"):
+        args = {"patch": args}
     if not isinstance(args, dict):
         return None
     files, lines = [], []
@@ -970,11 +1072,7 @@ def edit_preview(name, args):
             return None
         files.append(path)
         edits = args.get("edits") or args.get("ReplacementChunks") or [args]
-        if not isinstance(edits, list):
-            return None
-        for edit in edits:
-            if not isinstance(edit, dict):
-                continue
+        for edit in object_rows(edits):
             old = edit.get("old_string", edit.get("oldText", edit.get("TargetContent")))
             new = edit.get(
                 "new_string", edit.get("newText", edit.get("ReplacementContent"))
@@ -1003,6 +1101,110 @@ def edit_preview(name, args):
     }
 
 
+def copilot_fields(args):
+    fields = as_dict(as_dict(args.get("requestedSchema")).get("properties"))
+    for name, field in fields.items():
+        if not isinstance(field, dict):
+            continue
+        spec = as_dict(field.get("items")) if field.get("type") == "array" else field
+        labels = as_list(spec.get("enumNames"))
+        options = [
+            as_text(labels[i])
+            if i < len(labels) and as_text(labels[i])
+            else as_text(value)
+            for i, value in enumerate(as_list(spec.get("enum")))
+        ]
+        if not options:
+            options = [
+                as_text(v.get("title")) or as_text(v.get("const"))
+                for v in object_rows(spec.get("oneOf") or spec.get("anyOf"))
+            ]
+        if field.get("type") == "boolean":
+            options = ["Yes", "No"]
+        yield {
+            "title": as_text(field.get("title")) or name,
+            "id": name,
+            "description": as_text(field.get("description")),
+            "options": options,
+        }
+
+
+def copilot_answers(item, result):
+    fields = (item or {}).get("questions")
+    if not fields:
+        return None
+    details = as_text(result.get("detailedContent"))
+    if not details.startswith("User responded:\n"):
+        content = as_text(result.get("content"))
+        if len(fields) == 1 and content.startswith("User responded: "):
+            return content.removeprefix("User responded: ")
+        return None
+    remaining = details.removeprefix("User responded:")
+    answers = {}
+    for index, q in enumerate(fields):
+        marker = "\n" + q["text"] + ": "
+        if not remaining.startswith(marker):
+            return None
+        value = remaining[len(marker) :]
+        if index + 1 < len(fields):
+            marker = "\n" + fields[index + 1]["text"] + ": "
+            value, divider, rest = value.partition(marker)
+            remaining = divider + rest
+        answers[q["id"]] = value
+    return answers
+
+
+def question_rows(kind, args):
+    if kind not in (
+        "request_user_input",
+        "request_user_input_async",
+        "askuserquestion",
+        "ask_user_question",
+        "ask_user",
+        "askuser",
+        "question",
+        "ask_question",
+        "questionnaire",
+        "ask",
+    ) or not isinstance(args, dict):
+        return []
+    questions_field = args.get("questions")
+    if kind == "ask_question" and isinstance(questions_field, str):
+        try:
+            questions_field = json.loads(questions_field)
+        except (ValueError, RecursionError):
+            return []
+    rows = (
+        copilot_fields(args)
+        if kind == "ask_user" and "requestedSchema" in args
+        else object_rows(questions_field or [args])
+    )
+    questions = []
+    for row in rows:
+        text = (
+            as_text(row.get("question"))
+            or as_text(row.get("title"))
+            or as_text(row.get("prompt"))
+        )
+        if not text.strip():
+            continue
+        options = []
+        for choice in as_list(row.get("options") or row.get("choices")):
+            label = as_text(choice) or as_text(as_dict(choice).get("label"))
+            if label.strip():
+                options.append(
+                    {
+                        "label": label,
+                        "description": as_text(as_dict(choice).get("description")),
+                    }
+                )
+        question = {"id": as_text(row.get("id")), "text": text, "options": options}
+        if as_text(row.get("description")):
+            question["description"] = row["description"]
+        questions.append(question)
+    return questions
+
+
 def tool_activity(name, args):
     # Codex can record a single tool invocation inside its JavaScript dispatcher.
     # Decode only a literal patch argument. Never evaluate the recorded program.
@@ -1018,10 +1220,28 @@ def tool_activity(name, args):
                 patch = None
             if isinstance(patch, str) and patch.startswith("*** Begin Patch"):
                 name, args = "apply_patch", patch
-    steps = plan_steps(name, args)
+    kind = str(name).lower().split(".")[-1]
+    fields = args
+    if isinstance(args, str):
+        try:
+            data = json.loads(args)
+            fields = data if isinstance(data, dict) else None
+        except (ValueError, RecursionError):
+            fields = args
+    questions = question_rows(kind, fields)
+    if questions:
+        prompt = as_text(as_dict(fields).get("message"))
+        return {
+            "kind": "tool",
+            "title": str(name),
+            "questions": questions,
+            "async": kind == "request_user_input_async",
+            **({"prompt": prompt} if prompt else {}),
+        }
+    steps = plan_steps(kind, fields)
     if steps is not None:
         return {"kind": "tool", "title": "Update plan", "steps": steps}
-    preview = edit_preview(name, args)
+    preview = edit_preview(kind, fields)
     if preview:
         return {
             "kind": "tool",
@@ -1029,8 +1249,11 @@ def tool_activity(name, args):
             "title": f"{name} · {preview['file']}",
             "patch": preview,
         }
-    kind = str(name).lower().split(".")[-1]
-    item = {"kind": "tool", "title": fmt_tool(name, args), "detail": tool_detail(args)}
+    item = {
+        "kind": "tool",
+        "title": fmt_tool(name, fields),
+        "detail": tool_detail(args),
+    }
     if kind in ("view_file", "read", "read_file", "cat"):
         item["category"] = "read"
     elif kind in ("bash", "exec_command", "run_command", "shell", "shell_command"):
@@ -1067,31 +1290,80 @@ def tail_text(path, size=24576):
         return ""
 
 
+def codex_home():
+    return profile_setting("CODEX_HOME") or join(profile_home(), ".codex")
+
+
+def metadata_rows(db, sql, args):
+    import sqlite3
+
+    try:
+        with closing(
+            sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)
+        ) as con:
+            return con.execute(sql, args).fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return []
+
+
+def codex_titled_path(paths):
+    title = REQ.get("codexTitle")
+    if not isinstance(title, str) or not title.strip():
+        return None
+
+    # The daemon owns the descriptors. A title can only break a tie between
+    # rollouts that already matched the visible turn in this directory.
+    candidates = {(codex_thread_id(p), p) for p in paths}
+    ids = [uid for uid, _ in candidates if uid]
+    if not ids:
+        return None
+    db = Path(codex_home()) / "state_5.sqlite"
+    rows = metadata_rows(
+        db,
+        "SELECT id, rollout_path FROM threads WHERE title=? AND id IN ("
+        + ",".join("?" for _ in ids)
+        + ")",
+        (title, *ids),
+    )
+    return rows[0][1] if len(rows) == 1 and rows[0] in candidates else None
+
+
 def pick_by_fingerprint(paths, require_match=False):
     if not paths:
         return None
     if not FPS:
         return None if require_match else paths[0]
-    best, best_score, tied = paths[0], 0, False
-    tail_size = min(24576, (32 * 1024 * 1024) // len(paths))
+    best, best_score = [], 0
+    tail_size = min(
+        262144 if AGENT == "codex" else 24576, (32 * 1024 * 1024) // len(paths)
+    )
+    samples = [(fp, json.dumps(fp)[1:-1]) for fp in FPS]
     for p in paths:
         buf = tail_text(p, tail_size)
-        score = sum(1 for fp in FPS if fp in buf)
+        score = sum(raw in buf or encoded in buf for raw, encoded in samples)
         if score > best_score:
             best_score = score
-            best = p
-            tied = False
+            best = [p]
         elif score == best_score:
-            tied = True
-    if best_score > 0 and not (require_match and tied):
-        return best
+            best.append(p)
+    if best_score > 0:
+        if not require_match or len(best) == 1:
+            return best[0]
+        if AGENT == "codex":
+            return codex_titled_path(best)
     return None if require_match else paths[0]
 
 
+def predates_launch(mtime_sec):
+    return (
+        bool(CREATED_MS)
+        and not IS_RESUMED
+        and int(mtime_sec * 1000) < int(CREATED_MS) - 5000
+    )
+
+
 def is_fresh_stale(mtime_sec, path):
-    if not CREATED_MS or IS_RESUMED:
-        return False
-    if int(mtime_sec * 1000) >= int(CREATED_MS) - 5000:
+    if not predates_launch(mtime_sec):
         return False
     if FPS:
         buf = tail_text(path)
@@ -1100,11 +1372,29 @@ def is_fresh_stale(mtime_sec, path):
     return True
 
 
-def codex_thread_id(filename):
+def codex_thread_id(path):
+    filename = basename(path)
     match = re.search(
         r"-([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl(?:\.zst)?$", filename, re.I
     )
     return match[1].lower() if match else None
+
+
+def codex_archive_cwds(base, paths):
+    if not paths or not CWD:
+        return {}
+
+    ids = {codex_thread_id(p) for p in paths}
+    ids.discard(None)
+    if not ids:
+        return {}
+    db = Path(base).parent / "state_5.sqlite"
+    rows = metadata_rows(
+        db,
+        "SELECT id, cwd FROM threads WHERE id IN (" + ",".join("?" for _ in ids) + ")",
+        tuple(ids),
+    )
+    return {uid: cwd for uid, cwd in rows if isinstance(cwd, str) and cwd}
 
 
 def launch_match(paths, id_for, require_match=False):
@@ -1143,6 +1433,12 @@ def earlier_matches(turns, search):
                 yield (f.get("name") or f.get("path")) if isinstance(f, dict) else f
         for block in turn.get("blocks") or []:
             yield block.get("text")
+            for q in block.get("questions") or []:
+                yield q.get("text")
+                yield from q.get("answers") or []
+                for choice in q.get("options") or []:
+                    yield choice["label"]
+                    yield choice["description"]
             for step in block.get("steps") or []:
                 yield " · ".join(
                     filter(
@@ -1185,29 +1481,147 @@ def earlier_matches(turns, search):
     }
 
 
-def history_page(turns, first_user=None, total_turns=None):
-    if OUTPUT_PAGE:
-        turn = next((m for m in turns if m["id"] == OUTPUT_PAGE.get("messageId")), {})
-        block, item = OUTPUT_PAGE.get("block"), OUTPUT_PAGE.get("item")
+def activity_bytes(items):
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf8", "surrogatepass"
+    )
+
+
+def visible_messages(messages, *, archive=False):
+    # A single agent turn can contain tens of thousands of tool results.
+    remaining = 128
+    visible = []
+    for message in reversed(messages):
+        if not message.get("blocks"):
+            visible.append(message)
+            continue
+        blocks = []
+        for block in reversed(message["blocks"]):
+            if "packed" in block:
+                blocks.append(
+                    block
+                    if archive
+                    else {
+                        "kind": "activities",
+                        "items": [],
+                        "overview": block["overview"],
+                    }
+                )
+                continue
+            items = block.get("items") or []
+            length = len(items)
+            if length <= min(remaining, INLINE_ACTIVITY_LIMIT):
+                remaining -= length
+                blocks.append(block)
+                continue
+            if length == 1 and items[0]["kind"] == "notice":
+                blocks.append(block)
+                continue
+            if length <= INLINE_ACTIVITY_LIMIT:
+                remaining = 0
+            counts = {}
+            failed = rejected = 0
+            for item in items:
+                kind = item.get("category") or (
+                    "action" if item["kind"] == "tool" else item["kind"]
+                )
+                counts[kind] = counts.get(kind, 0) + 1
+                status = item.get("result", {}).get("status")
+                failed += status == "failed"
+                rejected += status == "rejected"
+            data = activity_bytes(items)
+            blocks.append(
+                {
+                    "kind": "activities",
+                    "items": [],
+                    **(
+                        {
+                            "packed": base64.b64encode(zlib.compress(data, 1)).decode(
+                                "ascii"
+                            )
+                        }
+                        if archive
+                        else {}
+                    ),
+                    "overview": {
+                        "length": length,
+                        "ref": hashlib.sha256(data).hexdigest(),
+                        "counts": counts,
+                        "failed": failed,
+                        "rejected": rejected,
+                    },
+                }
+            )
+        visible.append({**message, "blocks": blocks[::-1]})
+    return visible[::-1]
+
+
+def history_page(turns, first_user=None, total_turns=None, codex_source=None):
+    if DETAIL_PAGE:
+        turn = next((m for m in turns if m["id"] == DETAIL_PAGE.get("messageId")), {})
+        block, item = DETAIL_PAGE.get("block"), DETAIL_PAGE.get("item")
         blocks = turn.get("blocks") or []
-        items = (
-            blocks[block].get("items", [])
-            if type(block) is int and 0 <= block < len(blocks)
-            else []
-        )
+        group = blocks[block] if type(block) is int and 0 <= block < len(blocks) else {}
+        items = group.get("items", [])
+        if not turn and codex_source:
+            raise AbortIncremental()
+        if "packed" in group:
+            ref = group["overview"]["ref"]
+            if ACTIVITY_PAGE and ACTIVITY_PAGE.get("ref") != ref:
+                return {"activityPage": None}
+            try:
+                raw = zlib.decompress(base64.b64decode(group["packed"], validate=True))
+                if hashlib.sha256(raw).hexdigest() != ref:
+                    raise AbortIncremental()
+                items = json.loads(raw.decode("utf8", "surrogatepass"))
+            except (ValueError, TypeError, zlib.error) as exc:
+                raise AbortIncremental() from exc
+        if ACTIVITY_PAGE:
+            offset = ACTIVITY_PAGE.get("offset")
+            ref = ACTIVITY_PAGE.get("ref")
+            if (
+                type(offset) is not int
+                or not 0 <= offset < len(items)
+                or offset % ACTIVITY_PAGE_SIZE
+                or (
+                    "packed" not in group
+                    and ref != hashlib.sha256(activity_bytes(items)).hexdigest()
+                )
+            ):
+                return {"activityPage": None}
+            return {
+                "activityPage": {
+                    "ref": ref,
+                    "offset": offset,
+                    "size": ACTIVITY_PAGE_SIZE,
+                    "length": len(items),
+                    "items": items[offset : offset + ACTIVITY_PAGE_SIZE],
+                }
+            }
         result = (
             items[item].get("result", {})
             if type(item) is int and 0 <= item < len(items)
             else {}
         )
-        return {
-            "outputPage": captured_output_page
-            if result.get("ref") == OUTPUT_PAGE.get("ref")
-            else None
-        }
-    if REQ.get("searchHistory"):
-        return earlier_matches(turns, REQ["searchHistory"])
-    messages = turns[-MAX_TURNS:]
+        ref = result.get("ref")
+        offset = OUTPUT_PAGE.get("offset")
+        if (
+            not ref
+            or ref != OUTPUT_PAGE.get("ref")
+            or type(offset) is not int
+            or offset % OUTPUT_PAGE_SIZE
+            or not 0 <= offset < result.get("length", 0)
+        ):
+            return {"outputPage": None}
+        if codex_source and captured_output_page is None:
+            read_codex_output(codex_source, turn.get("_offsets", {}).get(ref))
+        return {"outputPage": captured_output_page}
+    window = turns if SEARCH else turns[-MAX_TURNS:]
+    if AGENT == "codex":
+        window = visible_codex_turns(window)
+    if SEARCH:
+        return earlier_matches(window, SEARCH)
+    messages = visible_messages(window)
     total = len(turns) if total_turns is None else total_turns
     page = {"messages": messages, "hasEarlier": total > MAX_TURNS}
     if page["hasEarlier"]:
@@ -1229,17 +1643,58 @@ def history_page(turns, first_user=None, total_turns=None):
 
 def notice(cur, title, detail=None, failed=False):
     item = {"kind": "notice", "title": title}
-    if failed:
-        attach_result(item, detail, "failed")
+    if failed or (isinstance(detail, str) and len(detail) > 1200):
+        attach_result(item, detail, "failed" if failed else "returned")
     elif isinstance(detail, str) and detail:
-        item["detail"] = detail[:1200]
-    cur["raw_blocks"].append({"kind": "activity", "item": item})
+        item["detail"] = detail
+    cur["raw_blocks"].append(activity(item))
+
+
+def completion_error(cur, error):
+    detail = error.get("message") if isinstance(error, dict) else error
+    if isinstance(detail, str) and detail.lstrip().startswith("{"):
+        nested = _json_row(detail).get("error")
+        if isinstance(nested, dict) and isinstance(nested.get("message"), str):
+            detail = nested["message"] or detail
+    blocks = cur["raw_blocks"]
+    if blocks:
+        last = blocks[-1].get("item", {})
+        if (
+            last.get("title") == "Provider error"
+            and last.get("result", {}).get("text") == detail
+        ):
+            return
+    notice(cur, "Provider error", detail, failed=True)
+
+
+def shell_result(
+    cur,
+    output,
+    status="returned",
+    code=None,
+    excluded=False,
+    truncated=False,
+    path=None,
+):
+    title = "Shell command"
+    if status == "failed" and type(code) is int:
+        title += f" · exit {code}"
+    if excluded:
+        title += " · excluded from context"
+    if truncated:
+        title += " · output truncated"
+    item = {"kind": "notice", "title": title}
+    if truncated and isinstance(path, str) and path:
+        item["detail"] = "Pi saved the full output to " + path
+    attach_result(item, output, status)
+    cur["raw_blocks"].append(activity(item))
+    return item
 
 
 def finalize_assistant(turns, cur, total_turns=None):
     if not cur:
         return False
-    blocks = []
+    blocks: list[dict] = []
     pending_acts = []
     # Keep prior updates in the work log; the latest snapshot gets its own card.
     latest_plan = next(
@@ -1252,18 +1707,35 @@ def finalize_assistant(turns, cur, total_turns=None):
         None,
     )
     for b in cur["raw_blocks"]:
-        if b["kind"] == "activity":
-            if b["item"] is latest_plan:
-                if pending_acts:
-                    blocks.append({"kind": "activities", "items": pending_acts})
-                    pending_acts = []
-                blocks.append({"kind": "plan", "steps": latest_plan["steps"]})
-            else:
-                pending_acts.append(b["item"])
-        else:
-            if pending_acts:
-                blocks.append({"kind": "activities", "items": pending_acts})
+        item = b.get("item", {})
+        if item.get("questions"):
+            result = item.get("result") or {}
+            if not result or any(q.get("answers") for q in item["questions"]):
                 pending_acts = []
+                blocks.append(
+                    {
+                        "kind": "questions",
+                        "questions": item["questions"],
+                        "pending": not result,
+                        "async": item.get("async", False),
+                        **(
+                            {"_request": item["_request"]}
+                            if item.get("_request")
+                            else {}
+                        ),
+                        **({"prompt": item["prompt"]} if item.get("prompt") else {}),
+                    }
+                )
+                continue
+        if b["kind"] == "activity" and b["item"] is not latest_plan:
+            if not pending_acts:
+                blocks.append({"kind": "activities", "items": pending_acts})
+            pending_acts.append(b["item"])
+            continue
+        pending_acts = []
+        if b["kind"] == "activity":
+            blocks.append({"kind": "plan", "steps": b["item"]["steps"]})
+        else:
             txt = (b.get("text") or "").strip()
             if txt:
                 proposal = (
@@ -1278,9 +1750,7 @@ def finalize_assistant(turns, cur, total_turns=None):
                 elif blocks and blocks[-1]["kind"] == "markdown":
                     blocks[-1]["text"] += "\n\n" + txt
                 else:
-                    blocks.append({"kind": "markdown", "text": txt})
-    if pending_acts:
-        blocks.append({"kind": "activities", "items": pending_acts})
+                    blocks.append(markdown(txt))
     if blocks:
         idx = len(turns) if total_turns is None else total_turns
         turns.append(
@@ -1289,6 +1759,8 @@ def finalize_assistant(turns, cur, total_turns=None):
                 "role": "assistant",
                 "model": cur.get("model"),
                 "timestamp": cur.get("timestamp"),
+                **({"_offsets": cur["_offsets"]} if "_offsets" in cur else {}),
+                **({"durationMs": cur["durationMs"]} if "durationMs" in cur else {}),
                 "blocks": blocks,
             }
         )
@@ -1354,6 +1826,64 @@ def claude_input(text):
     return text
 
 
+def no_session(error, **details):
+    return {"ok": False, "noSession": True, "error": error, **details}
+
+
+def session_info(sid, path):
+    return {
+        "sessionId": sid,
+        "sessionPath": str(path),
+        "sessionDir": dirname(path),
+    }
+
+
+def transcript(sid, path, rev, page, candidates=None, **fields):
+    result = {
+        "ok": True,
+        "rev": rev,
+        "agent": AGENT,
+        **session_info(sid, path),
+        **fields,
+        **page,
+    }
+    if candidates is not None:
+        result["unchanged"] = False
+        if not page.get("delta"):
+            result["candidates"] = candidates
+    return result
+
+
+def jsonl_history(sid, path, st, read, candidates=None):
+    rev = history_revision(path, st)
+    if PREV_REV == rev:
+        return unchanged(rev, sid, path)
+    previous, cpath = _load_ckpt(AGENT, path, st)
+    for checkpoint in (previous, None) if previous else (None,):
+        state = TurnState(checkpoint)
+        saved = checkpoint or {}
+        lines, offset, tail = _read_jsonl(path, saved.get("offset", 0), st.st_size)
+        try:
+            model, context, title, extra = read(
+                map(_json_row, lines),
+                state,
+                saved,
+                saved.get("model"),
+                saved.get("context"),
+            )
+            meta = _checkpoint(offset, tail, model, context=context, **extra)
+            page = _finish_page_and_ckpt(
+                state, path, st, rev, sid, previous, cpath, meta
+            )
+        except AbortIncremental:
+            if not checkpoint:
+                raise
+            continue
+        return transcript(
+            sid, path, rev, page, candidates, title=title, model=model, context=context
+        )
+
+
 def worktree_root(cwd):
     start = current = os.path.realpath(cwd)
     while True:
@@ -1370,6 +1900,16 @@ def worktree_root(cwd):
         current = parent
 
 
+def unchanged(rev, sid, path, **extra):
+    return {
+        "ok": True,
+        "unchanged": True,
+        "rev": rev,
+        **session_info(sid, path),
+        **extra,
+    }
+
+
 def after_reset(session_id, updated_ms):
     return not RESET_AT or (
         session_id not in CLEARED_SESSIONS and updated_ms >= RESET_AT
@@ -1379,7 +1919,7 @@ def after_reset(session_id, updated_ms):
 def paths_after_reset(paths, session_id):
     if not RESET_AT:
         return paths
-    return [p for p in paths if after_reset(session_id(p), os.path.getmtime(p) * 1000)]
+    return [p for p in paths if after_reset(session_id(p), getmtime(p) * 1000)]
 
 
 def rev_for_file(path):
@@ -1387,15 +1927,15 @@ def rev_for_file(path):
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
-def history_revision(path):
-    st = os.stat(path)
+def history_revision(path, st=None):
+    st = st or os.stat(path)
     return f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}"
 
 
 def profile_setting(key):
     # hc may spawn the reader from a different shell/profile than the target CLI.
     if PID:
-        try:
+        with suppress(OSError):
             with open(f"/proc/{PID}/environ", "rb") as f:
                 data = f.read()
             for field in data.split(b"\0"):
@@ -1403,8 +1943,6 @@ def profile_setting(key):
                 if name == key.encode():
                     return os.fsdecode(value)
             return None
-        except OSError:
-            pass
     return os.environ.get(key)
 
 
@@ -1581,10 +2119,7 @@ def _copilot_step(event, state, model, context, title):
         count = len(files) if isinstance(files, list) else 0
         if not isinstance(text, str) or not (text.strip() or count):
             return model, context, title
-        state.add_user(
-            {"role": "user", "text": text, "attachments": count, "timestamp": ts},
-            explicit_id=eid,
-        )
+        state.add_user(text, attachments=count, timestamp=ts, explicit_id=eid)
     elif kind in (
         "assistant.message",
         "tool.execution_start",
@@ -1721,7 +2256,7 @@ def run_copilot():
                         event, state, model, context, title
                     )
             snap_state = (
-                state.clone_for_snap()
+                state.snapshot_for_ckpt(freeze=True)
                 if (
                     not OUTPUT_PAGE
                     and not REQ.get("searchHistory")
@@ -1753,7 +2288,7 @@ def run_copilot():
                 if cpath
                 else None
             )
-            page, _ = _finish_page_and_ckpt(
+            page = _finish_page_and_ckpt(
                 state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state
             )
             resolved_title = title or (
@@ -1986,13 +2521,7 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
             return user
         if user is None:
             user = state.add_user(
-                {
-                    "id": f"u-{offset}",
-                    "role": "user",
-                    "text": "",
-                    "attachments": 0,
-                    "timestamp": ts,
-                }
+                "", explicit_id=f"u-{offset}", attachments=0, timestamp=ts
             )
         user["text"] += text
         user["attachments"] += int(attachment)
@@ -2259,7 +2788,7 @@ def run_grok():
                 if cpath
                 else None
             )
-            page, _ = _finish_page_and_ckpt(
+            page = _finish_page_and_ckpt(
                 state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta
             )
             title = (
@@ -2282,6 +2811,20 @@ def run_grok():
             continue
 
 
+def iso_millis(value):
+    import datetime
+
+    # Python 3.9 and 3.10 require exactly three or six fractional digits.
+    value = re.sub(
+        r"\.(\d{1,9})(?=Z?$|[+-]\d\d:\d\d$)",
+        lambda m: "." + m.group(1)[:6].ljust(6, "0"),
+        value,
+    )
+    return (
+        datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
+    )
+
+
 def opencode_activity(block):
     state = block.get("state") or {}
     item = tool_activity(
@@ -2298,7 +2841,6 @@ def opencode_activity(block):
     return {"kind": "activity", "item": item}
 
 
-# ---------------- ANTIGRAVITY ----------------
 def _agy_step(o, state, model, context):
     t = o.get("type")
     if t == "USER_INPUT" and o.get("source") == "USER_EXPLICIT":
@@ -2318,12 +2860,7 @@ def _agy_step(o, state, model, context):
         media = o.get("media") or []
         if txt or media:
             state.add_user(
-                {
-                    "role": "user",
-                    "text": txt or "[image]",
-                    "attachments": len(media),
-                    "timestamp": o.get("created_at"),
-                }
+                txt or "[image]", attachments=len(media), timestamp=o.get("created_at")
             )
     elif t == "PLANNER_RESPONSE":
         model = o.get("model") or model
@@ -2487,7 +3024,7 @@ def run_antigravity():
         if isinstance(o, dict):
             model, context = _agy_step(o, state, model, context)
     snap_state = (
-        state.clone_for_snap()
+        state.snapshot_for_ckpt(freeze=True)
         if (
             not OUTPUT_PAGE
             and not REQ.get("searchHistory")
@@ -2510,7 +3047,7 @@ def run_antigravity():
         if cpath
         else None
     )
-    page, used_delta = _finish_page_and_ckpt(
+    page = _finish_page_and_ckpt(
         state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state
     )
     title = (
@@ -2531,12 +3068,26 @@ def run_antigravity():
         "rev": rev,
         **page,
     }
-    if not used_delta:
+    if not page.get("delta"):
         res["candidates"] = cands
     return res
 
 
-# ---------------- CLAUDE CODE ----------------
+def append_prose(cur, block, *, api_error=False):
+    kind = block.get("type")
+    if kind not in ("thinking", "reasoning", "text", "output_text"):
+        return
+    value = block.get("thinking" if kind == "thinking" else "text")
+    if not isinstance(value, str) or not (text := value.strip()):
+        return
+    if kind in ("thinking", "reasoning"):
+        cur["raw_blocks"].append(thought(text))
+    elif api_error:
+        notice(cur, "Provider error", text, failed=True)
+    else:
+        cur["raw_blocks"].append(markdown(text))
+
+
 def _claude_step(
     o, state, model, title, custom_title, context, seen_entries, seen_prompts
 ):
@@ -2607,7 +3158,7 @@ def _claude_step(
                     and isinstance(b, dict)
                     and b.get("type") == "tool_result"
                 ):
-                    item = state.pop_pending(b.get("tool_use_id"))
+                    item = state.get_pending(b.get("tool_use_id"), remove=True)
                     status = {
                         "interrupted": "interrupted",
                         "user-rejected": "rejected",
@@ -2641,12 +3192,9 @@ def _claude_step(
                 seen_prompts.add(prompt_id)
                 row_id = "u-" + prompt_id
             state.add_user(
-                {
-                    "role": "user",
-                    "text": txt,
-                    "attachments": attachments,
-                    "timestamp": o.get("timestamp"),
-                },
+                txt,
+                attachments=attachments,
+                timestamp=o.get("timestamp"),
                 explicit_id=row_id,
             )
     elif t == "assistant":
@@ -2816,7 +3364,7 @@ def run_claude():
                         seen_prompts,
                     )
             snap_state = (
-                state.clone_for_snap()
+                state.snapshot_for_ckpt(freeze=True)
                 if (
                     not OUTPUT_PAGE
                     and not REQ.get("searchHistory")
@@ -2857,7 +3405,7 @@ def run_claude():
                 if cpath
                 else None
             )
-            page, used_delta = _finish_page_and_ckpt(
+            page = _finish_page_and_ckpt(
                 state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state
             )
             resolved_title = (
@@ -2878,14 +3426,13 @@ def run_claude():
                 "rev": rev,
                 **page,
             }
-            if not used_delta:
+            if not page.get("delta"):
                 res["candidates"] = cands
             return res
         except AbortIncremental:
             continue
 
 
-# ---------------- PI AGENT ----------------
 PI_PROGRESS_ENV = {}
 
 
@@ -3287,14 +3834,14 @@ def pi_branch(path):
             yield json.loads(stream.readline())
 
 
-def progress_json(path):
+def local_json(path):
     try:
         if path.is_symlink() or not path.is_file():
             return {}
         with path.open("rb") as stream:
             raw = stream.read(2 * 1024 * 1024)
         value = json.JSONDecoder().raw_decode(raw.decode("utf-8", "ignore").lstrip())[0]
-        return value if isinstance(value, dict) else {}
+        return as_dict(value)
     except (OSError, ValueError, RecursionError):
         return {}
 
@@ -3305,8 +3852,8 @@ def pi_goal_summary(goal):
     tasks = []
 
     def visit(items, depth):
-        for item in items if isinstance(items, list) else []:
-            if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+        for item in object_rows(items):
+            if not isinstance(item.get("title"), str):
                 continue
             tasks.append(
                 {
@@ -3411,7 +3958,7 @@ def pi_progress(sid, source):
             for marker in (base / ".terminal-runs" / "@tool-calls" / segment).glob(
                 "*.json"
             ):
-                rid = progress_json(marker).get("runId")
+                rid = local_json(marker).get("runId")
                 if isinstance(rid, str) and re.fullmatch(r"[\w-]{1,160}", rid):
                     run_ids[rid] = None
         files += [
@@ -3436,7 +3983,7 @@ def pi_progress(sid, source):
         return {"progressRev": stamp}
     goal, members = None, []
     for kind, p, _ in readable:
-        value = progress_json(p)
+        value = local_json(p)
         if kind == "goal":
             if not goal and value.get("id") == goal_id:
                 goal = pi_goal_summary(value)
@@ -3545,12 +4092,7 @@ def _pi_step(
             )
             if txt or attachments:
                 state.add_user(
-                    {
-                        "role": "user",
-                        "text": txt,
-                        "attachments": attachments,
-                        "timestamp": o.get("timestamp"),
-                    }
+                    txt, attachments=attachments, timestamp=o.get("timestamp")
                 )
         elif role == "toolResult":
             if msg.get("toolName") == "subagent" and isinstance(
@@ -3579,7 +4121,7 @@ def _pi_step(
                             }
                         )
             attach_result(
-                state.pop_pending(msg.get("toolCallId")),
+                state.get_pending(msg.get("toolCallId"), remove=True),
                 c,
                 "failed" if msg.get("isError") else "returned",
             )
@@ -3908,7 +4450,7 @@ def run_pi():
                 if cpath
                 else None
             )
-            page, used_delta = _finish_page_and_ckpt(
+            page = _finish_page_and_ckpt(
                 state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta
             )
             disp_model = (
@@ -3940,14 +4482,13 @@ def run_pi():
                 "historyRev": history,
                 **page,
             }
-            if not used_delta:
+            if not page.get("delta"):
                 res["candidates"] = cands
             return res
         except AbortIncremental:
             continue
 
 
-# ---------------- CODEX ----------------
 CODEX_SKIP_PREFIXES = (
     "# AGENTS.md instructions",
     "<INSTRUCTIONS>",
@@ -3960,13 +4501,47 @@ CODEX_SKIP_PREFIXES = (
 )
 
 
-def codex_records(stream):
+def codex_user_content(blocks):
+    # Only the model-facing copy surrounds an image with path tags.
+    wrappers = set()
+    media = 0
+    for i, block in enumerate(blocks):
+        if block.get("type") not in ("input_image", "image"):
+            continue
+        media += 1
+        if (
+            0 < i < len(blocks) - 1
+            and blocks[i + 1].get("text") == "</image>"
+            and re.fullmatch(
+                r'<image(?: name=\[Image #\d+\])?(?: path="[^\r\n]*")?>',
+                as_text(blocks[i - 1].get("text")),
+            )
+        ):
+            wrappers.update((i - 1, i + 1))
+    text = "\n".join(
+        t
+        for i, block in enumerate(blocks)
+        if i not in wrappers
+        and block.get("type") in ("input_text", "text")
+        and isinstance(t := block.get("text"), str)
+        and t.strip()
+        and not t.lstrip().startswith(CODEX_SKIP_PREFIXES)
+    )
+    return text, media
+
+
+def codex_records(stream, offset=0, index_outputs=False):
     # Codex can log a prompt as event_msg, response_item or both, with generated
     # context sharing the response's turn_id. Reconcile only this input batch.
+    batch_start = offset
     batch = []
 
-    def flush():
+    def flush(tail=None):
         events, native, skip, paired_turns = {}, {}, set(), set()
+        # A user shell completion and its harness message can arrive in either order.
+        shell_turns = {
+            turn for row, _, turn, _ in batch if row["type"] == "shell" and turn
+        }
         for index, (row, text, _, _) in enumerate(batch):
             if (
                 row["type"] == "event_msg"
@@ -4000,8 +4575,14 @@ def codex_records(stream):
             if turn_id:
                 paired_turns.add(turn_id)
         for index, (row, text, turn_id, media) in enumerate(batch):
-            if index in skip or (
-                row["type"] == "response_item" and turn_id and turn_id in paired_turns
+            if (
+                index in skip
+                or (row["type"] == "shell_message" and turn_id in shell_turns)
+                or (
+                    row["type"] == "response_item"
+                    and turn_id
+                    and turn_id in paired_turns
+                )
             ):
                 continue
             if text is not None:
@@ -4011,31 +4592,63 @@ def codex_records(stream):
                     "text": text if text.strip() else "",
                     "attachments": media,
                 }
-            yield row
+            elif "shell" in row:
+                row["shellTurn"] = turn_id
+            yield row, tail
+            tail = None
         batch.clear()
 
     for line in stream:
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+        if not batch:
+            batch_start = offset
+        offset += len(line)
+        row = _json_row(line)
+        if not isinstance(row.get("payload"), dict) or not isinstance(
+            row.get("type"), str
+        ):
             continue
         kind, payload = row.get("type"), row["payload"]
         pt = payload.get("type")
         item = payload.get("item")
+        if (
+            index_outputs
+            and kind == "response_item"
+            and pt in ("function_call_output", "custom_tool_call_output")
+        ):
+            row["_offset"] = offset - len(line)
+        if (
+            kind == "event_msg"
+            and pt == "item_completed"
+            and isinstance(item, dict)
+            and item.get("type") == "CommandExecution"
+            and item.get("source") == "user_shell"
+        ):
+            cmd = item.get("command")
+            if isinstance(cmd, list) and cmd and all(isinstance(s, str) for s in cmd):
+                cmd = (
+                    cmd[-1]
+                    if len(cmd) >= 3
+                    and cmd[-2].lower() in ("-c", "-lc", "-command", "/c")
+                    else " ".join(cmd)
+                )
+            if isinstance(cmd, str) and cmd.strip():
+                row["type"] = "shell"
+                row["shell"] = (
+                    cmd.strip(),
+                    item.get("aggregated_output"),
+                    item.get("exit_code"),
+                    item.get("status"),
+                )
+                batch.append((row, None, as_text(payload.get("turn_id")), 0))
+                continue
         if (
             kind == "event_msg"
             and pt == "item_completed"
             and isinstance(item, dict)
             and item.get("type") == "UserMessage"
         ):
-            content = [b for b in item.get("content") or [] if isinstance(b, dict)]
-            text = "\n".join(
-                b["text"]
-                for b in content
-                if b.get("type") == "text" and isinstance(b.get("text"), str)
-            )
+            content = list(object_rows(item.get("content")))
+            text = "\n".join(text_blocks(content))
             media = sum(
                 b.get("type") in ("image", "local_image", "localImage") for b in content
             )
@@ -4043,8 +4656,8 @@ def codex_records(stream):
         elif kind == "event_msg" and pt == "user_message":
             text = payload.get("message") or ""
             if isinstance(text, str):
-                media = len(payload.get("images") or []) + len(
-                    payload.get("local_images") or []
+                media = sum(
+                    len(as_list(payload.get(key))) for key in ("images", "local_images")
                 )
                 batch.append((row, text, None, media))
         elif (
@@ -4052,28 +4665,21 @@ def codex_records(stream):
             and pt == "message"
             and payload.get("role") == "user"
         ):
-            blocks = [b for b in payload.get("content") or [] if isinstance(b, dict)]
-            texts = [
-                b["text"]
-                for b in blocks
-                if b.get("type") in ("input_text", "text")
-                and isinstance(b.get("text"), str)
-            ]
-            text = "\n".join(
-                t
-                for t in texts
-                if t.strip() and not t.lstrip().startswith(CODEX_SKIP_PREFIXES)
-            )
-            media = sum(b.get("type") in ("input_image", "image") for b in blocks)
-            meta = payload.get("internal_chat_message_metadata_passthrough")
-            batch.append(
-                (
-                    row,
-                    text,
-                    meta.get("turn_id") if isinstance(meta, dict) else None,
-                    media,
+            blocks = list(object_rows(payload.get("content")))
+            text, media = codex_user_content(blocks)
+            meta = as_dict(payload.get("internal_chat_message_metadata_passthrough"))
+            if meta.get("content_item_kinds") == ["shell.user_command"]:
+                row["type"] = "shell_message"
+                match = re.fullmatch(
+                    r"<user_shell_command>\n<command>\n(.*?)\n</command>\n<result>\n"
+                    r"Exit code: (-?\d{1,12})\nDuration: [^\n]+\nOutput:\n(.*)\n</result>\n</user_shell_command>",
+                    text.strip(),
+                    re.S,
                 )
-            )
+                if match:
+                    row["shell"] = (match[1].strip(), match[3], int(match[2]), None)
+                    text = None
+            batch.append((row, text, as_text(meta.get("turn_id")), media))
         elif kind == "response_item" or pt in (
             "thread_rolled_back",
             "turn_aborted",
@@ -4082,12 +4688,13 @@ def codex_records(stream):
             "turn_started",
         ):
             yield from flush()
-            yield row
+            yield row, None
         elif batch:
             batch.append((row, None, None, 0))
         else:
-            yield row
-    yield from flush()
+            yield row, None
+    # A later append can still pair the final prompt with a second representation.
+    yield from flush(batch_start)
 
 
 class codex_stream:
@@ -4095,6 +4702,7 @@ class codex_stream:
         self.path = path
         self.stream = None
         self.child = None
+        self.decode_errors = ()
 
     def __enter__(self):
         if not self.path.endswith(".zst"):
@@ -4119,6 +4727,7 @@ class codex_stream:
                 stderr=subprocess.DEVNULL,
             )
             return self.child.stdout
+        self.decode_errors = (EOFError, zstd.ZstdError)
         self.stream = zstd.open(self.path, "rb")
         return self.stream
 
@@ -4133,6 +4742,8 @@ class codex_stream:
                 self.child.wait()
         elif self.stream is not None:
             self.stream.close()
+        if isinstance(exc[1], self.decode_errors):
+            raise OSError(f"Cannot read compressed Codex history: {exc[1]}") from exc[1]
 
 
 def codex_input_segments(base, path):
@@ -4162,11 +4773,11 @@ def codex_input_segments(base, path):
 
         matches = []
         for root in (
-            os.path.join(base, "*", "*", "*"),
-            os.path.join(os.path.dirname(base), "archived_sessions"),
+            join(base, "*", "*", "*"),
+            join(dirname(base), "archived_sessions"),
         ):
             for separator in ("-", "_"):
-                stem = os.path.join(root, "rollout-*" + separator + uid + ".jsonl")
+                stem = join(root, "rollout-*" + separator + uid + ".jsonl")
                 matches.extend(glob.glob(stem) or glob.glob(stem + ".zst"))
         if len(matches) != 1 or matches[0] in visited:
             return None
@@ -4202,20 +4813,13 @@ def codex_progress(home, thread):
     goal, members = None, []
     if not thread:
         return {"goal": goal, "members": members}
-    import sqlite3
-    from pathlib import Path
 
     def read(name, sql):
         db = Path(home) / name
+        _EXTRA_WATCH_PATHS.extend((db, str(db) + "-wal"))
         if not db.is_file():
             return []
-        try:
-            with sqlite3.connect(
-                db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15
-            ) as conn:
-                return list(conn.execute(sql, (thread,)))
-        except (OSError, sqlite3.Error):
-            return []
+        return metadata_rows(db, sql, (thread,))
 
     for objective, status, budget, used in read(
         "goals_1.sqlite",
@@ -4246,19 +4850,153 @@ def codex_progress(home, thread):
     return {"goal": goal, "members": members}
 
 
+def codex_status(outcome, code, output):
+    if outcome in ("cancelled", "interrupted") or (
+        code == -1 and output == "command aborted by user"
+    ):
+        return "interrupted"
+    if outcome == "declined":
+        return "rejected"
+    return "failed" if code not in (None, 0) or outcome == "failed" else "completed"
+
+
+def codex_reply(text):
+    wrapped = re.fullmatch(
+        r"\s*<send_user_message_question_reply>\s*(\[.*\])\s*</send_user_message_question_reply>\s*",
+        text,
+        re.S,
+    )
+    if not wrapped:
+        return {"text": text}
+    try:
+        replies = json.loads(wrapped[1])
+        if not replies:
+            return {"text": text}
+        answers = []
+        for reply in replies:
+            key = json.loads(reply["questionItemId"])
+            question, answer = reply["question"], reply["answer"]
+            if (
+                not isinstance(key, list)
+                or len(key) != 3
+                or key[0] != "request_user_input_async"
+                or not isinstance(key[1], str)
+                or type(key[2]) is not int
+                or key[2] < 0
+                or not isinstance(question, str)
+                or not isinstance(answer, str)
+            ):
+                return {"text": text}
+            answers.append((key[1], key[2], question, answer))
+        return {
+            "text": "\n\n".join(q + "\n" + a for _, _, q, a in answers),
+            "_replies": answers,
+        }
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return {"text": text}
+
+
+def visible_codex_turns(turns):
+    # A rollback can remove a reply while retaining the original question.
+    requests = {}
+    visible = []
+    for turn in turns:
+        if "_replies" in turn:
+            turn = turn.copy()
+            adjacent = not turn.get("attachments") and not SEARCH
+            for request, index, title, answer in turn.pop("_replies"):
+                source, block = requests.get(request, (None, None))
+                if not block or index >= len(block["questions"]) or not answer.strip():
+                    adjacent = False
+                    continue
+                questions = block["questions"]
+                question = questions[index]
+                if question["text"] != title or question.get("answers"):
+                    adjacent = False
+                    continue
+                if visible[-1]["id"] != source:
+                    adjacent = False
+                questions[index] = {**question, "answers": [answer]}
+                block["pending"] = any(not q.get("answers") for q in questions)
+            if adjacent:
+                continue
+        elif turn.get("blocks"):
+            if "_offsets" in turn:
+                turn = turn.copy()
+                del turn["_offsets"]
+            blocks = turn["blocks"]
+            for i, block in enumerate(blocks):
+                if "_request" not in block:
+                    continue
+                if turn["blocks"] is blocks:
+                    turn = {**turn, "blocks": blocks.copy()}
+                card = {**block, "questions": block["questions"].copy()}
+                request = card.pop("_request")
+                requests[request] = (turn["id"], card)
+                turn["blocks"][i] = card
+        visible.append(turn)
+    return visible
+
+
+def read_codex_output(path, position):
+    if type(position) is not int or position < 0:
+        raise AbortIncremental()
+    try:
+        with open(path, "rb") as log:
+            log.seek(position)
+            record = _json_row(log.readline())
+    except (OSError, OverflowError) as exc:
+        raise AbortIncremental() from exc
+    payload = as_dict(record.get("payload"))
+    if record.get("type") == "response_item" and payload.get("type") in (
+        "function_call_output",
+        "custom_tool_call_output",
+    ):
+        attach_result({}, payload.get("output"))
+    if captured_output_page is None:
+        raise AbortIncremental()
+
+
 def _codex_step(o, state, model, context, finished, allow_rollback=True):
+    ts = o.get("timestamp")
     t = o.get("type")
-    p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
+    p = as_dict(o.get("payload"))
     pt = p.get("type")
-    if t == "visible_user":
+    if t == "event_msg" and pt in ("task_complete", "turn_complete", "turn_aborted"):
+        if pt != "turn_aborted" and p.get("error"):
+            completion_error(state.ensure_cur(model, ts), p["error"])
+        duration = p.get("duration_ms")
+        if (
+            type(duration) is int
+            and duration >= 0
+            and (state.cur or pt == "turn_aborted")
+        ):
+            state.ensure_cur(model, ts)["durationMs"] = duration
+    if t in ("shell", "shell_message"):
+        cmd, output, code, outcome = o["shell"]
+        state.add_user("!" + cmd)
+        cur = state.ensure_cur(ts=ts)
+        status = codex_status(outcome, code, output)
+        if status == "interrupted":
+            cur["shellAborted"] = o["shellTurn"]
+        shell_result(
+            cur,
+            output,
+            status,
+            code,
+            truncated=isinstance(output, str)
+            and (
+                "\n... command output truncated for persistence ...\n" in output
+                or (
+                    t == "shell_message"
+                    and output.startswith("Warning: truncated output ")
+                )
+            ),
+        )
+    elif t == "visible_user":
         if o["text"] or o["attachments"]:
             state.add_user(
-                {
-                    "role": "user",
-                    "text": o["text"],
-                    "attachments": o["attachments"],
-                    "timestamp": o.get("timestamp"),
-                }
+                **codex_reply(o["text"]), attachments=o["attachments"], timestamp=ts
             )
     elif t == "turn_context" and p.get("model"):
         model = p["model"]
@@ -4285,18 +5023,21 @@ def _codex_step(o, state, model, context, finished, allow_rollback=True):
         and isinstance(p.get("to_model"), str)
     ):
         model = p["to_model"]
-        state.ensure_cur(model, o.get("timestamp"))
-    elif t == "event_msg" and pt in ("error", "turn_aborted", "context_compacted"):
-        cur = state.ensure_cur(model, o.get("timestamp"))
+        state.ensure_cur(model, ts)
+    elif t == "event_msg" and pt == "error":
+        completion_error(state.ensure_cur(model, ts), p)
+    elif t == "event_msg" and pt in ("turn_aborted", "context_compacted"):
+        cur = state.ensure_cur(model, ts)
+        if (
+            pt == "turn_aborted"
+            and p.get("turn_id")
+            and cur.get("shellAborted") == p["turn_id"]
+        ):
+            return model, context
         notice(
             cur,
-            {
-                "error": "Provider error",
-                "turn_aborted": "Turn interrupted",
-                "context_compacted": "Context compacted",
-            }[pt],
+            "Turn interrupted" if pt == "turn_aborted" else "Context compacted",
             p.get("message"),
-            failed=pt == "error",
         )
     elif (
         t == "event_msg" and pt == "item_completed" and isinstance(p.get("item"), dict)
@@ -4308,11 +5049,12 @@ def _codex_step(o, state, model, context, finished, allow_rollback=True):
             "FileChange",
         ) or not isinstance(call_id, str):
             return model, context
-        cur = state.ensure_cur(model, o.get("timestamp"))
+        cur = state.ensure_cur(model, ts)
         item = state.get_pending(call_id)
         if native["type"] == "CommandExecution":
             command = native.get("command") or []
-            command = " ".join(command) if isinstance(command, list) else command
+            if isinstance(command, list) and all(isinstance(s, str) for s in command):
+                command = " ".join(command)
             if item is None:
                 item = record_call(
                     cur, state.pending, call_id, "exec_command", {"cmd": command}
@@ -4320,7 +5062,8 @@ def _codex_step(o, state, model, context, finished, allow_rollback=True):
             output = native.get("aggregated_output")
         else:
             if item is None:
-                files = list(native.get("changes") or {})
+                changes = native.get("changes")
+                files = list(changes) if isinstance(changes, (dict, list)) else []
                 item = record_call(
                     cur, state.pending, call_id, "apply_patch", {"files": files}
                 )
@@ -4330,38 +5073,24 @@ def _codex_step(o, state, model, context, finished, allow_rollback=True):
                 for v in (native.get("stdout"), native.get("stderr"))
                 if isinstance(v, str) and v
             )
-        st_str = native.get("status")
-        status = (
-            "interrupted"
-            if st_str in ("cancelled", "interrupted")
-            else (
-                "failed"
-                if st_str in ("failed", "declined")
-                or native.get("exit_code") not in (None, 0)
-                else "completed"
-            )
-        )
+        status = codex_status(native.get("status"), native.get("exit_code"), output)
         attach_result(item, output, status)
         finished.add(call_id)
     elif t == "event_msg" and pt == "token_count":
-        u = (p.get("info") or {}).get("total_token_usage") or {}
-        if u.get("total_tokens"):
-            context = f"{u['total_tokens'] // 1000}K tokens total"
+        usage = as_dict(as_dict(p.get("info")).get("total_token_usage"))
+        tokens = usage.get("total_tokens")
+        if type(tokens) is int and tokens > 0:
+            context = f"{tokens // 1000}K tokens total"
     elif t == "response_item":
-        if pt == "message":
-            role = p.get("role")
-            blocks = p.get("content") or []
-            if role == "assistant":
-                cur = state.ensure_cur(model, o.get("timestamp"))
-                for b in blocks:
-                    if isinstance(b, dict) and b.get("type") in ("output_text", "text"):
-                        txt = (b.get("text") or "").strip()
-                        if txt:
-                            cur["raw_blocks"].append({"kind": "markdown", "text": txt})
+        call_id = as_text(p.get("call_id"))
+        if pt == "message" and p.get("role") == "assistant":
+            cur = state.ensure_cur(model, ts)
+            for block in object_rows(p.get("content")):
+                if block.get("type") in ("output_text", "text"):
+                    append_prose(cur, block)
         elif pt in ("custom_tool_call", "function_call", "web_search_call"):
-            cur = state.ensure_cur(model, o.get("timestamp"))
+            cur = state.ensure_cur(model, ts)
             arg = p.get("input") or p.get("arguments") or p.get("action")
-            call_id = p.get("call_id")
             if call_id in finished:
                 # Completion can precede the raw call; retain its outcome
                 # while enriching the existing item with the requested patch.
@@ -4372,37 +5101,57 @@ def _codex_step(o, state, model, context, finished, allow_rollback=True):
             else:
                 record_call(cur, state.pending, call_id, p.get("name", pt), arg)
         elif pt in ("function_call_output", "custom_tool_call_output"):
-            call_id = p.get("call_id")
             if call_id not in finished:
-                attach_result(state.get_pending(call_id), p.get("output"))
+                item = state.get_pending(call_id)
+                if item:
+                    output = p.get("output")
+                    name = item["title"].partition(" ")[0]
+                    failed = output in (
+                        f"unsupported custom tool call: {name}",
+                        f"{name} is unavailable in Default mode",
+                    )
+                    attach_result(item, output, "failed" if failed else "returned")
+                    ref = item.get("result", {}).get("ref")
+                    if ref and state.cur and "_offset" in o:
+                        state.cur.setdefault("_offsets", {})[ref] = o["_offset"]
         elif pt == "reasoning":
-            cur = state.ensure_cur(model, o.get("timestamp"))
+            cur = state.ensure_cur(model, ts)
             summary = "\n".join(
-                s.get("text", "")
-                for s in (p.get("summary") or [])
-                if isinstance(s, dict) and s.get("text")
+                filter(None, text_blocks(p.get("summary"), None))
             ).strip()
             if summary:
-                cur["raw_blocks"].append(
-                    {
-                        "kind": "activity",
-                        "item": {
-                            "kind": "thinking",
-                            "title": "Thought",
-                            "detail": summary[:1200],
-                        },
-                    }
-                )
+                cur["raw_blocks"].append(thought(summary))
     return model, context
 
 
-def run_codex():
-    import hashlib
+def codex_rollouts(base, owned):
+    import glob
 
-    base = os.path.join(
-        profile_setting("CODEX_HOME") or os.path.join(profile_home(), ".codex"),
-        "sessions",
-    )
+    pattern = join(base, "*/*/*/rollout-")
+    if not owned:
+        return glob.glob(pattern + "*.jsonl") + glob.glob(pattern + "*.jsonl.zst")
+
+    # A rewind keeps the writer lock but changes the thread's current rollout.
+    files = []
+    db = Path(base).parent / "state_5.sqlite"
+    for uid in owned:
+        rows = metadata_rows(db, "SELECT rollout_path FROM threads WHERE id=?", (uid,))
+        path = rows[0][0] if rows else None
+        if (
+            isinstance(path, str)
+            and codex_thread_id(path) == uid.lower()
+            and isfile(path)
+        ):
+            files.append(path)
+            continue
+        for tail in ("", "_*"):
+            stem = pattern + "*-" + uid + tail + ".jsonl"
+            files.extend(glob.glob(stem) or glob.glob(stem + ".zst"))
+    return files
+
+
+def run_codex():
+    base = join(codex_home(), "sessions")
     # A new CLI may hold its writer lock before its first rollout is written.
     # In that interval a more recently modified sibling transcript belongs to another tab.
     owned, open_files = set(), set()
@@ -4414,7 +5163,7 @@ def run_codex():
             fd_names = []
         for name in fd_names:
             try:
-                target = os.readlink(os.path.join(fd_dir, name))
+                target = os.readlink(join(fd_dir, name))
             except OSError:
                 continue
             lock = re.fullmatch(
@@ -4422,88 +5171,64 @@ def run_codex():
             )
             if lock:
                 owned.add(lock.group(2))
-                base = os.path.join(lock.group(1), "sessions")
+                base = join(lock.group(1), "sessions")
             else:
                 rollout = re.search(
                     r"/rollout-[^/]+-([a-fA-F0-9-]{36})(?:_[a-fA-F0-9-]{36})?\.jsonl$",
                     target,
                 )
-                if rollout and os.path.isfile(target):
+                if rollout and isfile(target):
                     owned.add(rollout.group(1))
                     open_files.add(target)
 
     path = None
     cands = None
-    if PID and not SEL_ID and not RESET_AT and PREV_PATH and os.path.isfile(PREV_PATH):
-        prev_tid = codex_thread_id(os.path.basename(PREV_PATH))
+    if PID and not SEL_ID and not RESET_AT and PREV_PATH and isfile(PREV_PATH):
+        prev_tid = codex_thread_id(PREV_PATH)
         if (open_files == {PREV_PATH}) or (
             not open_files and len(owned) == 1 and prev_tid in owned
         ):
             path = PREV_PATH
 
     if not path:
-        import glob
-
-        pattern = os.path.join(base, "*/*/*/rollout-")
-        if open_files:
-            files = list(open_files)
-        elif owned:
-            import sqlite3
-            from pathlib import Path
-
-            files = []
-            for uid in owned:
-                # The thread row names the active incarnation after a rewind.
-                db = Path(base).parent / "state_5.sqlite"
-                active_path = None
-                if db.is_file():
-                    try:
-                        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as con:
-                            row = con.execute(
-                                "SELECT rollout_path FROM threads WHERE id=?", (uid,)
-                            ).fetchone()
-                        if (
-                            row
-                            and row[0]
-                            and os.path.isfile(row[0])
-                            and os.path.basename(row[0]).endswith(
-                                (".jsonl", ".jsonl.zst")
-                            )
-                        ):
-                            active_path = row[0]
-                    except (OSError, sqlite3.Error, ValueError):
-                        pass
-                rollouts = [
-                    pattern + "*-" + uid + tail + ".jsonl" for tail in ("", "_*")
-                ]
-                files.extend(
-                    [active_path]
-                    if active_path
-                    else [
-                        p
-                        for stem in rollouts
-                        for p in (glob.glob(stem) or glob.glob(stem + ".zst"))
-                    ]
-                )
-        else:
-            files = glob.glob(pattern + "*.jsonl") + glob.glob(pattern + "*.jsonl.zst")
-        all_p = paths_after_reset(files, os.path.basename)
-        all_p.sort(key=os.path.getmtime, reverse=True)
+        files = open_files or codex_rollouts(base, owned)
+        modified = {}
+        for candidate in files:
+            try:
+                mtime = getmtime(candidate)
+            except OSError:
+                continue
+            if not RESET_AT or after_reset(basename(candidate), mtime * 1000):
+                modified[candidate] = mtime
+        all_p = sorted(modified, key=modified.__getitem__, reverse=True)
         if not all_p:
-            return {"ok": False, "noSession": True, "error": "no codex sessions"}
+            return no_session("no codex sessions")
 
         matched = []
-        compression_error = None
+        unreadable = {}
         recent = all_p[:40]
         if LAUNCH_ID and not RESET_AT and not owned:
-            recent.extend(
-                p
-                for p in all_p[40:]
-                if codex_thread_id(os.path.basename(p)) == LAUNCH_ID
-            )
-        if RESET_AT:
-            import datetime
+            recent.extend(p for p in all_p[40:] if codex_thread_id(p) == LAUNCH_ID)
         for p in recent:
+            filename = basename(p)
+            launch = (
+                not RESET_AT and LAUNCH_ID and codex_thread_id(filename) == LAUNCH_ID
+            )
+            direct = (
+                owned
+                or filename == SEL_ID
+                or launch
+                or (
+                    not RESET_AT
+                    and (
+                        p == PREV_PATH
+                        or filename in (PREV_SID, REQ.get("lastResolvedSession"))
+                    )
+                )
+            )
+            stale = not direct and predates_launch(modified[p])
+            if p.endswith(".zst") and stale and not FPS:
+                continue
             try:
                 with codex_stream(p) as f:
                     first = json.loads(f.readline())
@@ -4512,95 +5237,85 @@ def run_codex():
                         "timestamp"
                     )
                     if started:
-                        started_ms = (
-                            datetime.datetime.fromisoformat(
-                                started.replace("Z", "+00:00")
-                            ).timestamp()
-                            * 1000
-                        )
+                        started_ms = iso_millis(started)
                         if started_ms < RESET_AT:
                             continue
                 meta = first.get("payload", {})
                 if (
                     isinstance(meta.get("source"), dict)
                     and "subagent" in meta["source"]
-                ) or meta.get("thread_source") == "subagent":
+                ) or meta.get("thread_source") in ("subagent", "tui_side_chat"):
                     continue
                 scwd = meta.get("cwd")
                 exact_launch = (
                     LAUNCH_ID
                     and not RESET_AT
                     and meta.get("id", meta.get("session_id")) == LAUNCH_ID
-                    and codex_thread_id(os.path.basename(p)) == LAUNCH_ID
+                    and codex_thread_id(p) == LAUNCH_ID
                 )
                 if (
                     owned
                     or exact_launch
                     or not CWD
-                    or (
-                        scwd
-                        and os.path.normcase(os.path.normpath(scwd))
-                        == os.path.normcase(CWD)
-                    )
+                    or (scwd and normcase(normpath(scwd)) == normcase(CWD))
                 ):
                     matched.append(p)
             except OSError as error:
-                if p.endswith(".zst"):
-                    compression_error = str(error)
+                if p.endswith(".zst") and not stale:
+                    if filename == SEL_ID or (
+                        launch and not owned and not FPS and not SEL_ID
+                    ):
+                        return {"ok": False, "error": str(error)}
+                    if not SEL_ID and (not LAUNCH_ID or RESET_AT or FPS or direct):
+                        unreadable[p] = str(error)
                 continue
             except (ValueError, TypeError, AttributeError):
                 continue
         paths = matched
         if not paths:
-            if compression_error:
-                return {"ok": False, "error": compression_error}
-            return {"ok": False, "noSession": True, "error": "no codex sessions"}
+            # A failed decoder cannot expose the cwd from the rollout header.
+            folders = codex_archive_cwds(base, unreadable) if not owned else {}
+            for candidate, error in unreadable.items():
+                folder = folders.get(codex_thread_id(candidate))
+                if folder and normcase(normpath(folder)) != normcase(CWD):
+                    continue
+                return {"ok": False, "error": error}
+            return no_session("no codex sessions")
         cands = [
             {
-                "id": os.path.basename(p),
-                "title": os.path.basename(p)[-18:-6],
-                "updated": int(os.path.getmtime(p)),
+                "id": basename(p),
+                "title": basename(p)[-18:-6],
+                "updated": int(modified[p]),
             }
             for p in paths[:8]
         ]
         if SEL_ID:
-            path = next((p for p in paths if os.path.basename(p) == SEL_ID), None)
+            path = next((p for p in paths if basename(p) == SEL_ID), None)
         elif owned:
             path = pick_by_fingerprint(paths, require_match=len(paths) > 1)
         else:
             path = launch_match(
                 paths,
-                lambda p: codex_thread_id(os.path.basename(p)),
+                codex_thread_id,
                 require_match=len(paths) > 1,
             )
-        if not path or (not owned and is_fresh_stale(os.path.getmtime(path), path)):
-            return {"ok": False, "noSession": True, "error": "no active codex session"}
+        if not path or (not owned and is_fresh_stale(modified[path], path)):
+            return no_session("no active codex session")
 
-    sid = os.path.basename(path)
-    spath, sdir = str(path), os.path.dirname(str(path))
+    sid = basename(path)
     segments = codex_input_segments(base, path)
     if segments is None:
-        return {
-            "ok": False,
-            "noSession": True,
-            "error": "codex rewind history unavailable",
-        }
-    rev = hashlib.sha256(
-        json.dumps([(history_revision(p), n) for p, n in segments]).encode()
-    ).hexdigest()
-    progress = codex_progress(os.path.dirname(base), codex_thread_id(sid))
-    if PREV_REV == rev:
-        return {
-            "ok": True,
-            "progress": progress,
-            "unchanged": True,
-            "rev": rev,
-            "sessionId": sid,
-            "sessionPath": spath,
-            "sessionDir": sdir,
-        }
-
+        return no_session("codex rewind history unavailable")
     st = os.stat(path)
+    rev = hashlib.sha256(
+        json.dumps(
+            [(history_revision(p, st if p == path else None), n) for p, n in segments]
+        ).encode()
+    ).hexdigest()
+    progress = codex_progress(dirname(base), codex_thread_id(sid))
+    if PREV_REV == rev:
+        return unchanged(rev, sid, path, progress=progress)
+
     if cands is None:
         cands = [{"id": sid, "title": sid[-18:-6], "updated": int(st.st_mtime)}]
 
@@ -4612,224 +5327,47 @@ def run_codex():
     for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
         try:
             if single_plain:
-                if use_ckpt:
-                    state = TurnState(use_ckpt)
-                    model = use_ckpt.get("model")
-                    context = use_ckpt.get("context")
-                    finished = set(use_ckpt.get("finished") or [])
-                    offset = use_ckpt["offset"]
-                else:
-                    state = TurnState()
-                    model = context = None
-                    finished = set()
-                    offset = 0
-                lines, new_offset, tail_hex = _read_complete_lines(
-                    path, offset, as_bytes=True
-                )
-                batch = []
-                batch_start = None
-                safe_snap = None
+                state = TurnState(use_ckpt)
+                saved = use_ckpt or {}
+                model, context = saved.get("model"), saved.get("context")
+                finished = set(saved.get("finished") or [])
+                offset = saved.get("offset", 0)
+                lines, new_offset, tail_hex = _read_jsonl(path, offset, st.st_size)
+                snapshot = ckpt_meta = None
+                pending = False
 
-                def flush_batch(
-                    batch=batch, state=state, finished=finished, use_ckpt=use_ckpt
+                for row, tail in codex_records(
+                    lines, offset, index_outputs=bool(cpath and not DETAIL_PAGE)
                 ):
-                    nonlocal model, context
-                    events, native, skip, paired_turns = {}, {}, set(), set()
-                    for index, (row, text, _, _) in enumerate(batch):
-                        if (
-                            row["type"] == "event_msg"
-                            and row["payload"].get("type") == "item_completed"
-                            and text is not None
-                        ):
-                            native.setdefault(text.strip(), []).append(index)
-                    for index, (row, text, _, _) in enumerate(batch):
-                        if row["type"] == "event_msg" and text is not None:
-                            if row["payload"].get(
-                                "type"
-                            ) == "user_message" and native.get(text.strip()):
-                                match = native[text.strip()].pop(0)
-                                batch[match] = (
-                                    *batch[match][:3],
-                                    max(batch[match][3], batch[index][3]),
-                                )
-                                skip.add(index)
-                                continue
-                            events.setdefault(text.strip(), []).append(index)
-                    for index, (row, text, turn_id, media) in enumerate(batch):
-                        if (
-                            text is None
-                            or row["type"] != "response_item"
-                            or not events.get(text.strip())
-                        ):
-                            continue
-                        match = events[text.strip()].pop(0)
-                        batch[match] = (*batch[match][:3], max(batch[match][3], media))
-                        skip.add(index)
-                        if turn_id:
-                            paired_turns.add(turn_id)
-                    for index, (row, text, turn_id, media) in enumerate(batch):
-                        if index in skip or (
-                            row["type"] == "response_item"
-                            and turn_id
-                            and turn_id in paired_turns
-                        ):
-                            continue
-                        if text is not None:
-                            row = {
-                                **row,
-                                "type": "visible_user",
-                                "text": text if text.strip() else "",
-                                "attachments": media,
-                            }
-                        model, context = _codex_step(
-                            row,
-                            state,
-                            model,
-                            context,
-                            finished,
-                            allow_rollback=(use_ckpt is None),
-                        )
-                    batch.clear()
-
-                pos = offset
-                for raw_line in lines:
-                    line_off = pos
-                    pos += len(raw_line)
-                    try:
-                        row = json.loads(raw_line)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict) or not isinstance(
-                        row.get("payload"), dict
-                    ):
-                        continue
-                    kind, payload = row.get("type"), row["payload"]
-                    pt = payload.get("type")
-                    item = payload.get("item")
-                    entered = None
-                    if (
-                        kind == "event_msg"
-                        and pt == "item_completed"
-                        and isinstance(item, dict)
-                        and item.get("type") == "UserMessage"
-                    ):
-                        content = [
-                            b for b in item.get("content") or [] if isinstance(b, dict)
-                        ]
-                        text = "\n".join(
-                            b["text"]
-                            for b in content
-                            if b.get("type") == "text"
-                            and isinstance(b.get("text"), str)
-                        )
-                        media = sum(
-                            b.get("type") in ("image", "local_image", "localImage")
-                            for b in content
-                        )
-                        entered = (row, text, None, media)
-                    elif kind == "event_msg" and pt == "user_message":
-                        text = payload.get("message") or ""
-                        if isinstance(text, str):
-                            media = len(payload.get("images") or []) + len(
-                                payload.get("local_images") or []
-                            )
-                            entered = (row, text, None, media)
-                    elif (
-                        kind == "response_item"
-                        and pt == "message"
-                        and payload.get("role") == "user"
-                    ):
-                        blocks = [
-                            b
-                            for b in payload.get("content") or []
-                            if isinstance(b, dict)
-                        ]
-                        texts = [
-                            b["text"]
-                            for b in blocks
-                            if b.get("type") in ("input_text", "text")
-                            and isinstance(b.get("text"), str)
-                        ]
-                        text = "\n".join(
-                            t
-                            for t in texts
-                            if t.strip()
-                            and not t.lstrip().startswith(CODEX_SKIP_PREFIXES)
-                        )
-                        media = sum(
-                            b.get("type") in ("input_image", "image") for b in blocks
-                        )
-                        meta = payload.get("internal_chat_message_metadata_passthrough")
-                        entered = (
-                            row,
-                            text,
-                            meta.get("turn_id") if isinstance(meta, dict) else None,
-                            media,
-                        )
-                    if entered is not None:
-                        if not batch and line_off > 0 and cpath:
-                            batch_start = line_off
-                            safe_snap = (
-                                state.clone_for_snap(),
+                    if tail is not None:
+                        pending = True
+                        if tail and cpath and not DETAIL_PAGE:
+                            snapshot = state.snapshot_for_ckpt(freeze=True)
+                            ckpt_meta = _checkpoint(
+                                tail,
+                                _tail_hex(path, tail),
                                 model,
-                                context,
-                                list(finished),
+                                context=context,
+                                finished=list(finished),
                             )
-                        batch.append(entered)
-                    elif kind == "response_item" or pt in (
-                        "thread_rolled_back",
-                        "turn_aborted",
-                        "error",
-                        "task_started",
-                        "turn_started",
-                    ):
-                        if batch:
-                            flush_batch()
-                            batch_start = None
-                            safe_snap = None
-                        model, context = _codex_step(
-                            row,
-                            state,
-                            model,
-                            context,
-                            finished,
-                            allow_rollback=(use_ckpt is None),
-                        )
-                    elif batch:
-                        batch.append((row, None, None, 0))
-                    else:
-                        model, context = _codex_step(
-                            row,
-                            state,
-                            model,
-                            context,
-                            finished,
-                            allow_rollback=(use_ckpt is None),
-                        )
-
-                snap_state = None
-                ckpt_meta = None
-                if batch:
-                    if safe_snap is not None and batch_start:
-                        snap_state, smodel, scontext, sfinished = safe_snap
-                        ckpt_meta = {
-                            "offset": batch_start,
-                            "tailHex": _tail_hex(path, batch_start),
-                            "model": smodel,
-                            "context": scontext,
-                            "finished": sfinished,
-                        }
-                    flush_batch()
-                elif cpath and new_offset > 0:
-                    ckpt_meta = {
-                        "offset": new_offset,
-                        "tailHex": tail_hex,
-                        "model": model,
-                        "context": context,
-                        "finished": list(finished),
-                    }
-                page, used_delta = _finish_page_and_ckpt(
-                    state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snap_state
+                    model, context = _codex_step(
+                        row,
+                        state,
+                        model,
+                        context,
+                        finished,
+                        allow_rollback=use_ckpt is None,
+                    )
+                if not pending and cpath and new_offset > 0:
+                    ckpt_meta = _checkpoint(
+                        new_offset,
+                        tail_hex,
+                        model,
+                        context=context,
+                        finished=list(finished),
+                    )
+                page = _finish_page_and_ckpt(
+                    state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta, snapshot
                 )
             else:
                 import itertools
@@ -4837,7 +5375,7 @@ def run_codex():
                 state = TurnState()
                 model = context = None
                 finished = set()
-                for o in codex_records(
+                for o, _ in codex_records(
                     itertools.chain.from_iterable(
                         codex_lines(p, n) for p, n in segments
                     )
@@ -4845,37 +5383,23 @@ def run_codex():
                     model, context = _codex_step(
                         o, state, model, context, finished, allow_rollback=True
                     )
-                page, used_delta = _finish_page_and_ckpt(
-                    state, path, st, rev, sid, None, None
-                )
+                page = _finish_page_and_ckpt(state, path, st, rev, sid, None, None)
 
-            title = (
-                state.first_user["text"][:48]
-                if state.first_user and state.first_user.get("text")
-                else sid[:12]
+            return transcript(
+                sid,
+                path,
+                rev,
+                page,
+                cands,
+                progress=progress,
+                title=state.title(sid[:12]),
+                model=model,
+                context=context,
             )
-            res = {
-                "ok": True,
-                "unchanged": False,
-                "agent": "codex",
-                "progress": progress,
-                "sessionId": sid,
-                "sessionPath": spath,
-                "sessionDir": sdir,
-                "title": title,
-                "model": model,
-                "context": context,
-                "rev": rev,
-                **page,
-            }
-            if not used_delta:
-                res["candidates"] = cands
-            return res
         except AbortIncremental:
             continue
 
 
-# ---------------- OPENCODE ----------------
 def opencode_user(mid, ts, data, parts, v2):
     if v2:
         text = data.get("text") or ""
@@ -5289,14 +5813,15 @@ try:
         emit({"ok": False, "error": f"unsupported agent: {AGENT}"})
     else:
         result: dict = fn()
-        if OUTPUT_PAGE:
+        if DETAIL_PAGE:
+            key = "activityPage" if ACTIVITY_PAGE else "outputPage"
             page = (
-                result.get("outputPage")
-                if result.get("sessionId") == OUTPUT_PAGE.get("sessionId")
+                result.get(key)
+                if result.get("sessionId") == DETAIL_PAGE.get("sessionId")
                 else None
             )
             result = (
-                {"ok": True, "sessionId": result["sessionId"], "outputPage": page}
+                {"ok": True, "sessionId": result["sessionId"], key: page}
                 if page
                 else {
                     "ok": False,
@@ -5306,7 +5831,7 @@ try:
         elif (
             result.get("ok")
             and (not result.get("unchanged") or REQ.get("verifyProject"))
-            and not REQ.get("searchHistory")
+            and not SEARCH
             and os.path.isabs(CWD)
         ):
             # Resolve this on the provider's machine. Linked and nested Git
@@ -5317,12 +5842,18 @@ try:
         if (
             WATCH_SIG is not None
             and result.get("ok")
-            and not OUTPUT_PAGE
-            and not REQ.get("searchHistory")
+            and not DETAIL_PAGE
+            and not SEARCH
         ):
-            result["watchSig"] = WATCH_SIG
-            result["watchPaths"] = _WATCH_PATHS
-            result["stateDir"] = os.path.join(
+            paths = _WATCH_PATHS
+            if AGENT in ("codex", "pi", "opencode") and result.get("sessionPath"):
+                paths = [result["sessionPath"], result["sessionDir"]]
+                paths.extend(os.path.abspath(p) for p in _EXTRA_WATCH_PATHS)
+                paths = list(dict.fromkeys(paths))[:_WATCH_LIMIT]
+            # A newly discovered file has no pre-read signature. Read again before waiting on it.
+            result["watchSig"] = WATCH_SIG if paths == _WATCH_PATHS else None
+            result["watchPaths"] = paths
+            result["stateDir"] = join(
                 os.path.expanduser("~"), ".herdr-agent-chat-state"
             )
         emit(result)
