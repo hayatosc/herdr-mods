@@ -13,6 +13,8 @@ Four panels for [Herdr](https://herdr.dev). Follow an agent's conversation, insp
 
 ![Review showing a repository tree and a side-by-side diff](src/mods/review/preview.png)
 
+To send messages from Agent Chat or Review, install Python 3.9+ and make `hc connect` available on the machine running Herdr. For structured history, the machine running the agent also needs Python 3.9+.
+
 ## Install with an agent
 
 Paste this into a coding agent on the machine where you use Herdr. Replace the first sentence with the name of a single mod if preferred.
@@ -73,6 +75,7 @@ To remove the managed mods, switch to a different layout, remove references to t
 
 - **Nothing appears:** check `mise run status` and the layout's `mod` names. In link mode the checkout and `dist/` must stay in place.
 - **Install conflict:** inspect the destination first. A shipped mod, manual copy or another checkout may already own it.
+- **Sending from Agent Chat or Review** requires Python 3.9+ and `hc connect` on the machine running Herdr. The helper verifies the destination while Herdr waits for terminal input to settle. You can also use the terminal directly or copy review comments with `y`.
 - **Only terminal text appears:** structured history needs Python 3.9+ on the machine running the agent. Compressed Codex logs need Python 3.14+ or `zstd`. Install `rg` there for file completion outside Git.
 - **Missing previews:** richer previews use Python 3; `bat` adds syntax highlighting. See [preview requirements](src/mods/files-plus/RECIPE.md#previews).
 
