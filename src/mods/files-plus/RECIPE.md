@@ -19,7 +19,8 @@ in Herdr's panel.
 - **Browse.** The tree follows the focused pane's folder; for a mod pane,
   the folder it publishes under the shared key `pane.folders`
   (`{ [pane]: { cwd, on } }`, e.g. the Review mod's repository), else the
-  space's folder. Click a folder to
+  space's folder. For Review the tree waits for the pane's repository.
+  Click a folder to
   expand it and a file to preview it read-only. The preview opens below the
   tree, or beside it when the panel is at least 640 px wide; its × closes it.
 - **Previews.** Every file shows something:
@@ -40,7 +41,10 @@ in Herdr's panel.
   | Other binaries | The detected type and a hex dump |
   | Code and text | Highlighted; a minified JSON file is formatted. Languages Herdr can't color (TS, TSX, Vue, Svelte, TOML, ...) are colored by bat when it is installed, with a plain-text toggle for selecting |
 
-  Files over 1 MiB show their first 512 KB.
+  On WSL and Unix, text files over 1 MiB are read up to 512 KiB.
+  Text previews show up to 400,000 UTF-16 units after JSON formatting.
+  Large source files with very long lines have page controls below the
+  editor. Selection and copying work within each page.
 - **Ignored files.** Entries Git ignores are dimmed. The eye button in the
   header hides them, and the choice is remembered.
 - **Copy a path.** Hover a row, or use the preview header, and click the copy
@@ -52,14 +56,12 @@ in Herdr's panel.
 ## How to rebuild it
 
 Start from `herdr-app do mod.clone '{"name":"files","as":"files-plus"}'`.
-Herdr's panel lists each expanded folder with its own process and then runs
-`git rev-parse`; every process the app starts costs 150–250 ms, more under
-WSL. `listing.ts` holds one `sh` script that lists every expanded folder,
-finds the repository and pipes the listed paths to `git check-ignore -z
---stdin`, so a refresh costs one process plus the shared `git status` scan
-(kept on the shipped panels' `herdr.repoStatus.v2` key and arguments, so
-Files and Changes still share it). Windows without WSL falls back to the
-shipped PowerShell listing, without ignore information.
+`listing.ts` batches expanded folders and pages through their contents. With
+ignored files hidden, the 500-entry limit applies to visible names in each
+folder. The shell script sends each folder prefix once and pipes names to
+`git check-ignore -z --stdin`. On Windows without WSL, `directory.ts` reads
+names with PowerShell and passes them to Git in batches. Files and Changes
+share the `git status` scan.
 
 Icons are full-color `image()` SVGs from [Material Icon
 Theme](https://github.com/material-extensions/vscode-material-icon-theme)
@@ -94,7 +96,8 @@ colors; `parseAnsi` turns them into `theme()` keys, and the rows are drawn in
 a virtual list as Herdr's Changes panel draws a diff. Those rows can't be
 selected, so the header's cursor button switches to an uncolored `Editor`.
 Without bat, when bat doesn't know the language, or with a line over 2,000
-columns (minified), the file opens in the `Editor` with the mapped syntax.
+columns, the file opens in the `Editor` with the mapped syntax. A source line
+over 2,000 UTF-16 units enables soft wrapping without changing the text.
 
 `image()` reads only under the app home, so an image is read on the machine
 that holds it as base64 (`FETCH_SH`; `exec` output is text), decoded and
