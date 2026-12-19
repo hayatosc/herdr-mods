@@ -1,92 +1,119 @@
-// The navigator's tree: entries grouped into collapsible directories, flattened to rows.
-
-/**
- * entries: [{ path, change? }] where change is { status, add, del, binary }.
- * open(dirPath) says whether a directory is expanded.
- * Returns rows: { key, depth, name, dir?: path, path?: file path, open?, change?, add, del, changed }.
- * A directory with a single child directory is shown as one row, "a/b".
- */
 type Change = { add: number; del: number; status: string; binary?: boolean };
+type Changed = Change & { path: string };
 type Entry = { path: string; change?: Change | null };
-type Folder = { dirs: Map<string, Folder>; files: { name: string; entry: Entry }[] };
 type Totals = { add: number; del: number; changed: boolean };
+type Folder = Totals & { dirs: Map<string, Folder>; files: Row[] };
 type Row = Totals & { key: string; depth: number; name: string } & (
     | { dir: string; open: boolean; path?: never; change?: never }
     | { path: string; change: Change | null; dir?: never; open?: never }
   );
 
-export function treeRows(entries: Entry[], open: (path: string, changed: boolean) => boolean): Row[] {
-  const root: Folder = { dirs: new Map(), files: [] };
+function folder(): Folder {
+  return { dirs: new Map(), files: [], add: 0, del: 0, changed: false };
+}
+
+export async function buildTree(entries: Iterable<Entry | Changed>, pause: () => Promise<unknown>) {
+  const root = folder(),
+    folders = [root];
+  let count = 0;
   for (const entry of entries) {
-    const parts = entry.path.split("/");
+    if (++count % 2048 === 0) await pause();
+    const { path } = entry,
+      change = "status" in entry ? entry : entry.change;
+    const parts = path.split("/");
+    const name = parts.pop() ?? "";
     let node = root;
-    for (const part of parts.slice(0, -1)) {
+    for (const part of parts) {
       let child = node.dirs.get(part);
       if (!child) {
-        child = { dirs: new Map(), files: [] };
+        child = folder();
+        folders.push(child);
         node.dirs.set(part, child);
+      }
+      if (change) {
+        child.add += change.add;
+        child.del += change.del;
+        child.changed = true;
       }
       node = child;
     }
-    node.files.push({ name: parts.at(-1) ?? "", entry });
+    node.files.push({
+      key: path,
+      path,
+      name,
+      depth: 0,
+      change: change ?? null,
+      add: change?.add ?? 0,
+      del: change?.del ?? 0,
+      changed: Boolean(change),
+    });
   }
-  const sums = new Map<Folder, Totals>();
-  const sum = (node: Folder): Totals => {
-    const cached = sums.get(node);
-    if (cached) return cached;
-    let add = 0,
-      del = 0,
-      changed = false;
-    for (const d of node.dirs.values()) {
-      const s = sum(d);
-      add += s.add;
-      del += s.del;
-      changed ||= s.changed;
+  for (const dir of folders) {
+    dir.files.sort((a, b) => a.name.localeCompare(b.name));
+    if (dir.dirs.size > 1) dir.dirs = new Map([...dir.dirs].sort(([a], [b]) => a.localeCompare(b)));
+    count += dir.files.length + dir.dirs.size;
+    if (count > 4096) {
+      await pause();
+      count = 0;
     }
-    for (const f of node.files) {
-      if (!f.entry.change) continue;
-      add += f.entry.change.add;
-      del += f.entry.change.del;
-      changed = true;
-    }
-    const s = { add, del, changed };
-    sums.set(node, s);
-    return s;
-  };
-  const rows: Row[] = [];
-  const walk = (node: Folder, prefix: string, depth: number): void => {
-    const dirs = [...node.dirs.entries()].sort(([a], [b]) => a.localeCompare(b));
-    for (let [name, child] of dirs) {
-      let path = prefix + name;
-      while (child.dirs.size === 1 && !child.files.length) {
-        const first = child.dirs.entries().next();
-        if (first.done) break;
-        const [next, grand] = first.value;
-        name += "/" + next;
-        path += "/" + next;
-        child = grand;
+  }
+
+  return (open: (path: string, changed: boolean) => boolean) => {
+    const rows: Row[] = [];
+    const walk = (node: Folder, prefix: string, depth: number): void => {
+      for (let [name, child] of node.dirs) {
+        while (child.dirs.size === 1 && !child.files.length) {
+          const first = child.dirs.entries().next();
+          if (first.done) break;
+          const [next, grand] = first.value;
+          name += "/" + next;
+          child = grand;
+        }
+        const path = prefix + name,
+          { add, del, changed } = child;
+        const expanded = open(path, changed);
+        rows.push({ key: path + "/", depth, name, dir: path, open: expanded, add, del, changed });
+        if (expanded) walk(child, path + "/", depth + 1);
       }
-      const s = sum(child),
-        expanded = open(path, s.changed);
-      rows.push({ key: `d:${path}`, depth, name, dir: path, open: expanded, ...s });
-      if (expanded) walk(child, path + "/", depth + 1);
-    }
-    for (const f of [...node.files].sort((a, b) => a.name.localeCompare(b.name))) {
-      const c = f.entry.change;
-      rows.push({
-        key: `f:${f.entry.path}`,
-        depth,
-        name: f.name,
-        path: f.entry.path,
-        change: c ?? null,
-        add: c?.add ?? 0,
-        del: c?.del ?? 0,
-        changed: Boolean(c),
-      });
-    }
+      for (const row of node.files) {
+        row.depth = depth;
+        rows.push(row);
+      }
+    };
+    walk(root, "", 0);
+    return rows;
   };
-  walk(root, "", 0);
-  return rows;
+}
+
+export class NavigatorTree {
+  expanded = new Map<string, boolean>();
+  tree?: Awaited<ReturnType<typeof buildTree>>;
+  visible?: Row[] | undefined;
+  paths?: string[];
+  changes?: Changed[];
+  async index(paths: string[], changes: Changed[], pause: () => Promise<unknown>) {
+    if (this.paths === paths && this.changes === changes) return;
+    function* entries() {
+      const byPath = new Map<string, Changed>();
+      for (const f of changes) byPath.set(f.path, f);
+      for (const path of paths) yield byPath.get(path) ?? { path };
+    }
+    await this.load(entries(), pause);
+    this.paths = paths;
+    this.changes = changes;
+  }
+  set(path: string, value: boolean) {
+    if (this.expanded.get(path) === value) return;
+    this.expanded.set(path, value);
+    this.visible = undefined;
+  }
+  rows(initial: boolean) {
+    return (this.visible ??= this.tree?.((path) => this.expanded.get(path) ?? initial) ?? []);
+  }
+  async load(entries: Iterable<Entry | Changed>, pause: () => Promise<unknown>) {
+    this.tree = await buildTree(entries, pause);
+    this.visible = undefined;
+  }
 }
 
 /** Directories that contain `path`, outermost first ("a", "a/b"). */
@@ -111,8 +138,28 @@ export function fuzzyScore(query: string, text: string): number {
     const i = s.indexOf(ch, at);
     if (i < 0) return -1;
     if (last >= 0) gaps += i - last - 1;
-    last = i;
-    at = i + 1;
+    last = i + ch.length - 1;
+    at = last + 1;
   }
   return 100000 + gaps;
+}
+
+export async function matchingPaths(paths: string[], query: string, resume: () => Promise<boolean>, changes: { path: string }[] = []) {
+  const limit = query.length >= 2 ? 12 : 40;
+  const best: { path: string; score: number }[] = [];
+  for (const source of [paths, changes]) {
+    const listed = new Set(best.map((item) => item.path));
+    for (let i = 0; i < source.length; i += 2048) {
+      if (i && !(await resume())) return [];
+      for (const item of source.slice(i, i + 2048)) {
+        const path = typeof item === "string" ? item : item.path;
+        if (listed.has(path)) continue;
+        const score = fuzzyScore(query, path);
+        if (score >= 0) best.push({ path, score });
+      }
+      best.sort((a, b) => a.score - b.score);
+      if (best.length > limit) best.length = limit;
+    }
+  }
+  return best.map((item) => item.path);
 }

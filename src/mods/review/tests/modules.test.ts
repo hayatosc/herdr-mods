@@ -6,16 +6,17 @@ import { iconFor } from "../mods/review/icons.ts";
 import { indexColumns, visibleColumns, wrapPoints, type DiffRow } from "../mods/review/diff.ts";
 import { languageOf, sliceSpans, tokenize } from "../mods/review/highlight.ts";
 import { checksSummary, commitRange, parseGrep, parseLog, parsePr, parseWorktrees, repoOfUrl, templateArgv } from "../mods/review/parse.ts";
-import { fuzzyScore, parentsOf, treeRows } from "../mods/review/tree.ts";
+import { buildTree, fuzzyScore, matchingPaths, parentsOf, NavigatorTree } from "../mods/review/tree.ts";
 
-await test("treeRows groups files, joins single-child chains and sums changes", () => {
+await test("the tree groups files, joins single-child chains and sums changes", async () => {
   const entries = [
     { path: "src/lib/a.js", change: { status: "M", add: 2, del: 1 } },
     { path: "src/lib/b.js" },
     { path: "README.md", change: { status: "A", add: 5, del: 0 } },
     { path: "docs/x/y/z.md" },
   ];
-  const all = treeRows(entries, () => true);
+  const rows = await buildTree(entries, async () => {});
+  const all = rows(() => true);
   assert.deepEqual(
     all.map((r) => [r.depth, r.name]),
     [
@@ -32,13 +33,37 @@ await test("treeRows groups files, joins single-child chains and sums changes", 
   assert.deepEqual([src.add, src.del, src.changed], [2, 1, true]);
   assert.equal(all.find((r) => "dir" in r && r.dir === "docs/x/y")?.changed, false);
 
-  const closed = treeRows(entries, (_dir, changed) => changed);
+  const closed = rows((_dir, changed) => changed);
   assert.deepEqual(
     closed.map((r) => r.key),
-    ["d:docs/x/y", "d:src/lib", "f:src/lib/a.js", "f:src/lib/b.js", "f:README.md"],
+    ["docs/x/y/", "src/lib/", "src/lib/a.js", "src/lib/b.js", "README.md"],
   );
   assert.deepEqual(parentsOf("a/b/c.txt"), ["a", "a/b"]);
   assert.deepEqual(parentsOf("top.txt"), []);
+});
+
+await test("large trees yield during indexing and reuse visible rows until a folder or a file changes", async () => {
+  const nav = new NavigatorTree();
+  const paths = Array.from({ length: 8200 }, (_, i) => "src/test-" + i);
+  let pauses = 0;
+  const pause = async () => {
+    pauses++;
+  };
+  const changes = [{ path: "src/test-41", add: 5, del: 2, status: "M" }];
+  await nav.index(paths, changes, pause);
+  assert.ok(pauses >= 4);
+  const collapsed = nav.rows(false);
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0]?.add, 5);
+  await nav.index(paths, changes, pause);
+  assert.equal(nav.rows(false), collapsed);
+  nav.set("src", true);
+  const expanded = nav.rows(false);
+  assert.equal(expanded.length, 8201);
+  assert.equal(expanded.find((r) => r.path === "src/test-41")?.del, 2);
+  await nav.index(paths, [], pause);
+  assert.equal(nav.rows(false)[0]?.changed, false);
+  assert.equal(nav.rows(false).length, 8201);
 });
 
 await test("fuzzyScore prefers basename substrings, then tight subsequences", () => {
@@ -47,6 +72,16 @@ await test("fuzzyScore prefers basename substrings, then tight subsequences", ()
   assert.ok(fuzzyScore("main", "src/main.js") < fuzzyScore("src", "src/main.js"));
   assert.ok(fuzzyScore("smj", "src/main.js") > fuzzyScore("main", "src/main.js"));
   assert.ok(fuzzyScore("mjs", "m.js") < fuzzyScore("mjs", "my/long/path/js"));
+});
+
+await test("file search keeps the best matches across batches and quits for a newer query", async () => {
+  const paths = Array.from({ length: 50003 }, (_, i) => `build/notes-${i}.txt`);
+  paths.push("notes.md");
+  assert.deepEqual(await matchingPaths(paths, "notes", async () => true), ["notes.md", ...paths.slice(0, 11)]);
+  let calls = 0;
+  assert.deepEqual(await matchingPaths(paths, "notes", async () => ++calls < 2), []);
+  assert.equal(calls, 2);
+  assert.equal(fuzzyScore("🐱🐟", "🐱1🐟"), fuzzyScore("xy", "x1y"));
 });
 
 await test("wrapPoints breaks at a column count and counts wide characters twice", () => {

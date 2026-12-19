@@ -14,6 +14,23 @@ export function options() {
 }
 // Shared state, not localStorage: localStorage is per props, and a dialog's props change each time.
 const STATE = "review.state";
+const SOURCES = "review.sources";
+export type Source = { space: string; terminal: string; cwd: string | null };
+export function reviewSource(pane: string, space: string) {
+  const all = state()[SOURCES];
+  const entry = isRecord(all) ? all[pane] : null;
+  if (!isRecord(entry) || entry.space !== space || typeof entry.terminal !== "string") return null;
+  return { space, terminal: entry.terminal, cwd: text(entry.cwd) || null };
+}
+export function saveReviewSource(pane: string, source: Source | null | undefined, live: Set<string>) {
+  const saved = state()[SOURCES];
+  if (!source && !isRecord(saved)) return;
+  const next = Object.fromEntries(Object.entries(isRecord(saved) ? saved : {}).filter(([id]) => live.has(id)));
+  // On reload the first layout can publish an empty folder before the view has resolved its source.
+  if (source && live.has(pane)) next[pane] = { ...source };
+  else if (source === null) delete next[pane];
+  if (JSON.stringify(next) !== JSON.stringify(saved)) store.set(SOURCES, Object.keys(next).length ? next : null);
+}
 export function comment(c: unknown): c is Comment {
   return (
     isRecord(c) &&
