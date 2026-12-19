@@ -99,7 +99,15 @@ import {
   resolveActionRequest,
   sendVerifiedAction,
 } from "./screen/terminal-action.ts";
-import { hasAnswerField, questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.ts";
+import {
+  copilotPermissionLines,
+  isClaudeRequest,
+  isPiRequest,
+  hasAnswerField,
+  questionDraftScope,
+  requestControls,
+  requestIdentity,
+} from "./screen/terminal-request.ts";
 import {
   CHAT_KEY,
   MENTION_KEY,
@@ -168,6 +176,8 @@ export default class AgentChat extends View {
   scroll!: ReturnType<typeof ScrollHandle.new>;
   suggestList!: ReturnType<typeof ScrollHandle.new>;
   composer!: Editor;
+  pickerList!: ReturnType<typeof ScrollHandle.new>;
+  pickerCursor: string | null = null;
   outputScroll!: ReturnType<typeof ScrollHandle.new>;
   outputSnapshot: ReturnType<typeof followOutput> | null = null;
   answerEditor!: Editor;
@@ -273,6 +283,7 @@ export default class AgentChat extends View {
     }
 
     this.handle = cx.focus_handle();
+    this.pickerList = ScrollHandle.new();
     this.outputScroll = ScrollHandle.new();
     this.scroll = ScrollHandle.new();
     this.composer = TextareaState.new({
@@ -1708,7 +1719,7 @@ export default class AgentChat extends View {
       .child(div().truncate().text_size(TEXT.meta).text_color(t.muted).child(modelLabel(entry.model)));
   }
 
-  renderProgress(t: Theme, active: Target, entry: Entry | null) {
+  renderProgress(t: Theme, active: Target, entry: Entry | null, room: number) {
     const groups = conversationProgress(active, entry, this.liveData().terminals);
     if (!groups.length) return null;
     const scope = JSON.stringify([active.address, active.processId, entry?.sessionId]);
@@ -1725,6 +1736,7 @@ export default class AgentChat extends View {
               actionButton(t, "chat-progress-" + group.id, group.title + ", " + group.summary)
                 .w_full()
                 .h(28)
+                .flex_none()
                 .gap(8)
                 .items_center()
                 .cursor_pointer()
@@ -1735,7 +1747,7 @@ export default class AgentChat extends View {
                 })
                 .child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))
                 .child(div().flex_none().text_size(TEXT.ui).font_semibold().child(group.title))
-                .child(div().truncate().text_size(TEXT.ui).text_color(t.muted).child(group.summary))
+                .child(div().truncate().text_size(TEXT.ui).text_color(t.muted).tooltip(group.summary).child(group.summary))
                 .when(Boolean(group.detail), (el) =>
                   el.child(
                     div().flex_1().min_w(0).truncate().text_size(TEXT.ui).text_color(t.dim).tooltip(group.detail).child(group.detail),
@@ -1745,14 +1757,15 @@ export default class AgentChat extends View {
             .when(open, (el) =>
               el.child(
                 v_flex()
-                  .id("chat-progress-list-" + group.id)
+                  .id("chat-progress-list-" + key)
                   .w_full()
-                  .max_h(152)
-                  .overflow_y_scrollbar()
+                  .max_h(Math.max(44, Math.min(152, room - groups.length * 28)))
+                  .overflow_y_scroll()
                   .children(
                     group.rows.map((row) =>
                       h_flex()
                         .w_full()
+                        .flex_none()
                         .min_w(0)
                         .items_start()
                         .gap(8)
@@ -1792,18 +1805,25 @@ export default class AgentChat extends View {
       );
   }
 
+  displayedStatus(active: Target | null) {
+    if (!active) return null;
+    const prompt = this.entryOf(active.address)?.termParsed?.meta;
+    if (prompt?.picker?.kind === "pi-choice" || /-(?:question|answer|input|submit)$/.test(prompt?.approvalKind ?? "")) return "blocked";
+    return active.status;
+  }
+
   statusLabel(active: Target | null) {
-    if (!active?.status) return "";
-    const live = active.status === "working" || active.status === "blocked";
-    const elapsed = live ? elapsedLabel(active.reportedAt) : "";
-    return (STATUS_LABEL[active.status] ?? active.status) + (elapsed ? " · " + elapsed : "");
+    const status = this.displayedStatus(active);
+    if (!active || !status) return "";
+    const live = status === "working" || status === "blocked";
+    const elapsed = live && status === active.status ? elapsedLabel(active.reportedAt) : "";
+    return (STATUS_LABEL[status] ?? status) + (elapsed ? " · " + elapsed : "");
   }
 
   pillKey(active: Target | null) {
     return JSON.stringify([active?.address ?? null, active?.status ?? null, this.statusLabel(active)]);
   }
 
-  /** The status pill as its own view: its elapsed time ticks every second. */
   drawStatusPill() {
     const { active } = this.resolveActiveTarget();
     this.liveDrawn.pill = this.pillKey(active);
@@ -1880,6 +1900,7 @@ export default class AgentChat extends View {
     const compact = (this.bodyWidth ?? 800) < 550;
     const scope = [active?.space_name, active?.branch, machineOf(active?.address)].filter(Boolean).join("  /  ");
     return v_flex()
+      .on_size_change((size, cx) => this.measure("headerHeight", size, cx))
       .w_full()
       .flex_none()
       .bg(t.background)
@@ -3040,9 +3061,12 @@ export default class AgentChat extends View {
   renderBlockedCard(t: Theme, active: Target, approvalLines: string[], approvalKind: string | null, pending = false) {
     const approvalContext = this.entryOf(active.address)?.termParsed?.meta.approvalContext;
     const request = this.actionSnapshot(active, { approvalLines, approvalKind, approvalContext });
+    const displayLines = request?.agentKey === "copilot" && approvalKind === "menu" ? copilotPermissionLines(approvalLines) : approvalLines;
     const native =
       hasAnswerField(request?.prompt) ||
-      ["codex-decision", "codex-question", "opencode-permission", "pi-input"].includes(approvalKind ?? "");
+      isClaudeRequest(approvalKind) ||
+      isPiRequest(approvalKind) ||
+      ["codex-decision", "codex-question", "opencode-permission"].includes(approvalKind ?? "");
     const controls = active.status === "blocked" || native ? requestControls(approvalKind ?? "", approvalLines) : [];
     const rowChoices = new Map(controls.filter((item) => item.lineIndex != null).map((item) => [item.lineIndex, item]));
     const continuations = new Set();
@@ -3051,7 +3075,21 @@ export default class AgentChat extends View {
     }
     // The native controls replace terminal-only instructions at the end of a prompt.
     let footer = approvalLines.length;
-    if (rowChoices.size || hasAnswerField(request?.prompt)) {
+    if (
+      isPiRequest(approvalKind) &&
+      footer > 1 &&
+      /^(?:Tab\/←→ navigate|↑↓ navigate|Enter to submit) • /.test(approvalLines.at(-1) ?? "")
+    ) {
+      footer--;
+      if (approvalKind === "pi-submit" && approvalLines[footer - 1]?.trim() === "Press Enter to submit") footer--;
+      if (approvalKind === "pi-answer" || approvalKind === "pi-input") {
+        const first = approvalLines.findIndex((line) => /^  1\. |^> 1\. /.test(line));
+        if (first > 0) footer = first;
+      }
+    } else if (approvalKind === "opencode-answer") footer = approvalLines.findIndex((line) => /^1\. /.test(line));
+    else if (["opencode-question", "copilot-answer", "copilot-question", "grok-question", "grok-answer"].includes(approvalKind ?? ""))
+      footer--;
+    else if (rowChoices.size || hasAnswerField(request?.prompt) || (approvalKind === "codex-question" && controls.length)) {
       while (footer > 0) {
         const line = approvalLines[footer - 1]?.trim() ?? "";
         if (
@@ -3075,6 +3113,8 @@ export default class AgentChat extends View {
             : approvalKind === "opencode-permission"
               ? "OpenCode permission request"
               : "Agent needs your input";
+    const claudeAsk = approvalKind === "claude-question" || approvalKind === "claude-answer";
+    const copilotMulti = approvalKind?.startsWith("copilot-") && approvalLines.at(-1)?.includes("space toggle");
     const busy = this.sendingTo.has(active.address);
     const btn = (id: string, label: string, primary: boolean, onClick: Parameters<typeof chatButton>[4]) =>
       chatButton(t, id, label, primary, onClick).when(busy && id !== "inspect-terminal", (el) => el.disabled(true).opacity(0.55));
@@ -3083,13 +3123,13 @@ export default class AgentChat extends View {
       .id(`blocked-${active.address}`)
       .w_full()
       .justify_center()
-      .px(24)
+      .px(this.gutter)
       .on_size_change((sz, cx) => this.handleRowSizeChange(`${active.address}:blocked`, sz, cx))
       .child(
         v_flex()
           .w_full()
           .max_w(760)
-          .p(14)
+          .p(this.narrowPane ? 8 : 14)
           .gap(10)
           .rounded(RADIUS.card)
           .bg(t.surface)
@@ -3114,9 +3154,9 @@ export default class AgentChat extends View {
                 .border_color(t.border)
                 .id("approval-options-" + active.address)
                 .max_h(360)
-                .overflow_y_scrollbar()
+                .overflow_y_scroll()
                 .children(
-                  approvalLines.flatMap((line, i) => {
+                  displayLines.flatMap((line, i) => {
                     const choice = rowChoices.get(i);
                     if (choice) {
                       const selected = /^\s*[❯›>→▸▶]/u.test(line);
@@ -3147,12 +3187,14 @@ export default class AgentChat extends View {
                               .w_full()
                               .gap(8)
                               .items_center()
-                              .child(div().flex_1().text_size(TEXT.body).child(choice.label))
-                              .when(selected, (row) => row.child(icon("check", 14, t.accent))),
+                              .child(div().flex_1().min_w(0).whitespace_normal().text_size(TEXT.body).child(choice.label))
+                              .when(selected && !claudeAsk && !copilotMulti, (row) => row.child(icon("check", 14, t.accent))),
                           ),
                       ];
                     }
                     if (!line.trim() || i >= footer || continuations.has(i)) return [];
+                    if (approvalKind === "claude-permission" && /^\s*╌{3,}\s*$/u.test(line))
+                      return [div().w_full().h(1).flex_none().bg(t.border)];
                     if (approvalKind === "codex-answer" && /^\s*› (?:Type your answer(?: \(optional\))?|Add notes)\s*$/u.test(line))
                       return [];
                     return [
@@ -3178,7 +3220,11 @@ export default class AgentChat extends View {
               .items_center()
               .children(
                 controls
-                  .filter((item) => item.lineIndex == null && !(rowChoices.size && item.label === "Confirm selection"))
+                  .filter(
+                    (item) =>
+                      item.lineIndex == null &&
+                      !controls.some((row) => row.lineIndex != null && (item.label === "Confirm selection" || item.label === row.label)),
+                  )
                   .map(({ key, label }) =>
                     btn(`appr-${key}`, label, key === "enter", (_e, cx) => {
                       if (key) this.sendQuickApproval(cx, request, key);
@@ -3278,266 +3324,281 @@ export default class AgentChat extends View {
     return true;
   }
 
-  renderPickerCard(t: Theme, active: Target, picker: Picker) {
+  renderPickerCard(t: Theme, active: Target, picker: Picker, room: number) {
     const request = this.actionSnapshot(active, { picker, approvalLines: [] });
     const levels = picker.kind === "pi-thinking";
+    const clear = picker.cancelKey === "ctrl+u";
+    const command = clear || picker.kind === "copilot-command";
     const busy = this.sendingTo.has(active.address);
     const btn = (id: string, label: string, primary: boolean, onClick: Parameters<typeof chatButton>[4]) =>
       chatButton(t, id, label, primary, onClick).when(busy && !["pk-term", "model-sign-in-terminal", "pk-esc"].includes(id), (el) =>
         el.disabled(true).opacity(0.55),
       );
 
-    const optByLineIdx = new Map();
-    picker.options.forEach((opt, idx) => optByLineIdx.set(opt.lineIndex, { opt, idx }));
-    if (
-      picker.kind === "sign-in" ||
-      picker.kind === "terminal-only" ||
-      (picker.selectedOptionIdx < 0 && typeof picker.searchQuery !== "string")
-    ) {
-      return h_flex()
-        .id(`picker-${active.address}`)
-        .key_context("AgentChatPicker")
-        .on_action("agent-chat-dismiss-picker", (_e, cx) => {
-          if (this.dismissPicker(active, cx)) cx.stop_propagation();
-        })
-        .w_full()
-        .child(
-          v_flex()
-            .w_full()
-            .p(14)
-            .gap(8)
-            .rounded(RADIUS.card)
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
-            .child(
-              div()
-                .text_size(TEXT.title)
-                .font_semibold()
-                .text_color(t.foreground)
-                .child(picker.title ?? ""),
-            )
-            .child(
-              div()
-                .text_size(TEXT.ui)
-                .text_color(t.muted)
-                .child(
-                  picker.kind === "sign-in"
-                    ? "Complete sign-in in the terminal to continue."
-                    : picker.notice || "Open the terminal to use this menu.",
-                ),
-            )
-            .child(
-              h_flex()
-                .gap(6)
-                .when(isInfoPanel(picker), (row) =>
-                  row.child(btn("pk-esc", "Close", true, (_event, cx) => this.sendQuickApproval(cx, request, "escape"))),
-                )
-                .child(btn("model-sign-in-terminal", "Open terminal", !isInfoPanel(picker), () => this.openUnderlyingTerminal(active))),
-            ),
-        );
-    }
-
-    return h_flex()
+    const card = h_flex()
       .id(`picker-${active.address}`)
       .key_context("AgentChatPicker")
       .on_action("agent-chat-dismiss-picker", (_e, cx) => {
         if (this.dismissPicker(active, cx)) cx.stop_propagation();
       })
+      .w_full();
+    const body = v_flex()
+      .id(`picker-body-${active.address}`)
       .w_full()
-      .child(
-        v_flex()
-          .w_full()
-          .p(14)
-          .gap(10)
-          .rounded(RADIUS.card)
-          .bg(t.surface)
-          .border_1()
-          .border_color(t.accent)
+      .max_h(room)
+      .overflow_y_scroll()
+      .p(this.narrowPane ? 8 : 14)
+      .rounded(RADIUS.card)
+      .bg(t.surface)
+      .border_1();
+    if (
+      picker.kind === "sign-in" ||
+      picker.kind === "terminal-only" ||
+      (picker.selectedOptionIdx < 0 && typeof picker.searchQuery !== "string")
+    ) {
+      return card.child(
+        body
+          .gap(8)
+          .border_color(t.border)
           .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .flex_wrap()
-              .gap(8)
+            div()
+              .text_size(TEXT.title)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(picker.title ?? ""),
+          )
+          .child(
+            div()
+              .text_size(TEXT.ui)
+              .text_color(t.muted)
               .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(icon(picker.kind === "pi-choice" ? "turns" : "slash", 14, t.accent))
-                  .child(
-                    div()
-                      .text_size(TEXT.body)
-                      .font_semibold()
-                      .text_color(t.foreground)
-                      .child(picker.title || "Interactive selector"),
-                  ),
+                picker.kind === "sign-in"
+                  ? "Complete sign-in in the terminal to continue."
+                  : picker.notice || "Open the terminal to use this menu.",
+              ),
+          )
+          .child(
+            (this.narrowPane ? v_flex() : h_flex())
+              .gap(6)
+              .when(clear || isInfoPanel(picker), (row) =>
+                row.child(
+                  btn("pk-esc", picker.cancelLabel ?? "Close", !clear, (_event, cx) =>
+                    clear ? this.runUserAction(cx, request, { kind: "clear-command" }) : this.sendQuickApproval(cx, request, "escape"),
+                  ).when(this.narrowPane, (el) => el.px(4)),
+                ),
               )
+              .child(
+                btn(
+                  "model-sign-in-terminal",
+                  command ? "Resume command" : this.narrowPane ? "Terminal" : "Open terminal",
+                  !isInfoPanel(picker),
+                  () => (command ? this.openCommands(active) : this.openUnderlyingTerminal(active)),
+                ).when(this.narrowPane, (el) => el.px(4)),
+              ),
+          ),
+      );
+    }
+
+    const optByLineIdx = new Map(picker.options.map((opt, idx) => [opt.lineIndex, { opt, idx }]));
+    const pageButton = (key: "up" | "down", id: string, label: string, arrow: string) =>
+      btn(id, this.compactHeader ? arrow : label, false, (_e, cx) => this.runUserAction(cx, request, { kind: "page", key }))
+        .px(7)
+        .accessibility_label(label)
+        .tooltip(label);
+    return card.child(
+      body
+        .gap(10)
+        .border_color(t.accent)
+        .child(
+          h_flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(8)
+            .child(
+              h_flex()
+                .max_w_full()
+                .gap(8)
+                .items_center()
+                .child(icon(picker.kind === "pi-choice" ? "turns" : "slash", 14, t.accent))
+                .child(
+                  div()
+                    .min_w(0)
+                    .text_size(TEXT.body)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(picker.title || "Interactive selector"),
+                ),
+            )
+            .child(
+              h_flex()
+                .max_w_full()
+                .gap(5)
+                .items_center()
+                .flex_wrap()
+                .when(busy, (row) => row.child(div().text_size(TEXT.meta).text_color(t.muted).child("Applying…")))
+                .when(pickerPageSteps(picker, "up") > 0, (row) => row.child(pageButton("up", "picker-prev-page", "Previous page", "←")))
+                .child(
+                  div()
+                    .text_size(TEXT.meta)
+                    .text_color(t.dim)
+                    .child(picker.total ? `${picker.position} of ${picker.total}` : picker.kind ? "" : "interactive"),
+                )
+                .when(pickerPageSteps(picker, "down") > 0, (row) => row.child(pageButton("down", "picker-next-page", "Next page", "→"))),
+            ),
+        )
+        .when(typeof picker.searchQuery === "string" && !picker.options.length, (col) =>
+          col.child(
+            div()
+              .text_size(TEXT.ui)
+              .text_color(t.muted)
+              .child(levels ? "No matching levels" : "No matching models"),
+          ),
+        )
+        .when(Boolean(picker.notice), (row) =>
+          row.child(
+            div()
+              .flex_none()
+              .text_size(TEXT.ui)
+              .text_color(t.muted)
+              .child(picker.notice ?? ""),
+          ),
+        )
+        .when(picker.lines.length > 0, (col) =>
+          col.child(
+            v_flex()
+              .id(`picker-lines-${active.address}`)
+              .min_h(56)
+              .max_h(260)
+              .flex_shrink_1()
+              .gap(2)
+              .overflow_y_scroll()
+              .track_scroll(this.pickerList)
+              .on_size_change((_size, cx) => {
+                const line = picker.options[picker.selectedOptionIdx]?.lineIndex;
+                if (line != null) {
+                  this.pickerList.scroll_to_item(line);
+                  cx.notify();
+                }
+              })
+              .children(
+                picker.lines.map((line, i) => {
+                  const optMeta = optByLineIdx.get(i);
+                  if (!line.trim()) return div().id(`pk-sp-${i}`).h(4);
+                  if (optMeta) {
+                    const { opt, idx } = optMeta;
+                    const canJump = pickerRowAvailable(picker, idx);
+                    const permissionMode = picker.kind === "copilot-permissions";
+                    const label = [
+                      opt.text,
+                      opt.provider,
+                      (permissionMode || levels) && opt.description,
+                      opt.current && (picker.currentLabel || (permissionMode ? "Current mode" : "Current model")),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      canJump
+                        ? Button.new("pk-opt-" + i)
+                            .tab_stop(true)
+                            .accessibility_label(label)
+                            .when(busy, (el) => el.disabled(true).opacity(0.55))
+                            .focus((s) => s.border_color(t.accent).bg(t.hover))
+                        : h_flex().id("pk-opt-" + i)
+                    )
+                      .w_full()
+                      .flex_none()
+                      .border_0()
+                      .border_l_2()
+                      .border_color("#00000000")
+                      .tooltip([opt.text, opt.description, opt.provider].filter(Boolean).join(" · "))
+                      .px(8)
+                      .py(7)
+                      .gap(8)
+                      .items_center()
+                      .rounded(RADIUS.control)
+                      .bg(opt.selected ? t.selected : "#00000000")
+                      .when(canJump, (el) =>
+                        el
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover))
+                          .on_click((_e, cx) => this.sendPickerJump(cx, request, idx)),
+                      )
+                      .child(
+                        div()
+                          .w(12)
+                          .flex_none()
+                          .text_size(TEXT.ui)
+                          .text_color(opt.selected ? t.accent : t.dim)
+                          .child(opt.selected ? "●" : "○"),
+                      )
+                      .child(
+                        div()
+                          .flex_1()
+                          .min_w(0)
+                          .when(!permissionMode, (d) => d.truncate())
+                          .text_size(TEXT.ui)
+                          .text_color(opt.selected ? t.foreground : t.muted)
+                          .when(opt.selected, (d) => d.font_medium())
+                          .child((permissionMode || levels) && opt.description ? opt.text + " · " + opt.description : opt.text),
+                      )
+                      .when(Boolean(opt.current), (row) => row.child(icon("check", 13, t.accent)));
+                  }
+                  return div().id(`pk-l-${i}`).px(8).py(1).text_size(TEXT.meta).text_color(t.dim).child(line);
+                }),
+              ),
+          ),
+        )
+        .when(Boolean(picker.adjustment), (col) =>
+          col.child(
+            v_flex()
+              .flex_none()
+              .gap(5)
+              .children((picker.details ?? []).map((line) => div().text_size(TEXT.ui).text_color(t.muted).child(line)))
               .child(
                 h_flex()
                   .gap(5)
-                  .items_center()
                   .flex_wrap()
-                  .when(busy, (row) => row.child(div().text_size(TEXT.meta).text_color(t.muted).child("Applying…")))
-                  .when(pickerPageSteps(picker, "up") > 0, (row) =>
-                    row.child(
-                      btn("picker-prev-page", "Previous page", false, (_e, cx) =>
-                        this.runUserAction(cx, request, { kind: "page", key: "up" }),
-                      ).tooltip("Previous page"),
-                    ),
+                  .child(
+                    btn("picker-variant-left", "Previous " + picker.adjustment?.toLowerCase(), false, (_e, cx) =>
+                      this.sendQuickApproval(cx, request, "left"),
+                    ).tooltip(`Previous ${picker.adjustment}`),
                   )
                   .child(
-                    div()
-                      .text_size(TEXT.meta)
-                      .text_color(t.dim)
-                      .child(picker.total ? `${picker.position} of ${picker.total}` : picker.kind ? "" : "interactive"),
+                    btn("picker-variant-right", "Next " + picker.adjustment?.toLowerCase(), false, (_e, cx) =>
+                      this.sendQuickApproval(cx, request, "right"),
+                    ).tooltip(`Next ${picker.adjustment}`),
                   )
-                  .when(pickerPageSteps(picker, "down") > 0, (row) =>
+                  .when(Boolean(picker.multipleFields), (row) =>
                     row.child(
-                      btn("picker-next-page", "Next page", false, (_e, cx) =>
-                        this.runUserAction(cx, request, { kind: "page", key: "down" }),
-                      ).tooltip("Next page"),
+                      btn(
+                        "picker-next-field",
+                        picker.adjustment?.toLowerCase() === "planner" ? "Edit executor" : "Edit planner",
+                        false,
+                        (_e, cx) => this.sendQuickApproval(cx, request, "tab"),
+                      ),
                     ),
                   ),
               ),
-          )
-          .when(typeof picker.searchQuery === "string" && !picker.options.length, (col) =>
-            col.child(
-              div()
-                .text_size(TEXT.ui)
-                .text_color(t.muted)
-                .child(levels ? "No matching levels" : "No matching models"),
-            ),
-          )
-          .when(Boolean(picker.notice), (row) =>
-            row.child(
-              div()
-                .text_size(TEXT.ui)
-                .text_color(t.muted)
-                .child(picker.notice ?? ""),
-            ),
-          )
-          .when(picker.lines.length > 0, (col) =>
-            col.child(
-              v_flex()
-                .id(`picker-lines-${active.address}`)
-                .max_h(260)
-                .gap(2)
-                .overflow_y_scrollbar()
-                .children(
-                  picker.lines.map((line, i) => {
-                    const optMeta = optByLineIdx.get(i);
-                    if (!line.trim()) return div().id(`pk-sp-${i}`).h(4);
-                    if (optMeta) {
-                      const { opt, idx } = optMeta;
-                      const canJump = pickerRowAvailable(picker, idx);
-                      const permissionMode = picker.kind === "copilot-permissions";
-                      const label = [
-                        opt.text,
-                        opt.provider,
-                        (permissionMode || levels) && opt.description,
-                        opt.current && (picker.currentLabel || (permissionMode ? "Current mode" : "Current model")),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ");
-                      return (
-                        canJump
-                          ? Button.new("pk-opt-" + i)
-                              .tab_stop(true)
-                              .accessibility_label(label)
-                              .when(busy, (el) => el.disabled(true).opacity(0.55))
-                              .focus((s) => s.border_color(t.accent).bg(t.hover))
-                          : h_flex().id("pk-opt-" + i)
-                      )
-                        .w_full()
-                        .border_0()
-                        .border_l_2()
-                        .border_color("#00000000")
-                        .tooltip([opt.text, opt.description, opt.provider].filter(Boolean).join(" · "))
-                        .px(8)
-                        .py(7)
-                        .gap(8)
-                        .items_center()
-                        .rounded(RADIUS.control)
-                        .bg(opt.selected ? t.selected : "#00000000")
-                        .when(canJump, (el) =>
-                          el
-                            .cursor_pointer()
-                            .hover((s) => s.bg(t.hover))
-                            .on_click((_e, cx) => this.sendPickerJump(cx, request, idx)),
-                        )
-                        .child(
-                          div()
-                            .w(12)
-                            .flex_none()
-                            .text_size(TEXT.ui)
-                            .text_color(opt.selected ? t.accent : t.dim)
-                            .child(opt.selected ? "●" : "○"),
-                        )
-                        .child(
-                          div()
-                            .flex_1()
-                            .min_w(0)
-                            .when(!permissionMode, (d) => d.truncate())
-                            .text_size(TEXT.ui)
-                            .text_color(opt.selected ? t.foreground : t.muted)
-                            .when(opt.selected, (d) => d.font_medium())
-                            .child((permissionMode || levels) && opt.description ? opt.text + " · " + opt.description : opt.text),
-                        )
-                        .when(Boolean(opt.current), (row) => row.child(icon("check", 13, t.accent)));
-                    }
-                    return div().id(`pk-l-${i}`).px(8).py(1).text_size(TEXT.meta).text_color(t.dim).child(line);
-                  }),
-                ),
-            ),
-          )
-          .when(Boolean(picker.adjustment), (col) =>
-            col.child(
-              v_flex()
-                .gap(5)
-                .children((picker.details ?? []).map((line) => div().text_size(TEXT.ui).text_color(t.muted).child(line)))
-                .child(
-                  h_flex()
-                    .gap(5)
-                    .flex_wrap()
-                    .child(
-                      btn("picker-variant-left", "Previous " + picker.adjustment?.toLowerCase(), false, (_e, cx) =>
-                        this.sendQuickApproval(cx, request, "left"),
-                      ).tooltip(`Previous ${picker.adjustment}`),
-                    )
-                    .child(
-                      btn("picker-variant-right", "Next " + picker.adjustment?.toLowerCase(), false, (_e, cx) =>
-                        this.sendQuickApproval(cx, request, "right"),
-                      ).tooltip(`Next ${picker.adjustment}`),
-                    )
-                    .when(Boolean(picker.multipleFields), (row) =>
-                      row.child(
-                        btn(
-                          "picker-next-field",
-                          picker.adjustment?.toLowerCase() === "planner" ? "Edit executor" : "Edit planner",
-                          false,
-                          (_e, cx) => this.sendQuickApproval(cx, request, "tab"),
-                        ),
-                      ),
-                    ),
-                ),
-            ),
-          )
-          .child(
-            h_flex()
-              .flex_wrap()
-              .gap(8)
-              .items_center()
-              .when(pickerRowAvailable(picker, picker.selectedOptionIdx) && (picker.kind === "antigravity" || picker.adjustment), (row) =>
-                row.child(btn("pk-enter", "Apply selection", true, (_e, cx) => this.sendQuickApproval(cx, request, "enter"))),
-              )
-              .when(Boolean(picker.cancelLabel) && picker.cancelLabel !== "Clear search", (row) =>
-                row.child(btn("pk-esc", picker.cancelLabel ?? "Cancel", false, (_e, cx) => this.sendQuickApproval(cx, request, "escape"))),
-              )
-              .child(div().flex_1())
-              .child(btn("pk-term", "Open Terminal", false, () => this.openUnderlyingTerminal(active))),
           ),
-      );
+        )
+        .child(
+          h_flex()
+            .flex_none()
+            .flex_wrap()
+            .gap(8)
+            .items_center()
+            .when(pickerRowAvailable(picker, picker.selectedOptionIdx) && (picker.kind === "antigravity" || picker.adjustment), (row) =>
+              row.child(btn("pk-enter", "Apply selection", true, (_e, cx) => this.sendQuickApproval(cx, request, "enter"))),
+            )
+            .when(Boolean(picker.cancelLabel) && picker.cancelLabel !== "Clear search", (row) =>
+              row.child(btn("pk-esc", picker.cancelLabel ?? "Cancel", false, (_e, cx) => this.sendQuickApproval(cx, request, "escape"))),
+            )
+            .child(div().flex_1())
+            .child(btn("pk-term", this.compactHeader ? "Terminal" : "Open Terminal", false, () => this.openUnderlyingTerminal(active))),
+        ),
+    );
   }
 
   renderEmptyState(t: Theme, active: Target, entry: Entry | null) {
@@ -3834,6 +3895,12 @@ export default class AgentChat extends View {
     // A native picker replaces the agent's editor, so the draft box stays usable beside it.
     const inputShown = !waitingForChoice || Boolean(prompt?.picker);
     const pickerCard = prompt && !prompt.approvalLines?.length ? prompt.picker : null;
+    const selected = pickerCard?.options[pickerCard.selectedOptionIdx];
+    const cursor = selected
+      ? JSON.stringify([active.address, pickerCard?.kind, pickerCard?.title, pickerCard?.position, selected.lineIndex, selected.text])
+      : null;
+    if (selected?.lineIndex != null && this.pickerCursor !== cursor) this.pickerList.scroll_to_item(selected.lineIndex);
+    this.pickerCursor = cursor;
     this.blockedReply = prompt && (active?.status === "blocked" || hasAnswerField(prompt)) ? { ...this.messageTarget, prompt } : null;
     const errText =
       this.sendErrors.get(active?.address) ||
@@ -3856,7 +3923,11 @@ export default class AgentChat extends View {
     const canSuggest = Boolean(draft) && !waitingForChoice && !this.blockedReply;
     const { items, loading, error } = canSuggest && draft ? this.suggestions(active, draft, cx) : { items: [] };
     const paletteVisible = canSuggest;
-    const progress = active ? this.renderProgress(t, active, entry) : null;
+    const room = Math.max(
+      56,
+      (this.bodyHeight - this.headerHeight - (inputShown ? this.inputHeight : 0)) / this.zoom - 54 - (this.stickToBottom ? 0 : 32),
+    );
+    const progress = active && !pickerCard ? this.renderProgress(t, active, entry, room) : null;
 
     return h_flex()
       .id("chat-composer-wrap")
@@ -3876,48 +3947,61 @@ export default class AgentChat extends View {
           .w_full()
           .max_w(760)
           .gap(8)
-          .when(Boolean(errText), (el) =>
-            el.child(
-              h_flex()
-                .px(12)
-                .py(7)
-                .gap(10)
-                .items_center()
-                .rounded(RADIUS.card)
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.ansi1)
-                .text_size(TEXT.ui)
-                .text_color(t.ansi1)
-                .child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .child(errText ?? ""),
-                )
-                // Reading recovers by itself; Retry asks for the full transcript now.
-                .when(!this.sendErrors.get(active?.address), (row) =>
-                  row.child(
-                    actionButton(t, "chat-retry-read", "Read the conversation again")
-                      .flex_none()
-                      .px(8)
-                      .py(2)
-                      .rounded(RADIUS.control)
-                      .text_color(t.foreground)
-                      .cursor_pointer()
-                      .hover((s) => s.bg(t.hover))
-                      .on_click((_e, cx) => this.refresh(cx, true))
-                      .child("Retry"),
+          .when(Boolean(progress || pickerCard || errText), (box) =>
+            box.child(
+              v_flex()
+                .id(pickerCard ? "chat-picker-scroll" : "chat-details")
+                .max_h(room)
+                .overflow_y_scroll()
+                .gap(8)
+                .when(Boolean(errText), (el) =>
+                  el.child(
+                    h_flex()
+                      .px(12)
+                      .py(7)
+                      .gap(10)
+                      .items_center()
+                      .rounded(RADIUS.card)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.ansi1)
+                      .text_size(TEXT.ui)
+                      .text_color(t.ansi1)
+                      .child(
+                        div()
+                          .flex_1()
+                          .min_w(0)
+                          .child(errText ?? ""),
+                      )
+                      // Reading recovers by itself; Retry asks for the full transcript now.
+                      .when(!this.sendErrors.get(active?.address), (row) =>
+                        row.child(
+                          actionButton(t, "chat-retry-read", "Read the conversation again")
+                            .flex_none()
+                            .px(8)
+                            .py(2)
+                            .rounded(RADIUS.control)
+                            .text_color(t.foreground)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => this.refresh(cx, true))
+                            .child("Retry"),
+                        ),
+                      ),
                   ),
+                )
+                .when(Boolean(progress), (el) => (progress ? el.child(progress) : el))
+                .when(Boolean(pickerCard), (col) =>
+                  pickerCard ? col.child(this.renderPickerCard(t, active, pickerCard, room).flex_none()) : col,
                 ),
             ),
           )
-          .when(Boolean(progress), (el) => (progress ? el.child(progress) : el))
-          .when(Boolean(pickerCard), (col) => (pickerCard ? col.child(this.renderPickerCard(t, active, pickerCard)) : col))
           .when(inputShown, (col) =>
             col.child(
               v_flex()
                 .relative()
+                .flex_none()
+                .on_size_change((size, cx) => this.measure("inputHeight", size, cx))
                 .when(Boolean(active) && !this.blockedReply && !waitingForChoice, (el) =>
                   el.on_drop((event, cx) => this.attachFiles(active, cx, event.paths)),
                 )

@@ -785,15 +785,35 @@ await test("the composer stays visible while a native picker is open", (t) => {
     Reflect.deleteProperty(globalThis, "drawn");
   });
   const picker = { kind: "pi", title: "Select model", options: [], lines: [], selectedOptionIdx: 0, searchQuery: "" };
-  const pickerEntry = { termParsed: { meta: { picker, approvalLines: [] } } };
+  const progress = { goal: { objective: "finish the task", status: "active" } };
+  const pickerEntry = { progress, termParsed: { meta: { picker, approvalLines: [] } } };
+  Object.assign(view, { bodyHeight: 372, headerHeight: 64, inputHeight: 98, zoom: 1.2 });
   setEntry(view, active.address, pickerEntry);
   let card = null;
-  view.renderPickerCard = (_t, _active, shownPicker) => {
-    card = shownPicker;
+  const render = view.renderPickerCard.bind(view);
+  view.renderPickerCard = (...args) => {
+    card = args[2];
+    return render(...args);
   };
   view.renderComposer({}, active, pickerEntry, cx);
   assert.ok(drawn.has("attach-files"));
   assert.equal(card, picker);
+  assert.ok(drawn.has("chat-picker-scroll"));
+  const room = required(drawn.get("chat-picker-scroll")).maxHeight;
+  assert.ok(room > 80 && room * view.zoom + 64 + 98 + 40 < 372);
+  const menu = required(drawn.get("picker-body-test/t1"));
+  assert.equal(menu.maxHeight, room);
+  assert.equal(menu.scrollable, true);
+  assert.equal(drawn.has("chat-progress-goal"), false);
+  drawn.clear();
+  view.stickToBottom = false;
+  setEntry(view, active.address, { progress });
+  view.renderComposer({}, active, { progress }, cx);
+  assert.ok(drawn.has("chat-progress-goal"));
+  assert.ok(required(drawn.get("chat-details")).maxHeight < room);
+  Object.assign(view, { bodyHeight: 800 });
+  view.renderComposer({}, active, { progress }, cx);
+  assert.ok(required(drawn.get("chat-details")).maxHeight > 300);
   const blockedEntry = { termParsed: { meta: { approvalKind: "permission", approvalLines: ["Allow this command?"] } } };
   setEntry(view, active.address, blockedEntry);
   drawn.clear();
@@ -801,11 +821,35 @@ await test("the composer stays visible while a native picker is open", (t) => {
   assert.equal(drawn.has("attach-files"), false);
 });
 
-await test("escape reaches the picker card while its search field holds focus", async () => {
+await test("escape reaches searchable and read-only pickers while a child has focus", async (t) => {
   const source = await readFile(new URL("../mods/agent-chat/main.ts", import.meta.url), "utf8");
   assert.match(source, /keystroke: "escape", action: "agent-chat-dismiss-picker", context: "AgentChatPicker > Input"/);
-  assert.equal(required(source.match(/\.key_context\("AgentChatPicker"\)/g)).length, 2);
-  assert.equal(required(source.match(/\.on_action\("agent-chat-dismiss-picker"/g)).length, 2);
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "test/t1", app: "pi", status: "idle" };
+  globalThis.drawn = new Map();
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+  });
+  const dismissed: string[] = [];
+  view.dismissPicker = (target) => dismissed.push(target.address);
+  for (const kind of ["pi", "terminal-only"] as const) {
+    drawn.clear();
+    view.renderPickerCard({}, active, { kind, options: [], lines: [], selectedOptionIdx: -1, searchQuery: "" });
+    const container = required(drawn.get("picker-test/t1"));
+    assert.equal(container.context, "AgentChatPicker");
+    let stopped = false;
+    required(container.actions["agent-chat-dismiss-picker"])(
+      {},
+      {
+        stop_propagation: () => {
+          stopped = true;
+        },
+      },
+    );
+    assert.equal(stopped, true);
+  }
+  assert.deepEqual(dismissed, ["test/t1", "test/t1"]);
 });
 
 await test("dismissing the picker sends escape only when the card offers a cancel", () => {
