@@ -5,7 +5,7 @@ type Terminal = {
   title?: string;
   status?: string;
   program?: { agent?: boolean; shell?: boolean; name?: string };
-  report?: { app?: string };
+  report?: { app?: string; state?: string };
 };
 import type { Entry } from "../core/types.ts";
 const states: Record<string, string> = {
@@ -17,9 +17,11 @@ const states: Record<string, string> = {
   completed: "Done",
   done: "Done",
   failed: "Failed",
+  error: "Failed",
   partial: "Partial",
   blocked: "Blocked",
   budget_limited: "Budget limit",
+  usage_limited: "Usage limit",
   paused: "Paused",
   stopped: "Stopped",
   rejected: "Rejected",
@@ -32,7 +34,9 @@ const states: Record<string, string> = {
 };
 
 function stateLabel(state: string | undefined) {
-  return states[state ?? ""] || (typeof state === "string" && state.trim()) || "Unknown";
+  const name = (typeof state === "string" && state.trim()) || "Unknown";
+  const label = states[name];
+  return typeof label === "string" ? label : name;
 }
 
 export function conversationProgress(
@@ -52,7 +56,7 @@ export function conversationProgress(
     rows: { name: string; status: string; depth?: number | undefined; detail?: string | undefined }[];
   }[] = [];
   if (goal?.objective) {
-    const count = goal.total ? goal.done + "/" + goal.total + " done" : "";
+    const count = goal.total ? (goal.done ?? 0) + "/" + goal.total + " done" : "";
     const status = [stateLabel(goal.status), count, goal.skipped ? goal.skipped + " skipped" : "", goal.usage].filter(Boolean).join(" · ");
     const rows = [];
     if (goal.reason) rows.push({ name: goal.reason, status: "Reason" });
@@ -70,7 +74,7 @@ export function conversationProgress(
     ...(entry?.syncMembers ?? []),
     ...children.map((term) => ({
       name: term.name || term.title || term.program?.name || term.address,
-      status: term.status,
+      status: term.report?.state ?? term.status,
       detail: term.address,
     })),
   ];

@@ -22,6 +22,30 @@ await test("direct Herdr children and extension members are grouped by reported 
   assert.deepEqual(conversationProgress(active, { ...entry, termParsed: { meta: { sideChat: true } } }, terminals), []);
 });
 
+await test("Herdr child reports and extension failures share one count even after a result is seen", () => {
+  const [group] = conversationProgress({ address: "t1" }, { syncMembers: [{ name: "Reader", status: "failed" }] }, [
+    { address: "t2", parent: "t1", status: "idle", report: { app: "pi", state: "done" } },
+    { address: "t3", parent: "t1", status: "blocked", report: { app: "pi", state: "error" } },
+    { address: "t4", parent: "t1", status: "blocked", report: { app: "pi", state: "blocked" } },
+  ]);
+  assert.equal(group?.summary, "1 blocked · 2 failed · 1 done");
+  assert.deepEqual(
+    group?.rows.map((row) => row.name),
+    ["t4", "Reader", "t3", "t2"],
+  );
+});
+
+await test("Codex goal limits keep token counts visible and distinct", () => {
+  for (const [status, expected] of [
+    ["usage_limited", "Usage limit"],
+    ["budget_limited", "Budget limit"],
+  ] as const) {
+    const goal = { objective: "Check changes", status, usage: "4,010 / 12,000 tokens" };
+    const [group] = conversationProgress({ address: "t1" }, { progress: { goal } }, []);
+    assert.equal(group?.summary, expected + " · 4,010 / 12,000 tokens");
+  }
+});
+
 await test("an Antigravity splash supplies no conversation text, preview or session fingerprint", () => {
   const banner = [
     " ▄▀▀▄   Antigravity CLI 1.5.25",

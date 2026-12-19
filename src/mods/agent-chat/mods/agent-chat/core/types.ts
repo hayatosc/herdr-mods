@@ -28,9 +28,10 @@ export type Message = {
   role: string;
   text?: string;
   blocks?: Block[];
-  timestamp?: string | null;
+  timestamp?: string | number | null;
   attachments?: number;
   duration?: string | null;
+  durationMs?: number;
   optimistic?: boolean;
   expires?: number;
 };

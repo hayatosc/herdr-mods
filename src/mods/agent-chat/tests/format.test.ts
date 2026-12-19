@@ -36,3 +36,39 @@ await test("each finished turn reports the time from its prompt to its last even
   );
   assert.equal(turnDurations(messages, true).has("a2"), false);
 });
+
+await test("OpenCode reports Unix milliseconds for both the prompt and the completion", () => {
+  const messages = [
+    { id: "u", role: "user", timestamp: 1797388838792 },
+    { id: "a", role: "assistant", timestamp: 1797388841417 },
+  ];
+  assert.equal(turnDurations(messages, false).get("a"), "2s");
+  assert.equal(turnDurations(messages, true).size, 0);
+});
+
+await test("subsecond replies have a nonzero label without rounding the next second up", () => {
+  const turn = (ms: number) =>
+    turnDurations(
+      [
+        { id: "u", role: "user", timestamp: new Date(1000).toISOString() },
+        { id: "a", role: "assistant", timestamp: new Date(1000 + ms).toISOString() },
+      ],
+      false,
+    ).get("a");
+  assert.equal(turn(0), "<1s");
+  assert.equal(turn(998), "<1s");
+  assert.equal(turn(999), "<1s");
+  assert.equal(turn(1000), "1s");
+  assert.equal(turn(1999), "1s");
+});
+
+await test("a mid-turn instruction preserves the harness duration and terminal labels omit the UI prefix", () => {
+  const messages = [
+    { id: "u1", role: "user", timestamp: "2026-12-16T02:04:02.804Z" },
+    { id: "u2", role: "user", timestamp: "2026-12-16T02:04:04.819Z" },
+    { id: "a1", role: "assistant", timestamp: "2026-12-16T02:04:05.447Z", durationMs: 2661 },
+    { id: "a2", role: "assistant", duration: "Worked for <1s" },
+    { id: "a3", role: "assistant", duration: "Took 3.2s" },
+  ];
+  assert.deepEqual([...turnDurations(messages, false).values()], ["2s", "<1s", "3.2s"]);
+});
