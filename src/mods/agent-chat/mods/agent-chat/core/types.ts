@@ -41,6 +41,7 @@ export type Message = {
   duration?: string | null;
   durationMs?: number;
   optimistic?: boolean;
+  queued?: boolean;
   expires?: number;
 };
 export type Receipt = {
@@ -48,6 +49,8 @@ export type Receipt = {
   at: number;
   text: string;
   occurrence: number;
+  terminalTurn?: number;
+  piDelivered?: true;
   sessionId?: string | null | undefined;
   after?: Message | undefined;
   afterOccurrence?: number;
@@ -68,9 +71,17 @@ export type Lookup = {
   cwd?: string;
   pid?: number | null;
   conversationHint?: string | null;
+  visibleTurn?: Parsed["meta"]["visibleTurn"];
+  copilotCommand?: string[] | undefined;
+  openCodeEnd?: Parsed["meta"]["openCodeEnd"];
+  openCodeHistory?: string[] | undefined;
+  openCodeStreaming?: boolean;
   fingerprint?: string[];
   screenText?: string;
   spreadPiScreen?: boolean;
+  piResumed?: boolean | undefined;
+  piTree?: boolean | undefined;
+  piInfo?: Parsed["meta"]["piInfo"];
   selectedSessionId?: string | null;
   lastResolvedSession?: string | null;
   progressSource?: unknown;
@@ -88,8 +99,10 @@ export type Lookup = {
   feed?: { key: string; id: string; seconds: number };
   searchHistory?: unknown;
   outputPage?: unknown;
+  activityPage?: { sessionId: string; messageId: string; block: number; ref: string; offset: number };
   verifyProject?: boolean;
   noSession?: boolean;
+  ambiguous?: boolean;
 };
 type Member = { name: string; status: string; detail?: string };
 type Goal = {
@@ -121,8 +134,11 @@ export type Result = SessionInfo &
     watchPaths?: string[];
     watchSig?: unknown;
     idle?: boolean;
+    needsRead?: boolean;
+    copilotStatusLine?: boolean;
     unchanged?: boolean;
     noSession?: boolean;
+    ambiguous?: boolean;
     sessionId?: string | null;
     sessionPath?: string | null;
     sessionDir?: string | null;
@@ -137,6 +153,7 @@ export type Result = SessionInfo &
     keepCount?: number;
     keepBlocks?: number;
     outputPage?: Page;
+    activityPage?: ActivityPage;
   };
 export type Session = Progress & {
   raw: SessionInfo & { messages?: Message[]; candidates?: unknown[] | undefined };

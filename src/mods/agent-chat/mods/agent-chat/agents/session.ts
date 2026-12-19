@@ -11,15 +11,14 @@ export { detectFirstClassAgent };
 
 const runPython = pythonHelper("sessions", SESSION_EXTRACTOR_PY, 8000);
 
-// Herdr transports the request as a single command-line argument. Never pass
-// the full screen: 32 normalized fragments of at most 80 UTF-16 units leave
-// room for metadata even after JSON quoting on Windows.
+// Herdr transports the request as a single command-line argument. The fragments
+// and ordered tail must leave room for metadata after JSON quoting on Windows.
 function piScreenSamples(text: string | undefined, opts: { spread?: boolean } = {}) {
-  const normalize = (line: string) =>
+  const normalize = (line: string, limit = 80) =>
     line
       .toLowerCase()
       .replace(/[^\p{L}\p{N}]/gu, "")
-      .slice(0, 80)
+      .slice(0, limit)
       .replace(/[\uD800-\uDBFF]$/, "");
   const unique = new Set<string>();
   let source = text || "";
@@ -53,13 +52,23 @@ function piScreenSamples(text: string | undefined, opts: { spread?: boolean } = 
       if (sample) unique.add(sample);
     }
   }
-  return [...unique];
+  const piRecent: string[] = [];
+  let remaining = 24 * 80;
+  for (const line of lines.slice(-48).reverse()) {
+    const row = normalize(line, Infinity);
+    if (!row) continue;
+    if (row.length > remaining || piRecent.length === 24) break;
+    piRecent.unshift(row);
+    remaining -= row.length;
+  }
+  return { piScreen: [...unique], piRecent };
 }
 
-/** Fetches structured session history on the terminal's own machine. */
 export async function fetchAgentSession(target: Target, opts: Lookup = {}): Promise<Result> {
   const agent = opts.agent ?? detectFirstClassAgent(target, opts.termMeta);
   if (!agent) return { ok: false, error: "not a first-class agent" };
+  const launch = launchSessionOptions(agent, opts.termMeta?.fgArgv);
+  if (launch.piNoSession) return { ok: false, noSession: true };
 
   const machine = target?.address?.includes("/") ? target.address.split("/")[0] : null;
   const payload = {
@@ -68,10 +77,21 @@ export async function fetchAgentSession(target: Target, opts: Lookup = {}): Prom
     cwd: opts.cwd || target?.cwd || "",
     pid: opts.pid ?? null,
     conversationHint: opts.conversationHint ?? null,
+    visibleTurn: opts.visibleTurn,
+    copilotCommand: opts.copilotCommand,
+    copilotTitle: agent === "copilot" ? /^(.{1,512}) - GitHub Copilot$/u.exec(target.terminalTitle ?? "")?.[1] : undefined,
+    codexTitle: agent === "codex" ? /^(.{1,512}) \| [^|]+$/u.exec(target.terminalTitle ?? "")?.[1] : undefined,
+    openCodeEnd: opts.openCodeEnd,
+    openCodeHistory: opts.openCodeHistory,
+    openCodeStreaming: opts.openCodeStreaming || undefined,
+    openCodeTitle: agent === "opencode" && target.terminalTitle?.startsWith("OC | ") ? target.terminalTitle.slice(5, 261) : undefined,
     fingerprint: opts.fingerprint ?? [],
-    piScreen: agent === "pi" ? piScreenSamples(opts.screenText, { spread: Boolean(opts.spreadPiScreen) }) : undefined,
-    ...launchSessionOptions(agent, opts.termMeta?.fgArgv),
+    ...(agent === "pi" ? piScreenSamples(opts.screenText, { spread: Boolean(opts.spreadPiScreen) }) : {}),
+    ...launch,
     piLaunchCwd: agent === "pi" ? opts.termMeta?.launchCwd : undefined,
+    piResumed: opts.piResumed,
+    piTree: opts.piTree,
+    piInfo: opts.piInfo,
     copilotLaunchCwd: agent === "copilot" ? opts.termMeta?.launchCwd : undefined,
     selectedSessionId: opts.selectedSessionId ?? null,
     lastResolvedSession: opts.lastResolvedSession ?? null,
@@ -85,6 +105,7 @@ export async function fetchAgentSession(target: Target, opts: Lookup = {}): Prom
     maxTurns: opts.maxTurns ?? 40,
     searchHistory: opts.searchHistory,
     outputPage: opts.outputPage,
+    activityPage: opts.activityPage,
     verifyProject: opts.verifyProject || undefined,
     createdMs: opts.createdMs ?? null,
     resetAt: opts.resetAt ?? null,

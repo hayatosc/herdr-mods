@@ -11,6 +11,9 @@ export type Choice = {
 };
 export type Picker = {
   kind?: string;
+  terminalInput?: boolean;
+  inputHash?: number;
+  selectedCommand?: string | undefined;
   title?: string | null;
   lines: string[];
   options: Choice[];
@@ -18,7 +21,9 @@ export type Picker = {
   confirmKey?: string | null;
   position?: number | null;
   total?: number | null;
+  pages?: { up: boolean; down: boolean };
   cancelLabel?: string | null;
+  cancelKey?: "q" | "ctrl+o" | "ctrl+g" | "ctrl+u";
   notice?: string | null | undefined;
   currentLabel?: string;
   searchQuery?: string | undefined;
@@ -30,6 +35,9 @@ export type Dialog = { start: number; picker: Picker; privateFields?: boolean; s
 import type { modelMenu } from "./model-picker.ts";
 export type MenuBuilder = typeof modelMenu;
 export type Prompt = {
+  claudeInterrupt?: boolean;
+  piScrolled?: boolean;
+  piShell?: { command: string | null };
   sideChat?: boolean | undefined;
   approvalKind?: string | null | undefined;
   approvalLines: string[];
@@ -42,6 +50,7 @@ export type Telemetry = {
   model?: string | null | undefined;
   modelProvider?: string | null;
   activeModel?: string | null | undefined;
+  modelClipped?: boolean;
   context?: string | null | undefined;
   sessionUsage?: { value: string; model: string | null; provider: string | null } | null;
 };
@@ -56,23 +65,39 @@ export type Metadata = Prompt &
     agentKind: string;
     activity: string | null;
     conversationHint: string | null;
+    sessionSlot?: number;
+    copilotTimeline?: number;
+    copilotNew?: number;
+    visibleTurn?: { prompt: string; reply?: string };
     fingerprint: string[];
     statusKind: string | null;
     rawClean: string;
     fresh?: boolean;
+    openCodeTurn?: boolean;
+    openCodeHistory?: string[];
+    openCodeEnd?: { tail: string; interrupted: boolean };
+    piResumed?: boolean;
+    piStartup?: boolean;
+    piHistoryStart?: number;
+    piTree?: boolean;
+    piInfo?: { id: string; total: number; users: number; assistants: number };
     sideChat?: boolean | undefined;
     outputPreview?: string;
   };
 export type ParseOptions = {
+  columns?: number | undefined;
   agentKey?: string;
+  copilotStatusLine?: boolean | undefined;
   status?: string | null;
   statusKind?: string | null | undefined;
   sentPrompts?: (string | { text: string })[];
   expectPicker?: boolean | undefined;
   beforeReset?: string[] | null | undefined;
+  piBeforeChat?: { lines: string[]; completed: string[] } | null;
+  sideChatScreen?: string | null;
   detectRequests?: boolean;
 };
-export type Activity = { kind: string; title: string; detail: string | null };
+export type Activity = { kind: string; title: string; detail: string | null; result?: { status: string; text: string } };
 export type Assistant = { id: string; role: "assistant"; markdown: string; activities: Activity[]; duration: string | null };
 export type Parsed = {
   controlEpoch?: string;
