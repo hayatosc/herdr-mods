@@ -113,6 +113,39 @@ await test("a user bubble remeasures at each width without losing a live text se
   assert.ok(![...drawn.keys()].some((key) => key.startsWith("quote-")));
 });
 
+await test("file suggestions fit above a multiline composer when zoomed and while reading older messages", (t) => {
+  globalThis.drawn = new Map();
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+  });
+  const view = new Chat();
+  const draft = { start: 0, end: 1, query: "", prefix: "@" };
+  const revealed: number[] = [];
+  Object.assign(view, {
+    stickToBottom: false,
+    renderedComposerControls: { hasText: true, draft },
+    highlightedCommand: "23",
+    suggestList: { scroll_to_item: (i: number) => revealed.push(i) },
+  });
+  const items = Array.from({ length: 24 }, (_, i) => ({ id: String(i), name: "note-" + i }));
+  let updated = 0;
+  for (const [height, zoom, rows] of [
+    [640, 1, 9],
+    [200, 1, 6],
+    [201, 1.2, 4],
+    [26, 1, 1],
+  ] as const) {
+    view.zoom = zoom;
+    view.handleViewportSizeChange({ height, width: 600 }, { notify: () => updated++ });
+    view.renderSuggestions({}, draft, items, false);
+    const results = required(drawn.get("file-results"));
+    assert.equal(results.height, rows * 32);
+    results.resize({ width: 360, height: results.height * zoom }, { notify() {} });
+  }
+  assert.equal(updated, 4);
+  assert.deepEqual(revealed, [23, 23, 23, 23]);
+});
+
 await test("48 steps form one uninterrupted list and stale reads cannot populate another session", async (t) => {
   const source = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
   globalThis.drawn = new Map();
@@ -527,7 +560,7 @@ await test("a saved slash draft cannot consume keys used to select an answer", (
   const target = { address: "t4" };
   view.composerFocused = true;
   view.waitingForChoice = () => true;
-  view.slashTrigger = () => {
+  view.mentionTrigger = () => {
     throw new Error("Hidden draft was consulted");
   };
   assert.equal(view.handleMenuAction("complete", target, {}), false);
@@ -591,7 +624,13 @@ await test("Escape dispatches the visible safe cancellation before closing an ov
   assert.equal(key(picker, { stack: "main" }), true);
   assert.equal(key(picker, { overlay: "chat" }), true);
   assert.equal(key(picker, { overlay: "chat" }, true), true);
+  const root = required(drawn.get("agent-chat-root"));
+  assert.equal(root.context, "AgentChatDismiss");
+  cx.handled = false;
+  required(root.actions["agent-chat-dismiss-request"])({}, cx);
+  assert.equal(cx.handled, true);
   assert.deepEqual(sent, [
+    [active.address, "escape"],
     [active.address, "escape"],
     [active.address, "escape"],
   ]);
@@ -599,8 +638,46 @@ await test("Escape dispatches the visible safe cancellation before closing an ov
   assert.equal(key(reject, { stack: "main" }), false);
   assert.equal(key(interrupt, { stack: "main" }), false);
   assert.equal(key(reject, { overlay: "chat" }), true);
+  assert.notEqual(required(drawn.get("agent-chat-root")).context, "AgentChatDismiss");
   assert.deepEqual(closedChat, ["chat"]);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
+});
+
+await test("switching splits restores the selection and input focus in one post-render update", () => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t2", app: "pi" };
+  const range = { start: 2, end: 4 };
+  view.draftStore.saveDraft("t2", "次は🌸です", range);
+  const tasks: ((cx: object) => void)[] = [];
+  const cx = { timer: { after: (_ms: number, task: (cx: object) => void) => tasks.push(task) }, notify() {} };
+  let value = "",
+    selected = { start: 0, end: 0 };
+  const calls: unknown[] = [];
+  Object.assign(view, {
+    currentAddress: "t1",
+    composerFocused: true,
+    composer: {
+      value: () => value,
+      selected_range: () => selected,
+      set_selected_range: (range: typeof selected) => {
+        selected = range;
+      },
+      set_value: (next: string) => {
+        value = next;
+      },
+      focus: () => calls.push([value, selected]),
+    },
+    resolveActiveTarget: () => ({ active }),
+    isConversationTarget: () => true,
+    isChatShown: () => true,
+  });
+  view.switchTarget(active.address, cx);
+  view.syncControlFocus(active, true, cx);
+  assert.deepEqual(calls, []);
+  required(tasks.shift())(cx);
+  assert.deepEqual(calls, [["次は🌸です", range]]);
+  assert.equal(tasks.length, 0);
 });
 
 await test("a new control surface transfers a visible editor or its original stack terminal exactly once", (t) => {
@@ -665,9 +742,145 @@ await test("a new control surface transfers a visible editor or its original sta
   view.syncControlFocus(active, true, cx);
   choices = true;
   view.syncControlFocus(active, true, cx);
-  assert.equal(tasks.length, 2);
+  assert.equal(tasks.length, 1);
   tasks.splice(0).forEach((task) => task());
   assert.deepEqual(calls, ["root", "root", "root"]);
+});
+
+await test("a new question accepts typing as soon as it replaces this conversation's focused input", () => {
+  const active = { address: "t1", app: "pi" };
+  const view = new Chat();
+  const calls: string[] = [];
+  const cx = { timer: { after: () => calls.push("delayed") } };
+  Object.assign(view, {
+    controlFocus: { addr: "t1", surface: "editor" },
+    composerFocused: true,
+    composer: { value: () => "" },
+    answer: { editor: { focus: () => calls.push("answer") } },
+    handle: { is_focused: () => false },
+    isConversationTarget: () => true,
+    isChatShown: () => true,
+  });
+  view.syncControlFocus(active, true, cx);
+  view.syncControlFocus(active, true, cx);
+  assert.deepEqual(calls, ["answer"]);
+  Object.assign(view, { controlFocus: { addr: "t1", surface: "editor" }, composerFocused: false });
+  view.syncControlFocus(active, true, cx);
+  assert.deepEqual(calls, ["answer"]);
+});
+
+await test("a question arriving between keystrokes never submits the tail of a message as an answer", () => {
+  for (const delayed of [false, true]) {
+    const active = { address: "t1", app: "pi", status: "blocked", statusKind: "question" };
+    const view = new Chat();
+    const focused: string[] = [];
+    const cx = { notify() {}, timer: { after: (_ms: number, run: () => void) => run() } };
+    let draft = "";
+    const entry = { termParsed: { meta: { approvalKind: "pi-answer", approvalLines: ["Which release?"] } } };
+    let reading = delayed;
+    Object.assign(view, {
+      currentAddress: active.address,
+      controlFocus: { addr: active.address, surface: "editor" },
+      composerFocused: true,
+      composer: { value: () => draft, focus: () => focused.push("draft") },
+      handle: { focus: () => focused.push("choices"), is_focused: () => false },
+      entryOf: () => (reading ? null : entry),
+      resolveActiveTarget: () => ({ active }),
+      isConversationTarget: () => true,
+      isChatShown: () => true,
+    });
+    if (reading) view.syncControlFocus(active, true, cx);
+    draft = "Release ";
+    reading = false;
+    const editor = { focus: () => focused.push("answer"), value: () => "" };
+    Object.assign(view, { answer: { address: active.address, key: "q", editor }, answerEditor: editor });
+    view.syncControlFocus(active, true, cx);
+    draft += "12";
+    assert.deepEqual(focused, []);
+    assert.ok(view.composerControls().hasText);
+    view.sendMessage(cx);
+    assert.deepEqual(focused, ["answer"]);
+    assert.equal(view.composerControls().hasText, false);
+    assert.equal(draft, "Release 12");
+  }
+});
+
+await test("a question that reappears before the pending focus handoff keeps the keyboard", () => {
+  const active = { address: "t1", app: "pi" };
+  const view = new Chat();
+  const calls: string[] = [];
+  const tasks: (() => void)[] = [];
+  const cx = { timer: { after: (_ms: number, fn: () => void) => tasks.push(fn) } };
+  const answer = { editor: { focus: () => calls.push("answer") } };
+  let pending = false;
+  Object.assign(view, {
+    composerFocused: true,
+    handle: { focus: () => calls.push("root"), is_focused: () => false },
+    answer,
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => pending,
+    isConversationTarget: () => true,
+    isChatShown: () => true,
+  });
+  view.syncControlFocus(active, true, cx);
+  required(tasks.shift())();
+  Object.assign(view, { answer: null, composerFocused: false, answerFocused: true });
+  pending = true;
+  view.syncControlFocus(active, true, cx);
+  Object.assign(view, { answer, answerFocused: false });
+  pending = false;
+  view.syncControlFocus(active, true, cx);
+  assert.equal(tasks.length, 1);
+  required(tasks.shift())();
+  assert.deepEqual(calls, ["answer", "answer"]);
+  Object.assign(view, { answer: null });
+  pending = true;
+  view.syncControlFocus(active, true, cx);
+  assert.equal(tasks.length, 0);
+});
+
+await test("a transient terminal paste keeps the chat editor focused while blocking a second send", () => {
+  const view = new Chat();
+  const active = { address: "t1", app: "opencode", status: "idle" };
+  const cx = { timer: { after: (_ms: number, fn: () => void) => fn() } };
+  const calls: string[] = [];
+  Object.assign(view, {
+    composerFocused: true,
+    handle: { focus: () => calls.push("root"), is_focused: () => false },
+    composer: { focus: () => calls.push("editor") },
+    resolveActiveTarget: () => ({ active }),
+    isConversationTarget: () => true,
+    isChatShown: () => true,
+  });
+  const update = (value: string) => {
+    const screen = [" ┃", " ┃  " + value, " ┃", " ┃ QA Demo", " ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", " /…/repo"].join("\n");
+    const termParsed = parseTerminalOutput(screen, { agentKey: "opencode", status: "idle" });
+    setEntry(view, active.address, { termParsed });
+    view.syncControlFocus(active, true, cx);
+    return termParsed.meta.picker;
+  };
+  update("");
+  assert.ok(update("A prompt being pasted")?.terminalInput);
+  assert.ok(view.waitingForChoice(active));
+  update("");
+  assert.equal(view.waitingForChoice(active), false);
+  assert.deepEqual(calls, ["editor"]);
+});
+
+await test("an explicitly unsaved Pi session offers its terminal without prompting a history retry", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  t.after(() => Reflect.deleteProperty(globalThis, "visibleText"));
+  for (const args of [["--no-session"], [], ["--", "--no-session"], ["--model", "--no-session"], ["--session-dir", "--no-session"]]) {
+    const active = { address: "t7", app: "pi", foregroundArgv: ["pi", ...args], status: "idle", program: { key: "pi", agent: true } };
+    const { conv } = view.store.sync(active);
+    conv.lookup = { noSession: true };
+    globalThis.visibleText = [];
+    view.renderEmptyState({}, active, { pendingHistory: true });
+    assert.ok(visibleText.includes("Open Terminal"));
+    assert.equal(visibleText.includes("Pi is running without saved history"), args.length === 1);
+    assert.equal(visibleText.includes("Retry"), args.length !== 1);
+  }
 });
 
 await test("the composer exposes keyboard actions and the platform send shortcut", (t) => {
@@ -689,6 +902,7 @@ await test("the composer exposes keyboard actions and the platform send shortcut
   t.after(() => {
     Reflect.deleteProperty(globalThis, "drawn");
     Reflect.deleteProperty(globalThis, "testWindow");
+    Reflect.deleteProperty(globalThis, "visibleText");
     Reflect.deleteProperty(globalThis, "fileDrop");
   });
   for (const [platform, shortcut] of [
@@ -696,6 +910,9 @@ await test("the composer exposes keyboard actions and the platform send shortcut
     ["windows", "Ctrl+Enter"],
   ] satisfies [string, string][]) {
     globalThis.testWindow = { platform };
+    globalThis.visibleText = [];
+    view.renderEmptyState({}, active, null);
+    assert.ok(visibleText.some((hint) => hint.startsWith(shortcut + " sends")));
     view.renderComposer({}, active, null, {});
     assert.equal(required(drawn.get("chat-send-btn")).hint, `Send message (${shortcut})`);
     for (const [id, label] of [
@@ -725,6 +942,228 @@ await test("the composer exposes keyboard actions and the platform send shortcut
   assert.equal(required(drawn.get("chat-stop-btn")).tabStop, true);
   required(drawn.get("chat-send-btn")).click({}, {});
   assert.equal(sent, 1);
+  const conv = setEntry(view, active.address, null);
+  view.sendingTo.add(active.address);
+  hasText = true;
+  for (const delayed of [false, true]) {
+    required(conv.sending).delayed = delayed;
+    view.renderComposer({}, active, null, {});
+    const button = required(drawn.get("chat-send-btn"));
+    assert.equal(button.disabled, true);
+    assert.equal(button.label, button.hint);
+    assert.match(button.hint, delayed ? /Waiting for Herdr.*60s by default/ : /^Sending…$/);
+    button.click({}, {});
+    assert.equal(sent, 1);
+  }
+  view.sendingTo.delete(active.address);
+  view.renderComposer({}, active, null, {});
+  assert.equal(required(drawn.get("chat-send-btn")).disabled, false);
+  assert.equal(required(drawn.get("chat-send-btn")).hint, "Send message (Ctrl+Enter)");
+});
+
+await test("Escape dismisses an empty or failed file search before the dialog without intercepting Enter or Tab", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t7", app: "pi", status: "idle", cwd: "/project" };
+  view.currentAddress = active.address;
+  const draft = { start: 0, end: 4, query: "xyz" };
+  view.composerControls = () => ({ hasText: true, draft });
+  globalThis.drawn = new Map();
+  t.after(() => Reflect.deleteProperty(globalThis, "drawn"));
+  let dismissed = 0;
+  view.handleMenuAction = (action, target, _cx, fromMenu) => {
+    assert.equal(target, active);
+    assert.equal(fromMenu, true);
+    assert.equal(action, "dismiss");
+    dismissed++;
+    return true;
+  };
+  for (const state of [{ loading: false }, { loading: false, error: "Missing ripgrep" }, { loading: true }]) {
+    drawn.clear();
+    view.suggestions = () => ({ items: [], ...state });
+    view.renderComposer({}, active, null, {});
+    assert.ok(drawn.has("file-suggestions"));
+    const editor = required([...drawn].find(([id]) => id.startsWith("chat-editor-")))[1];
+    assert.equal(editor.context, state.loading ? "AgentChatFilePopup AgentChatResults" : "AgentChatFilePopup");
+    let stopped = false;
+    required(editor.actions["agent-chat-menu-dismiss"])({}, { stop_propagation: () => (stopped = true) });
+    assert.ok(stopped);
+  }
+  assert.equal(dismissed, 3);
+});
+
+await test("the editor keeps its press across turn completion but not across conversations", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  view.composerControls = () => ({ hasText: true });
+  const conv = setEntry(view, "t7", { sessionId: "first" });
+  globalThis.drawn = new Map();
+  t.after(() => Reflect.deleteProperty(globalThis, "drawn"));
+  const editor = (address: string, turn: number, status: string, processId = 10) => {
+    drawn.clear();
+    view.currentAddress = address;
+    view.renderComposer({}, { address, app: "pi", processId, turn, status }, null, {});
+    return required([...drawn.keys()].find((key) => key.startsWith("chat-editor-")));
+  };
+  const pressed = editor("t7", 40, "working");
+  assert.equal(editor("t7", 41, "done"), pressed);
+  assert.notEqual(editor("t8", 41, "done"), pressed);
+  assert.notEqual(editor("t7", 41, "done", 11), pressed);
+  conv.clear(null);
+  assert.notEqual(editor("t7", 41, "done"), pressed);
+});
+
+await test("narrow panes keep the command and send actions through a working turn and prioritize the send shortcut", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  view.currentAddress = "t7";
+  view.composerControls = () => ({ hasText: true });
+  globalThis.testWindow = { platform: "windows" };
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "testWindow");
+    Reflect.deleteProperty(globalThis, "visibleText");
+  });
+  for (const zoom of [1, 1.5]) {
+    view.zoom = zoom;
+    for (const width of [98, 274, 418, 610]) {
+      view.bodyWidth = width * zoom;
+      for (const status of ["working", "done"]) {
+        globalThis.drawn = new Map();
+        globalThis.visibleText = [];
+        view.renderComposer({}, { address: "t7", app: "pi", status }, { context: "0.8%/16k" }, {});
+        for (const name of ["attach-files", "chat-slash-btn", "chat-send-btn"]) assert.ok(drawn.has(name), name);
+        assert.equal(drawn.has("chat-stop-btn"), status === "working");
+        assert.equal(visibleText.includes("0.8%/16k"), width >= 418);
+        if (width === 98) assert.ok(!visibleText.some((label) => label.includes("Ctrl+Enter")));
+        if (width === 274 && status === "done") assert.ok(visibleText.includes("Ctrl+Enter send"));
+        if (width >= 418) assert.ok(visibleText.some((label) => label.includes("Ctrl+Enter send")));
+      }
+    }
+  }
+});
+
+await test("the slash button and keyboard match the current session check and preserve the unfinished query", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t7", app: "copilot", status: "done" };
+  view.currentAddress = active.address;
+  view.bodyWidth = 790;
+  view.composerFocused = true;
+  view.composer.value = () => "/mod";
+  view.composer.selected_range = () => ({ start: 4, end: 4 });
+  const entry = { messages: [] };
+  const conv = setEntry(view, active.address, entry);
+  globalThis.drawn = new Map();
+  globalThis.visibleText = [];
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "visibleText");
+  });
+  for (const checking of [true, false]) {
+    drawn.clear();
+    visibleText.length = 0;
+    conv.sessionCheck = checking ? { screenRead: true } : null;
+    view.renderComposer({}, active, entry, {});
+    assert.equal(visibleText.includes("Checking conversation…"), checking);
+    assert.equal(drawn.has("file-suggestions"), false);
+    assert.equal(required(drawn.get("chat-slash-btn")).disabled, checking);
+    assert.equal(required(drawn.get("chat-send-btn")).disabled, checking);
+    if (checking) {
+      assert.equal(view.handleMenuAction("activate", active, {}, true), false);
+      assert.equal(view.pendingSlash, null);
+    }
+  }
+});
+
+await test("a Copilot completion painted while Chat writes a command keeps keyboard focus in the message editor", () => {
+  const view = new Chat();
+  const active = { address: "t7", app: "copilot", status: "done" };
+  const screen =
+    "  ❯ /clear     Start fresh\n\n\n\n\n\n╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄\n┃ /clear [prompt]\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n Interactive · Manual Approval · /help show help     QA";
+  const termParsed = parseTerminalOutput(screen, { agentKey: active.app, status: active.status });
+  const conv = setEntry(view, active.address, { termParsed });
+  assert.equal(termParsed.meta.picker?.kind, "copilot-command");
+  assert.equal(view.focusChoice(active), true);
+  view.sendingTo.add(active.address);
+  assert.equal(view.focusChoice(active), false);
+  const reset = { conv, epoch: conv.epoch, owner: "s1", until: Date.now() + 9000 };
+  Object.assign(view, { resetCommand: reset });
+  view.sendingTo.delete(active.address);
+  assert.equal(view.focusChoice(active), false);
+  reset.until = 0;
+  assert.equal(view.focusChoice(active), true);
+});
+
+await test("a minimal Grok suggestion allows browsing and known menus while guarding shell input and unlisted commands", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t7", app: "grok", status: "done" };
+  view.currentAddress = active.address;
+  globalThis.drawn = new Map();
+  t.after(() => Reflect.deleteProperty(globalThis, "drawn"));
+  const termParsed = parseTerminalOutput("minimal · /help\n❯ Reply suggestion\nLocal QA · 136 / 200k (0%) · ctrl+o transcript", {
+    agentKey: active.app,
+    status: active.status,
+  });
+  const entry = { termParsed };
+  const conv = setEntry(view, active.address, entry);
+  assert.equal(view.focusChoice(active), false);
+  let draft = "hello";
+  view.composer.value = () => draft;
+  for (const [text, enabled] of [
+    ["hello", true],
+    ["", false],
+    ["/model", true],
+    ["/help", true],
+    ["/", true],
+    ["/clear", false],
+    ["/my-command", false],
+    [" /clear", false],
+    ["!ls", false],
+    ["次の質問", true],
+  ] as const) {
+    draft = text;
+    drawn.clear();
+    view.renderComposer({}, active, entry, {});
+    assert.equal(required(drawn.get("chat-send-btn")).disabled, !enabled, text);
+    assert.ok(drawn.has("chat-slash-btn"));
+  }
+  draft = "/mod";
+  view.composerFocused = true;
+  view.composer.selected_range = () => ({ start: 4, end: 4 });
+  drawn.clear();
+  view.renderComposer({}, active, entry, {});
+  assert.equal(drawn.has("file-suggestions"), false);
+  assert.equal(view.handleMenuAction("dismiss", active, { notify() {} }), true);
+  draft = "hello";
+  Object.assign(conv, { agentKey: active.app, screen: { controlScreen: "" } });
+  view.renderComposer({}, active, entry, {});
+  assert.equal(required(drawn.get("chat-send-btn")).disabled, true);
+});
+
+await test("a working agent offers Stop beside native text but not while a menu owns the keys", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t7", app: "opencode", status: "working" };
+  view.currentAddress = active.address;
+  view.composerControls = () => ({ hasText: true });
+  globalThis.drawn = new Map();
+  t.after(() => Reflect.deleteProperty(globalThis, "drawn"));
+  for (const [value, body, stop] of [
+    ["draft", "", true],
+    ["", "     Search commands                esc\n\n     Suggested\n ┃   Switch model   ctrl+x m", false],
+    ["", "", true],
+  ] as const) {
+    drawn.clear();
+    const screen = [body, "", " ┃", " ┃ " + value, " ┃", " ┃ QA Demo", " ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", "  ■⬝⬝⬝ esc interrupt"].join("\n");
+    const termParsed = parseTerminalOutput(screen, { agentKey: active.app, status: active.status });
+    const entry = { termParsed };
+    setEntry(view, active.address, entry);
+    view.renderComposer({}, active, entry, {});
+    assert.equal(drawn.has("chat-stop-btn"), stop, body);
+    assert.equal(required(drawn.get("chat-send-btn")).disabled, Boolean(body || value));
+  }
 });
 
 await test("a pending write cannot follow a different session resumed in the same CLI process and turn", async () => {
@@ -769,6 +1208,79 @@ await test("every picker harness hands its menu to the composer", () => {
     view.render({ notify() {} });
     assert.equal(shown, picker, kind);
   }
+});
+
+await test("a pending Codex command shows its warning above the saved draft until the turn finishes", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t7", app: "codex", status: "working" };
+  view.currentAddress = active.address;
+  view.composerFocused = true;
+  view.composer.value = () => "/review";
+  view.composer.selected_range = () => ({ start: 7, end: 7 });
+  globalThis.drawn = new Map();
+  globalThis.visibleText = [];
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "visibleText");
+  });
+  const render = (status: string | null) => {
+    drawn.clear();
+    visibleText.length = 0;
+    const target = { ...active, status };
+    view.syncHarness(target);
+    view.renderComposer({}, target, null, {});
+  };
+  const busy = "Wait for Codex to finish before using this command. Your draft is saved.";
+  view.syncHarness(active);
+  for (const ready of ["done", "idle"]) {
+    view.sendErrors.set(active.address, busy);
+    for (const status of ["working", null, "blocked"]) {
+      render(status);
+      assert.ok(visibleText.includes(busy));
+      assert.equal(drawn.has("file-suggestions"), false);
+    }
+    render(ready);
+    assert.equal(view.sendErrors.has(active.address), false);
+    assert.ok(!visibleText.includes(busy));
+    assert.equal(drawn.has("file-suggestions"), false);
+    assert.equal(view.composer.value(), "/review");
+    render("working");
+    assert.ok(!visibleText.includes(busy));
+  }
+  const running = "The agent is still working. Open Terminal to check its interrupt shortcut.";
+  view.sendErrors.set(active.address, running);
+  render("working");
+  assert.ok(visibleText.includes(running));
+  render("done");
+  assert.equal(view.sendErrors.has(active.address), false);
+  view.sendErrors.set(active.address, "Delivery was interrupted");
+  render("idle");
+  assert.ok(visibleText.includes("Delivery was interrupted"));
+  assert.equal(drawn.has("file-suggestions"), false);
+});
+
+await test("a reported agent failure shows its reason without offering a transcript retry", (t) => {
+  const view = new Chat();
+  view.init({}, { focus_handle: () => ({}), new: () => ({}) });
+  const active = { address: "t7", app: "pi", status: "error", agentError: "Compaction failed: Nothing to compact" };
+  view.currentAddress = active.address;
+  view.resolveActiveTarget = () => ({ active });
+  view.composerControls = () => ({ hasText: true });
+  globalThis.drawn = new Map();
+  globalThis.visibleText = [];
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "visibleText");
+  });
+  view.renderComposer({}, active, null, {});
+  assert.ok(visibleText.includes(active.agentError));
+  assert.equal(drawn.has("chat-retry-read"), false);
+  visibleText.length = 0;
+  view.renderComposer({}, { ...active, status: "idle", agentError: null }, { error: "Read failed" }, {});
+  assert.ok(visibleText.includes("Read failed"));
+  assert.ok(!visibleText.includes(active.agentError));
+  assert.ok(drawn.has("chat-retry-read"));
 });
 
 await test("the composer stays visible while a native picker is open", (t) => {

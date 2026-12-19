@@ -63,7 +63,17 @@ await test("native shells and TUIs keep their pane, including after an agent lea
   assert.deepEqual(calls, [["pane.focus", { terminal: "t1" }]]);
   required(fixture.focus).terminal = "t1";
   assert.equal(chat.preferredChild(chat.resolveActiveTarget().active), "chat");
-  for (const name of ["-zsh", "/usr/bin/vim", "C:\\Windows\\pwsh.exe"]) {
+  for (const name of [
+    "-zsh",
+    "/usr/bin/vim",
+    "/usr/bin/vim.basic",
+    "nano",
+    "/usr/bin/hx",
+    "helix.exe",
+    "micro",
+    "emacsclient",
+    "C:\\Windows\\pwsh.exe",
+  ]) {
     required(required(required(fixture.terminals)[0]).foreground).name = name;
     assert.equal(chat.preferredChild(chat.resolveActiveTarget().active), "main");
   }
@@ -125,6 +135,49 @@ await test("a tab of mod panes only shows no chat, though focus still names anot
   assert.equal(required(chat.resolveActiveTarget().active).address, "t9");
 });
 
+await test("returning from the terminal restores keyboard focus once even when the hidden chat missed every frame", () => {
+  const toggle = new Chat(),
+    chat = new Chat();
+  const active = { address: "t1", app: "pi", processId: 42, foregroundName: "pi", program: { agent: true } };
+  const timers: Tick[] = [];
+  const cx = { notify() {}, spawn() {}, timer: { after: (_ms: number, fn: Tick) => timers.push(fn) } };
+  const layout = { id: "test-stack", active: "chat" };
+  const fixture: Fixture = { props: { stack: layout.id }, layout, focus: { terminal: "t1" }, run: () => (layout.active = "chat") };
+  Object.assign(globalThis, { fixture });
+  let count = 0;
+  Object.assign(chat, {
+    currentAddress: active.address,
+    handle: { is_focused: () => false },
+    resolveActiveTarget: () => ({ active }),
+    waitingForChoice: () => false,
+    focusEditor: () => count++,
+  });
+  seed(chat, active);
+  chat.listenForCommands(cx);
+  toggle.resolveActiveTarget = () => ({ active });
+  const frame = () => {
+    chat.syncControlFocus(active, true, cx);
+    timers.splice(0).forEach((cb) => cb(cx));
+  };
+  frame();
+  frame();
+  assert.equal(count, 1);
+  toggle.rawChoices = new ComposerState(null);
+  toggle.rawChoices.write("terminal-view", active.address, toggle.rawOwner(active));
+  layout.active = "main";
+  toggle.scheduleStackSync(layout, active, cx);
+  toggle.switchStack("chat", cx);
+  assert.equal(count, 2);
+  frame();
+  frame();
+  assert.equal(count, 2);
+  layout.active = "main";
+  active.processId++;
+  toggle.switchStack("chat", cx);
+  assert.equal(count, 2);
+  chat.close();
+});
+
 await test("the stack controller rechecks deferred selection, keeps explicit terminal choices by process, and leaves shells in the terminal", () => {
   const view = new Chat();
   view.rawChoices = new ComposerState(null);
@@ -172,6 +225,12 @@ await test("the stack controller rechecks deferred selection, keeps explicit ter
   assert.equal(view.preferredChild({ ...agent, processId: 99 }), "chat");
   view.switchStack("toggle", cx);
   assert.equal(view.preferredChild(agent), "chat");
+  view.switchStack("terminal", cx);
+  const before = calls.length;
+  view.switchStack("chat", cx);
+  view.switchStack("chat", cx);
+  assert.equal(stack.active, "chat");
+  assert.deepEqual(calls.slice(before), [["layout.select", { stack: stack.id, child: "chat" }]]);
 });
 
 await test("palette commands go to the open chat dialog, and a command reaches the shown terminal's own editor", async (t) => {
@@ -205,13 +264,16 @@ await test("palette commands go to the open chat dialog, and a command reaches t
     }
   };
   const broadcast = (cmd: string) => deliver(cmd, stack.active === "main" ? [controller] : [controller, background]);
+  let input = "";
   const fixture: Fixture = {
     layout: stack,
+    terminals: [{ address: active.address, report: { app: "codex", state: "idle" }, foreground: { name: "codex", pid: 34 } }],
     run(name: string, args: object) {
       calls.push(name);
       if (name === "layout.select") if ("child" in args && typeof args.child === "string") stack.active = args.child;
     },
     hc: async (args: string[]) => {
+      if (args[0] === "read") return { code: 0, stdout: "› " + input + "\n\n GPT-5 · /repo" };
       calls.push(args.join(" "));
       return { code: 0, stdout: "" };
     },
@@ -228,11 +290,18 @@ await test("palette commands go to the open chat dialog, and a command reaches t
   assert.deepEqual(calls, []);
   assert.deepEqual(timers, []);
   dialog.close();
+  assert.deepEqual(calls, ["agent-chat.sync-draft"]);
+  calls.length = 0;
   // The shown terminal's own editor takes the command; the stack stays put.
   broadcast("slash");
   await required(spawned.pop())(cx);
   assert.equal(stack.active, "main");
   assert.deepEqual(calls, ["pane.focus", "keys r/t1 /"]);
+  calls.length = 0;
+  input = "unfinished";
+  broadcast("slash");
+  await required(spawned.pop())(cx);
+  assert.deepEqual(calls, ["pane.focus"]);
   calls.length = 0;
   select(dialog);
   dialog.listenForCommands(cx);
@@ -299,16 +368,26 @@ await test("quoting an excerpt replaces the selected draft text in one native ed
     composer: {
       value: () => value,
       selected_range: () => range,
+      set_selected_range: (r: typeof range) => {
+        assert.notDeepEqual(r, range);
+        range = r;
+      },
       focus() {},
       replace: (text: string) => {
         edits.push(text);
         value = value.slice(0, range.start) + text + value.slice(range.end);
+        range = { start: range.start + text.length, end: range.start + text.length };
       },
     },
   });
   view.appendContext("> 引用", { notify() {} });
   assert.deepEqual(edits, ["\n> 引用"]);
   assert.deepEqual(saved, ["前📝\n\n> 引用\n\n後"]);
+  assert.equal(range.start, value.indexOf("後"));
+  range = { start: value.length, end: value.length };
+  view.appendContext("> reply🌿", { notify() {} });
+  assert.equal(value, "前📝\n\n> 引用\n\n後\n\n> reply🌿\n\n");
+  assert.equal(range.start, value.length);
 });
 
 await test("machine-local labels on a remote child resolve to that machine's workspace", () => {
@@ -377,6 +456,12 @@ await test("attachments use the returned destination on the target, retain parti
   await required(tasks.shift())(cx);
   assert.equal(calls.length, 2);
   assert.equal(view.attachingTo.size, 0);
+  active = request;
+  fixture.hc = () => ({ code: 0, stdout: '{"path":' });
+  view.attachFiles(active, cx, ["C:/partial.txt"]);
+  await required(tasks.shift())(cx);
+  assert.deepEqual(added, ["Attached file: /received/file_1"]);
+  assert.equal(view.sendErrors.get(active.address), "partial.txt: Invalid or incomplete file transfer response.");
   active = { address: "t7", app: "pi", processId: 77 };
   view.currentAddress = active.address;
   seed(view, active);

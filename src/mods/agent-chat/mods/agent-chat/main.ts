@@ -2,14 +2,22 @@ import type { Context, Entity, Size, ScrollWheelEvent, ClickEvent } from "gpui-k
 import type { Stack, Target, Live } from "./core/target.ts";
 import type { Conversation } from "./core/conversation.ts";
 import type { Activity, ActivityGroup, Entry, Message, Output, Page, Position, Receipt, Step, Questions } from "./core/types.ts";
-import type { Request, Action } from "./screen/terminal-action.ts";
+import type { Request, Action, ScreenPurpose } from "./screen/terminal-action.ts";
 import type { Picker, Prompt } from "./screen/types.ts";
 import type { Scope } from "./chat/composer-state.ts";
 import { chatTheme, type Theme } from "./ui.ts";
-import { isRecord, text as stringValue, field } from "../../../../shared/decode.ts";
+import { isRecord, text as stringValue, field, parseResponse } from "../../../../shared/decode.ts";
 type Editor = ReturnType<typeof TextareaState.new>;
-type Answer = Scope & { address: string; editor: Editor };
-type Mention = NonNullable<ReturnType<typeof parseFileMention>>;
+type Answer = Scope & { address: string; editor: Editor; earlyPi: { turn: number; pid: number; prompt: Prompt } | null };
+type Mention = NonNullable<ReturnType<typeof parseFileMention>> & { slash?: boolean };
+type CommandTransfer = {
+  overlay: string;
+  address: string;
+  value: string;
+  previous?: string;
+  current: () => boolean;
+  target: Request | null;
+};
 type Suggestion = ReturnType<typeof matchingFiles>[number];
 type FileIndex = {
   paths: string[];
@@ -51,11 +59,25 @@ function props() {
     stack: stringValue(p.stack) || null,
     overlay: stringValue(p.overlay),
     typed: stringValue(p.typed),
+    attached: p.attached === true,
+    child: typeof p.child === "number" && Number.isSafeInteger(p.child) && p.child > 0 ? p.child : null,
+    copilotStatusLine: p.copilotStatusLine === true,
     terminal: stringValue(p.terminal),
+    origin:
+      isRecord(p.origin) && typeof p.origin.pane === "string" && typeof p.origin.height === "number"
+        ? { pane: p.origin.pane, agent: p.origin.agent === true, height: p.origin.height }
+        : null,
+    source: isRecord(p.source)
+      ? {
+          owner: stringValue(p.source.owner),
+          state: stringValue(p.source.state) || undefined,
+          turn: typeof p.source.turn === "number" ? p.source.turn : undefined,
+        }
+      : null,
   };
 }
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, Button, Input, InputState, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
+import { h_flex, v_flex, Button, Input, InputState, Popup, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
   agents,
   terminals,
@@ -64,7 +86,6 @@ import {
   pickFiles,
   focused,
   exec,
-  writeTextFile,
   checking,
   hc,
   layout,
@@ -77,13 +98,23 @@ import {
   nextCommand,
   terminalRows,
   readTextFile,
+  writeTextFile,
   shared,
   setShared,
 } from "herdr";
-import { ConversationFilter, harnessIdentity, liveSnapshot, resolveActive, targetRecord } from "./core/target.ts";
+import {
+  ConversationFilter,
+  claudeProgram,
+  harnessIdentity,
+  launcherKey,
+  liveSnapshot,
+  resolveActive,
+  targetRecord,
+} from "./core/target.ts";
 import { ConversationStore, composeEntry, conversationField } from "./core/conversation.ts";
 import { ConversationSync } from "./core/sync.ts";
 import { TranscriptCache } from "./core/transcript-cache.ts";
+import { ACTIVITY_PAGE_SIZE, ActivityReader } from "./chat/activity-reader.ts";
 import { conversationProgress } from "./chat/conversation-progress.ts";
 import { createPromptReceipt } from "./chat/prompt-receipts.ts";
 import {
@@ -96,22 +127,24 @@ import {
   transcriptRows,
   transcriptWindow,
 } from "./chat/transcript-state.ts";
-import { ACTIVITY_PAGE_SIZE, ActivityReader } from "./chat/activity-reader.ts";
-import { launchSessionOptions } from "./agents/launch-options.ts";
-
 import {
+  canInterrupt,
+  confirmCommand,
+  grokSuggestion,
   isInfoPanel,
   pickerPageSteps,
   pickerRowAvailable,
   promptDismissKey,
   resolveActionRequest,
   sendVerifiedAction,
+  STILL_WORKING,
+  unfinishedCommand,
 } from "./screen/terminal-action.ts";
 import {
   copilotPermissionLines,
+  hasAnswerField,
   isClaudeRequest,
   isPiRequest,
-  hasAnswerField,
   questionDraftScope,
   requestControls,
   requestIdentity,
@@ -126,35 +159,59 @@ import {
   parseFileMention,
   projectFiles,
 } from "./chat/files.ts";
-import { ComposerState } from "./chat/composer-state.ts";
-import { terminalResetBaseline } from "./screen/terminal-parser.ts";
+import { ComposerState, draftOwner, type Draft, type DraftUpdate } from "./chat/composer-state.ts";
 import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.ts";
 import { nextFilePage } from "./agents/python-helper.ts";
 import { foregroundProgram } from "./agents/agent-detect.ts";
+import { agentOwner, windowsAgent } from "../../../../shared/terminal-owner.ts";
+import { terminalEditor } from "../../../../shared/terminal-editor.ts";
+import { launchSessionOptions } from "./agents/launch-options.ts";
 import { icon, programIcon, actionButton, chatButton } from "./ui.ts";
 import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.ts";
-import { DrawerBar, keyFor, openCommandDrawer } from "./ui/command-drawer.ts";
+import {
+  DrawerBar,
+  type DrawerSource,
+  commandSource,
+  attachedCommand,
+  drawerSlash,
+  openCommandDrawer,
+  pressTerminalKeys,
+  typeCommand,
+  writeCommand,
+} from "./ui/command-drawer.ts";
+import {
+  isCommandName,
+  CODEX_BUSY,
+  menuCommand,
+  copilotSubcommand,
+  editorCommand,
+  hcKey,
+  resetsConversation,
+  submittedCommand,
+  canDismissGrokSuggestion,
+} from "./chat/slash.ts";
 import { LivePartView } from "./ui/live-part-view.ts";
 import { HEIGHT, RADIUS, TEXT } from "../../../../shared/look.ts";
 import {
   cachedUserMarkdown,
-  assistantCopyText,
   cachedAssistantMarkdown,
-  liveQuestion,
+  assistantCopyText,
   summarizeActivities,
+  liveQuestion,
   messageViewKey,
   planStartsOpen,
   SPIN,
   STATUS_LABEL,
 } from "./chat/chat-helpers.ts";
-import { machineOf, TurnCompletedBeforeSend, waitForCompletedTurn } from "../../../../shared/terminal-io.ts";
-import { DeliveryScope, prepareMessage } from "../../../../shared/message-delivery.ts";
-import { grokWindowsText } from "../../../../shared/grok-editor.ts";
-import { agentOwner } from "../../../../shared/terminal-owner.ts";
 import { findNode, targetDisplayName } from "./core/target.ts";
+import { machineOf, TurnCompletedBeforeSend, waitForCompletedTurn } from "../../../../shared/terminal-io.ts";
 import { controlEpoch, pendingBlockedRequest } from "./core/sync.ts";
 import { detachFromBottom, followOutput, nearBottom, scrollWheel } from "./chat/scroll.ts";
 import { readView } from "./core/screen.ts";
+import { EditorFocus } from "../../../../shared/editor-focus.ts";
+import { DeliveryScope, prepareMessage } from "../../../../shared/message-delivery.ts";
+import { GROK_PASTE, grokWindowsText } from "../../../../shared/grok-editor.ts";
+import { pathLabel } from "../../../../shared/paths.ts";
 
 const MENU_KEYS: Record<string, string> = {
   up: "previous",
@@ -169,34 +226,39 @@ let editorKeysInstalled = false;
 // Herdr broadcasts named commands to every shown copy, including the layout
 // behind a dialog. Overlay ids arrive in props, and close() also runs on Esc.
 const commandDialogs: AgentChat[] = [];
+const stackChats = new Map<string, AgentChat>();
+const liveDrafts = new Map<string, DraftUpdate>();
 
-const SUGGEST_LIST_H = 288;
 const SUGGEST_ROW_H = 32;
-// The harness's own reset commands; a reset clears the chat before the new transcript exists.
-const RESET_COMMAND = /^\/(?:clear|new|reset)$/;
 const POLL_ACTIVE_MS = 100;
 const POLL_IDLE_MS = 500;
-
+const RESET_WAIT_MS = 9000;
 const sendShortcut = () => (window()?.platform === "macos" ? "⌘ Enter" : "Ctrl+Enter");
+const selectedAll = (draft: Draft, range = draft.range) => range?.start === 0 && range.end === draft.value.length;
 
 export default class AgentChat extends View {
+  editorFocus = new EditorFocus();
   drawer?: DrawerBar;
+  #insertedSlash: ReturnType<typeof drawerSlash> = null;
   handle!: ReturnType<Context["focus_handle"]>;
   scroll!: ReturnType<typeof ScrollHandle.new>;
   suggestList!: ReturnType<typeof ScrollHandle.new>;
-  composer!: Editor;
   pickerList!: ReturnType<typeof ScrollHandle.new>;
-  pickerCursor: string | null = null;
   outputScroll!: ReturnType<typeof ScrollHandle.new>;
   outputSnapshot: ReturnType<typeof followOutput> | null = null;
+  pickerCursor: string | null = null;
+  composer!: Editor;
   answerEditor!: Editor;
   answer: Answer | null = null;
   answerScreen: { address: string | undefined; key: string | null; verified: boolean; editable: boolean } | null = null;
   rawChoices?: ComposerState;
   draftStore!: ComposerState;
   transcripts!: TranscriptCache;
-  draftSnapshot: ReturnType<ComposerState["draft"]> = null;
-  cacheDirty = new Set<Conversation>();
+  #draftSnapshot: Draft | null = null;
+  #restoring = new Map<Editor, Draft>();
+  #editorUpdates: ((cx: Context) => void)[] = [];
+  cacheDirty = new Map<Conversation, boolean>();
+  previousAddress: string | null = null;
   fileIndexes = new Map<string, FileIndex>();
   rowHeights = new Map<string, number>();
   rowWindow: ReturnType<typeof transcriptWindow> = null;
@@ -214,8 +276,8 @@ export default class AgentChat extends View {
   restorePosition: Position | null = null;
   copied: { key: string } | null = null;
   turnDurations = new Map<string, string>();
-  dismissedTrigger: Mention | null = null;
-  controlFocus?: { addr: string | null | undefined; surface: string | null | undefined; fromTerminal: boolean };
+  #dismissedTrigger: (Mention & { value: string; completed: boolean }) | null = null;
+  controlFocus?: { addr: string | null | undefined; surface: string | null | undefined; fromTerminal: boolean; pending: boolean };
   quoteSelection: { key: string; viewId: string; markdown: string; text: string; available: () => boolean } | null = null;
   outputReaders = new WeakMap<Conversation, Reader>();
   activityReaders = new WeakMap<Conversation, Map<string, ActivityReader>>();
@@ -231,7 +293,6 @@ export default class AgentChat extends View {
   isTogglePart = false;
   composerFocused = false;
   answerFocused = false;
-  lastAnswerHasText = false;
   stackSyncPending = false;
   closingForShell = false;
   cacheScheduled = false;
@@ -252,14 +313,19 @@ export default class AgentChat extends View {
   scrollLockUntil = 0;
   scrollSettleGen = 0;
   sendSerial = 0;
+  pendingSlash: { address: string; value: string; automatic: boolean } | null = null;
+  #slashTransfer: CommandTransfer | null = null;
   viewportHeight = 0;
 
   // Conversation state exists before init so every method can rely on it.
-  private deliveries = new DeliveryScope();
   store = new ConversationStore();
   conversationFilter = new ConversationFilter();
+  agentChild: { key: string; pid?: number | null; argv?: string[] } | null = null;
   sendErrors = conversationField(this.store, "error");
   sendingTo = conversationField(this.store, "sending");
+  private deliveries = new DeliveryScope();
+  private pendingDrafts = new Set<() => void>();
+  private resetCommand: { conv: Conversation; epoch: number; owner: string; until: number } | null = null;
   attachingTo = conversationField(this.store, "attaching");
   sendingAnswers = conversationField(this.store, "sendingAnswer");
   readingPositions = conversationField(this.store, "readingPosition");
@@ -292,114 +358,88 @@ export default class AgentChat extends View {
     }
 
     this.handle = cx.focus_handle();
-    this.pickerList = ScrollHandle.new();
-    this.outputScroll = ScrollHandle.new();
     this.scroll = ScrollHandle.new();
     this.composer = TextareaState.new({
       placeholder: "Write a message…",
       rows: 1,
     });
     this.composer.set_auto_grow(1, 6);
-    this.composerFocused = false;
     this.answerEditor = TextareaState.new({ placeholder: "Answer this question…", rows: 1 });
     this.answerEditor.set_auto_grow(1, 6);
 
-    this.currentAddress = null;
-    this.expandedDetails = new Set();
-    this.sendSerial = 0;
     this.suggestList = ScrollHandle.new();
-    this.highlightedCommand = null;
-    this.dismissedTrigger = null;
-    this.draftStore = new ComposerState(checking() ? null : localStorage);
+    this.pickerList = ScrollHandle.new();
+    this.outputScroll = ScrollHandle.new();
+    this.draftStore = checking() ? new ComposerState(null) : new ComposerState(localStorage, liveDrafts);
     this.transcripts = new TranscriptCache(checking() ? null : localStorage);
-    this.cacheDirty = new Set();
     this.store.onCreate = (conv, target) => {
       const session = this.transcripts.restore(conv);
       if (!session) return;
       conv.session = session;
+      conv.lastResolvedSession = session.id;
       conv.entry = composeEntry(conv, target);
     };
-    this.fileIndexes = new Map();
-    this.copied = null;
-    this.fastPollUntil = 0;
-    this.pollDue = 0;
-    this.pollGen = 0;
-    this.prefetching = false;
-    this.rowSizeNotifyScheduled = false;
-    this.frameSnapshot = null;
-    this.paused = false;
-    this.lastSeenSeq = null;
     this.stickToBottom = true;
     this.pendingScrollBottom = true;
-    this.scrollLockUntil = 0;
-    this.lastRowCount = 0;
-    this.rowHeights = new Map();
-    this.openTerminalOutput = null;
-    this.viewportHeight = 0;
-    this.scrollSettleGen = 0;
     this.livePill = cx.new(LivePartView, { draw: () => this.drawStatusPill() });
     this.liveOutput = cx.new(LivePartView, { draw: () => this.drawLiveOutput() });
-    this.liveDrawn = { pill: null, output: null };
-    this.liveSyncScheduled = false;
 
     this.composer.on("change", (_e, cx) => {
-      if (this.handOffSlash(cx)) return;
+      if (!this.#dismissedTrigger?.completed) this.#dismissedTrigger = null;
+      const before = this.#draftSnapshot;
+      const automatic =
+        this.pendingSlash?.automatic ||
+        (this.composer.value() === "/" && !this.#restoring.has(this.composer) && (!before?.value || selectedAll(before)));
+      this.pendingSlash = null;
       this.saveCurrentDraft();
       const clearError = this.sendErrors.has(this.currentAddress);
       const clearHighlight = this.highlightedCommand !== null;
       this.sendErrors.delete(this.currentAddress);
-      this.dismissedTrigger = null;
       this.highlightedCommand = null;
       const controls = this.composerControls();
+      if (this.composerFocused && !this.answer) {
+        if (this.#slashTransfer?.target) this.extendCommand();
+        else if (automatic && controls.draft?.slash) this.startCommand(this.active(), cx, true);
+      }
       if (controls.draft || this.renderedComposerControls?.draft) {
         this.suggestList.scroll_to_item(0);
       }
-      if (clearError || clearHighlight) cx.notify();
+      if (clearError || clearHighlight || before?.unconfirmed) cx.notify();
       else this.notifyComposerControls(cx, controls);
     });
     this.composer.on("focus", (_e, cx) => {
       this.composerFocused = true;
+      if (this.currentAddress) this.editorFocus.focus("agent-chat", this.currentAddress, "composer");
       if (this.controlFocus?.surface === "editor") this.controlFocus.fromTerminal = false;
       cx.notify();
     });
     this.composer.on("blur", (_e, cx) => {
+      this.editorFocus.blur("composer");
+      this.pendingSlash = null;
       this.saveCurrentDraft();
       this.composerFocused = false;
-      this.dismissedTrigger = this.mentionTrigger() ?? this.dismissedTrigger;
-      cx.notify();
-    });
-    this.composer.on("paste_other", (_e, cx) => {
-      const { active } = this.resolveActiveTarget();
-      if (
-        !active ||
-        active.address !== this.currentAddress ||
-        this.answer ||
-        this.waitingForChoice(active) ||
-        this.sendErrors.has(active.address)
-      )
-        return;
-      this.sendErrors.set(
-        active.address,
-        "Drop a file here or choose Add file references. For a clipboard image, save it as a file or paste it in the terminal.",
-      );
+      const transfer = this.#slashTransfer;
+      if (transfer?.target) {
+        this.#slashTransfer = null;
+        if (transfer.current()) this.finishDraft(transfer.address, transfer.value);
+      }
+      this.dismissMention();
       cx.notify();
     });
     this.answerEditor.on("change", (_e, cx) => {
       if (!this.answer) return;
       this.saveAnswer();
-      const hadError = this.sendErrors.delete(this.answer.address);
-      const hasText = Boolean(this.answerEditor.value().trim());
-      if (hadError || this.lastAnswerHasText !== hasText) {
-        this.lastAnswerHasText = hasText;
-        cx.notify();
-      }
+      if (this.sendErrors.delete(this.answer.address)) cx.notify();
+      else this.notifyComposerControls(cx);
     });
     this.answerEditor.on("focus", (_e, cx) => {
       this.answerFocused = true;
+      if (this.currentAddress) this.editorFocus.focus("agent-chat", this.currentAddress, "answer");
       if (this.controlFocus?.surface === "answer") this.controlFocus.fromTerminal = false;
       cx.notify();
     });
     this.answerEditor.on("blur", (_e, cx) => {
+      this.editorFocus.blur("answer");
       this.answerFocused = false;
       this.saveAnswer();
       cx.notify();
@@ -413,14 +453,15 @@ export default class AgentChat extends View {
       const bindings = Object.entries(MENU_KEYS).map(([keystroke, action]) => ({
         keystroke,
         action: `agent-chat-menu-${action}`,
-        context: "AgentChatMenu > Input",
+        context: action === "dismiss" ? "AgentChatFilePopup > Input" : "AgentChatResults > Input",
       }));
       for (const keystroke of ["ctrl-enter", "cmd-enter"]) {
-        for (const context of ["AgentChatComposer > Input", "AgentChatMenu > Input"]) {
+        for (const context of ["AgentChatComposer > Input", "AgentChatFilePopup > Input"]) {
           bindings.push({ keystroke, action: "agent-chat-send", context });
         }
       }
       bindings.push({ keystroke: "escape", action: "agent-chat-dismiss-picker", context: "AgentChatPicker > Input" });
+      bindings.push({ keystroke: "escape", action: "agent-chat-dismiss-request", context: "AgentChatDismiss" });
       cx.bind_keys(bindings);
       editorKeysInstalled = true;
     }
@@ -437,25 +478,48 @@ export default class AgentChat extends View {
   }
 
   listenForCommands(cx: Context) {
-    if (props()?.overlay) commandDialogs.push(this);
+    const { stack, overlay } = props();
+    if (overlay) {
+      this.editorFocus.openDialog();
+      commandDialogs.push(this);
+    } else if (stack && !this.isTogglePart) stackChats.set(stack, this);
     cx.spawn(async (cx) => {
       for (;;) this.handleCommand(await nextCommand(), cx);
     });
   }
 
   close() {
+    if (this.drawer) return this.drawer.dispose();
     const stopped = this.deliveries.close();
+    if (this.pendingDrafts.size) this.saveCurrentDraft();
+    for (const restore of this.pendingDrafts) restore();
+    this.pendingDrafts.clear();
     this.pollGen++;
+    this.flushCache();
     this.store?.retireAll();
+    for (const [stack, view] of stackChats) if (view === this) stackChats.delete(stack);
     const index = commandDialogs.indexOf(this);
-    if (index >= 0) commandDialogs.splice(index, 1);
+    const restore = this.editorFocus.close();
+    if (index >= 0) {
+      commandDialogs.splice(index, 1);
+      run("agent-chat.sync-draft");
+      if (restore) run(restore);
+    }
     if (this.publishesToFiles() && shared(CHAT_KEY)) setShared(CHAT_KEY, null);
     return stopped;
   }
 
-  /** Only the layout's chat talks to the Files panel; dialogs and the toggle do not. */
   publishesToFiles() {
     return !checking() && !props()?.overlay && !this.isTogglePart && !this.drawer;
+  }
+
+  acceptsFiles(active: Target) {
+    return (
+      !this.conversation(active.address)?.sessionCheck &&
+      active.status !== "blocked" &&
+      !this.answer &&
+      (!this.waitingForChoice(active) || Boolean(this.entryOf(active.address)?.termParsed?.meta?.picker))
+    );
   }
 
   syncFilesPanel(active: Target | null, cx: Context) {
@@ -492,20 +556,65 @@ export default class AgentChat extends View {
   }
 
   handleCommand(cmd: string, cx: Context) {
+    const slash = this.#insertedSlash;
+    if (cmd.startsWith("command-ready-")) {
+      const input = cmd.slice("command-ready-".length);
+      if (input === this.#slashTransfer?.overlay || input === slash?.overlay) DrawerBar.enter(input, cx);
+      return;
+    }
+    if (slash && cmd === "command-cancelled-" + slash.overlay) this.#insertedSlash = null;
+    if (slash && cmd === "command-closed-" + slash.overlay && !slash.pending) {
+      cx.spawn(async (cx) => {
+        slash.pending = slash.clear(cx, () => this.#insertedSlash === slash).catch(() => false);
+        cx.notify();
+        await slash.pending;
+        if (this.#insertedSlash !== slash) return;
+        this.#insertedSlash = null;
+        if (this.currentAddress !== slash.address) return;
+        this.fastPollUntil = Math.max(this.fastPollUntil, Date.now() + 1000);
+        this.refresh(cx);
+        cx.notify();
+      });
+      return;
+    }
+    if (cmd === "sync-draft") {
+      if (!this.isTogglePart && this.currentAddress && this.draftStore.changed(this.currentAddress)) cx.notify();
+      return;
+    }
+    const transfer = this.#slashTransfer;
+    if (transfer && (cmd === "command-entered-" + transfer.overlay || cmd === "command-cancelled-" + transfer.overlay)) {
+      // The composer can still receive text while the terminal dialog mounts.
+      if (transfer.target && cmd === "command-entered-" + transfer.overlay) return;
+      this.#slashTransfer = null;
+      if (cmd === "command-entered-" + transfer.overlay && transfer.current()) this.finishDraft(transfer.address, transfer.value);
+      cx.notify();
+      return;
+    }
     // Open Terminal targets the layout controller even while the overlay that
     // issued it is closing. All other commands belong to the frontmost chat.
     const dialog = commandDialogs.at(-1);
     if (dialog && dialog !== this && cmd !== "terminal") return;
+    if (cmd.startsWith("restore-editor-")) {
+      if (
+        this.currentAddress &&
+        this.editorFocus.accepts("agent-chat", cmd, this.currentAddress) &&
+        this.isChatShown() &&
+        window()?.active !== false &&
+        this.active()?.address === this.currentAddress
+      )
+        this.focusEditor();
+      return;
+    }
     if (this.isTogglePart) {
       if (["toggle", "terminal"].includes(cmd)) this.switchStack(cmd, cx);
       else if (cmd === "slash") this.typeIntoShownTerminal("/", cx);
     } else if (cmd === "focus") {
-      this.focusEditor();
+      if (this.isChatShown() && window()?.active !== false) this.focusEditor();
       cx.notify();
     } else if (cmd === "slash") {
-      this.openCommands(this.resolveActiveTarget().active, "/");
+      this.startCommand(this.active(), cx);
     } else if (cmd === "toggle" && !props()?.stack) {
-      this.openUnderlyingTerminal(this.resolveActiveTarget().active);
+      this.openUnderlyingTerminal(this.active());
       cx.notify();
     }
   }
@@ -515,11 +624,31 @@ export default class AgentChat extends View {
   }
 
   buildTargetRecord(address: string, live = this.liveData()) {
-    return targetRecord(live, address);
+    return this.withChild(targetRecord(live, address));
+  }
+
+  childOf(target: Target) {
+    return target.launcher && this.agentChild?.key === launcherKey(target) && this.agentChild.pid
+      ? { pid: this.agentChild.pid, launcher: target.launcher }
+      : null;
+  }
+
+  withChild(target: Target | null) {
+    if (!target) return null;
+    const child = this.childOf(target);
+    if (child) {
+      target.app = child.launcher.app;
+      if (child.launcher.unreported) target.program = claudeProgram(this.liveData().terminals);
+      target.processId = child.pid;
+      if (this.agentChild?.argv?.length) target.foregroundArgv = this.agentChild.argv;
+    }
+    return target;
   }
 
   resolveActiveTarget() {
-    return resolveActive(this.liveData(), props()?.terminal ?? null);
+    const selection = resolveActive(this.liveData(), props()?.terminal ?? null);
+    selection.active = this.withChild(selection.active);
+    return selection;
   }
 
   active() {
@@ -534,27 +663,25 @@ export default class AgentChat extends View {
 
   switchTarget(nextAddr: string | null, cx: Context) {
     if (this.currentAddress === nextAddr) return;
+    this.pendingSlash = null;
     this.scrollSettleGen++;
     this.rememberReadingPosition();
     this.saveCurrentDraft();
     this.quoteSelection = null;
-    const previous = this.conversation(this.currentAddress);
+    this.previousAddress = this.currentAddress;
+    const previous = this.conversation(this.previousAddress);
     if (previous) this.activityReaders.get(previous)?.forEach((reader) => reader.release());
-    this.outputSnapshot = null;
     this.currentAddress = nextAddr;
+    if (nextAddr && (this.composerFocused || this.answerFocused))
+      this.editorFocus.focus("agent-chat", nextAddr, this.answerFocused ? "answer" : "composer");
+    const conv = this.conversation(nextAddr);
+    if (conv?.session) this.cacheLater(conv, cx);
     this.openTerminalOutput = null;
+    this.outputSnapshot = null;
     this.restorePosition = this.readingPositions.get(nextAddr) ?? null;
-    const draft = this.draftStore.draft(nextAddr);
-    this.draftSnapshot = draft;
-    this.composer.set_value(draft?.value ?? "");
-    if (draft?.range)
-      cx.timer.after(0, () => {
-        if (this.currentAddress === nextAddr && this.composer.value() === draft.value) {
-          if (draft.range) this.composer.set_selected_range(draft.range);
-        }
-      });
+    this.restoreEditor(this.composer, this.draftStore.draft(nextAddr), cx);
     this.highlightedCommand = null;
-    this.dismissedTrigger = null;
+    this.#dismissedTrigger = null;
     this.stickToBottom = !this.restorePosition;
     this.pendingScrollBottom = this.stickToBottom;
     this.scrollLockUntil = Date.now() + 900;
@@ -563,40 +690,177 @@ export default class AgentChat extends View {
     this.lastSeenSeq = null;
   }
 
+  syncDraftSession(cx: Context, replaced = false) {
+    const address = this.currentAddress;
+    const conv = this.conversation(address);
+    if (!address || !conv) return;
+    const pending = conv.sessionCheck;
+    const session = pending
+      ? null
+      : (conv.session?.id ?? (conv.reset ? conv.freshDraftId : conv.lookup?.noSession ? null : conv.lastResolvedSession));
+    const identified = session || conv.reset || conv.screen?.parsed.meta.fresh;
+    if (!identified && !replaced && !pending && !conv.lookup?.ambiguous) return;
+    const agent = identified && !pending ? conv.agentKey : null;
+    const previous = this.draftStore.owner(address);
+    const next = draftOwner(address, agent, session);
+    const reset = this.resetCommand;
+    if (previous === next) {
+      if (reset?.conv === conv && (reset.epoch !== conv.epoch || (conv.screen?.parsed.meta.fresh && !conv.sending)))
+        this.resetCommand = null;
+      return;
+    }
+    this.resetCommand = null;
+    this.saveCurrentDraft();
+    if (this.answer?.address === address) {
+      this.saveAnswer();
+      this.answer = null;
+    }
+    this.answerScreen = null;
+    this.pendingSlash = null;
+    this.#dismissedTrigger = null;
+    this.highlightedCommand = null;
+    // The fresh screen and the write acknowledgement can arrive in either order.
+    if (
+      reset?.conv === conv &&
+      reset.epoch + 1 === conv.epoch &&
+      conv.freshAt !== null &&
+      conv.freshAt <= reset.until &&
+      (conv.reset || conv.startedHere) &&
+      !pending &&
+      previous !== address &&
+      previous === reset.owner &&
+      this.#draftSnapshot?.value &&
+      !this.#draftSnapshot.unconfirmed &&
+      !this.draftStore.changed(address)
+    )
+      this.draftStore.continueMessage(previous, next);
+    this.draftStore.bind(address, agent, session, conv.startedHere, conv.freshDraftId);
+    const draft = this.draftStore.draft(address);
+    if (
+      this.composer.value() !== (draft?.value ?? "") ||
+      draft?.unconfirmed !== this.#draftSnapshot?.unconfirmed ||
+      draft?.range?.start !== this.#draftSnapshot?.range?.start ||
+      draft?.range?.end !== this.#draftSnapshot?.range?.end
+    )
+      this.restoreEditor(this.composer, draft, cx);
+  }
+
+  updateEditorAfterRender(cx: Context, update: (cx: Context) => void) {
+    // Herdr can deliver keystrokes between two zero-delay callbacks.
+    if (this.#editorUpdates.push(update) > 1) return;
+    cx.timer.after(0, (cx) => {
+      for (const apply of this.#editorUpdates.splice(0)) apply(cx);
+    });
+  }
+
+  restoreEditor(editor: Editor, draft: Draft | null, cx?: Context) {
+    this.#restoring.delete(editor);
+    if (editor === this.composer) {
+      this.#draftSnapshot = draft;
+      this.resetCommand = null;
+    }
+    editor.set_value(draft?.value ?? "");
+    if (!draft) return;
+    const range = draft.range ?? { start: draft.value.length, end: draft.value.length };
+    if (!cx) return editor.set_selected_range(range);
+    // Herdr rejects set_selected_range during render. A late blur can report the reset caret before this task runs.
+    this.#restoring.set(editor, draft);
+    this.updateEditorAfterRender(cx, (cx) => {
+      if (this.#restoring.get(editor) !== draft) return;
+      this.#restoring.delete(editor);
+      if (editor.value() !== draft.value) return;
+      editor.set_selected_range(range);
+      cx.notify();
+    });
+  }
+
+  trackFullSelection() {
+    const draft = this.#draftSnapshot;
+    if (!draft?.value || this.answer) return;
+    // Windows can deliver the replacement text without a slash keydown.
+    if (selectedAll(draft) !== selectedAll(draft, this.composer.selected_range())) this.saveCurrentDraft();
+  }
+
   saveCurrentDraft() {
     if (!this.currentAddress) return;
     const value = this.composer.value();
+    if (this.#restoring.get(this.composer)?.value === value) return;
     const range = this.composer.selected_range();
-    const previous = this.draftSnapshot;
-    if (previous?.value === value && previous.range?.start === range?.start && previous.range?.end === range?.end) return;
-    this.draftStore.saveDraft(this.currentAddress, value, range);
-    this.draftSnapshot = { value, range };
+    const previous = this.#draftSnapshot;
+    if (!previous?.value && !value) return;
+    if (
+      previous?.value === value &&
+      (this.draftStore.changed(this.currentAddress) || (previous.range?.start === range?.start && previous.range?.end === range?.end))
+    )
+      return;
+    this.draftStore.beginInput(this.currentAddress);
+    this.#draftSnapshot = previous?.value === value ? { ...previous, range } : { value, range };
+    this.draftStore.saveMessage(this.currentAddress, this.#draftSnapshot);
   }
 
   finishDraft(addr: string, submitted: string) {
+    if (this.draftStore.changed(addr)) return;
+    this.draftStore.beginInput(addr);
     if (this.currentAddress === addr) {
       if (this.composer.value() === submitted) {
         this.composer.set_value("");
         this.draftStore.saveDraft(addr, "", null);
-        this.draftSnapshot = { value: "", range: this.composer.selected_range() };
+        this.#draftSnapshot = { value: "", range: this.composer.selected_range() };
       }
     } else if (this.draftStore.draft(addr)?.value === submitted) {
       this.draftStore.saveDraft(addr, "", null);
     }
   }
 
+  switchDraft(address: string, owner: string, cx: Context) {
+    if (this.currentAddress !== address || this.draftStore.owner(address) !== owner || this.answer || this.commandBusy(address)) return;
+    this.saveCurrentDraft();
+    const draft = this.draftStore.switchDraft(address);
+    this.restoreEditor(this.composer, draft);
+    this.sendErrors.delete(address);
+    this.pendingSlash = null;
+    this.dismissMention();
+    this.composer.focus();
+    cx.notify();
+  }
+
   saveAnswer() {
-    if (!this.answer) return;
+    if (!this.answer || this.#restoring.get(this.answerEditor)?.value === this.answerEditor.value()) return;
     this.draftStore.saveAnswer(this.answer.address, this.answer, this.answerEditor.value(), this.answerEditor.selected_range());
   }
 
-  syncAnswer(active: Target | null, entry: Entry | null) {
+  syncAnswer(active: Target | null, entry: Entry | null, cx?: Context) {
     const addr = active?.address;
-    const verified = entry?.termParsed && !entry.error && !entry.termParsed.retryControls && !pendingBlockedRequest(active, entry);
+    const previous = this.answer;
+    const early = previous?.earlyPi;
+    const pending = pendingBlockedRequest(active, entry);
+    const checkingSession = this.conversation(addr)?.sessionCheck;
+    // Pi can display a tool's question before the blocked report increments the turn.
+    const confirming =
+      early &&
+      previous.address === addr &&
+      active?.processId === early.pid &&
+      active.status === "blocked" &&
+      active.statusKind === "question" &&
+      (active.turn === early.turn || active.turn === early.turn + 1) &&
+      !checkingSession &&
+      !entry?.error &&
+      !this.sendingAnswers.has(addr);
+    if (confirming && pending) return;
+    const verified = !checkingSession && entry?.termParsed && !entry.error && !entry.termParsed.retryControls && !pending;
     const prompt = verified ? (entry.termParsed?.meta ?? null) : null;
     const scope = questionDraftScope(active, prompt);
     const key = scope?.key ?? null;
     const editable = hasAnswerField(prompt) && Boolean(key);
+    const screen = { address: addr, key, verified: Boolean(verified), editable };
+    if (confirming && scope && questionDraftScope({ ...active, turn: early.turn }, prompt)?.key === previous.key) {
+      this.saveAnswer();
+      if (this.draftStore.rekeyAnswer(addr, previous.key, scope)) {
+        this.answer = { ...previous, ...scope, earlyPi: null };
+        this.answerScreen = screen;
+        return early.prompt;
+      }
+    }
     if (
       this.answerScreen?.address === addr &&
       this.answerScreen?.key === key &&
@@ -606,21 +870,20 @@ export default class AgentChat extends View {
       return;
     this.saveAnswer();
     this.answer = null;
-    this.answerScreen = { address: addr, key, verified: Boolean(verified), editable };
+    this.answerScreen = screen;
     // A missing snapshot (e.g. initial load or failed remote read) cannot
     // establish that the CLI dismissed a question.
     if (!addr) return;
     const recovered = verified && this.draftStore.recoverAnswers(addr, scope, this.sendingAnswers.get(addr));
-    if (recovered) {
-      this.composer.set_value(recovered.value);
-      this.composer.set_selected_range(recovered.range);
-      this.draftSnapshot = recovered;
-    }
+    if (recovered) this.restoreEditor(this.composer, recovered, cx);
     if (!editable || !scope) return;
     const draft = this.draftStore.validDraft(this.draftStore.answers(addr).find((answer) => answer.key === key));
-    this.answerEditor.set_value(draft?.value ?? "");
-    if (draft?.range) this.answerEditor.set_selected_range(draft.range);
-    this.answer = { address: addr, ...scope, editor: this.answerEditor };
+    this.restoreEditor(this.answerEditor, draft, cx);
+    const earlyPi =
+      prompt?.approvalKind === "pi-answer" && active?.status !== "blocked" && active?.turn != null && active.processId
+        ? { turn: active.turn, pid: active.processId, prompt }
+        : null;
+    this.answer = { address: addr, ...scope, editor: this.answerEditor, earlyPi };
   }
 
   finishAnswer(answer: Answer, submitted: string) {
@@ -816,14 +1079,14 @@ export default class AgentChat extends View {
     cx.spawn(async () => {
       try {
         const res = await hc(["get", addr, "--json"]);
-        const current = this.resolveActiveTarget().active;
+        const current = this.active();
         if (res.code !== 0 || !res.stdout || current?.address !== addr || controlEpoch(current) !== epoch || !visible()) return;
         const g = JSON.parse(res.stdout);
         const turn = g?.turn;
         if (
           !Number.isSafeInteger(turn) ||
           (active.turn != null && turn !== active.turn) ||
-          (active.processId != null && (g.foreground?.pid ?? g.pid) !== active.processId)
+          (active.processId != null && (g.foreground?.pid ?? g.pid) !== (active.launcher?.pid ?? active.processId))
         )
           return;
         if (String(g.labels?.["herdr.seen"] ?? "") !== String(turn)) {
@@ -847,10 +1110,9 @@ export default class AgentChat extends View {
     return this.store.get(addr)?.entry ?? null;
   }
 
-  /** The live target for a conversation, or null once it no longer runs there. */
   liveTargetOf(conv: Conversation) {
     if (!conv?.alive) return null;
-    const target = targetRecord(this.liveData(), conv.address);
+    const target = this.buildTargetRecord(conv.address);
     return target && harnessIdentity(target) === conv.identity && this.isConversationTarget(target) ? target : null;
   }
 
@@ -859,9 +1121,8 @@ export default class AgentChat extends View {
     return fast ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   }
 
-  /** One timer drives the screen reads of the visible conversation. */
   schedulePoll(cx: Context, delay: number | null = null) {
-    const { active } = this.resolveActiveTarget();
+    const active = this.active();
     const interval = delay ?? this.pollInterval(active);
     const due = Date.now() + interval;
     if (this.pollDue && this.pollDue <= due + 20) return;
@@ -880,29 +1141,24 @@ export default class AgentChat extends View {
   }
 
   tick(cx: Context) {
-    const { active } = this.resolveActiveTarget();
-    if (!this.isConversationTarget(active) || active.address !== this.currentAddress) return;
+    const active = this.currentTarget();
+    if (!active) return;
     const conv = this.conversation(active.address);
     if (!conv) return;
     this.maybeMarkSeen(active, cx);
 
-    const wasFollowing = this.stickToBottom;
-    if (conv.entry && Date.now() > this.scrollLockUntil) {
-      // Dragging the scrollbar thumb also releases bottom-follow.
-      if (this.stickToBottom && !this.isNearBottom()) this.stickToBottom = false;
-      else if (!this.stickToBottom && this.isNearBottom()) this.stickToBottom = true;
+    if (conv.sending && !conv.sending.delayed && Date.now() - conv.sending.start >= 2500) {
+      conv.sending.delayed = true;
+      cx.notify();
     }
-    if (wasFollowing !== this.stickToBottom) cx.notify();
-    else if (this.pillKey(active) !== this.liveDrawn.pill) cx.notify(this.livePill);
+    const wasFollowing = this.stickToBottom;
     if (conv.entry) this.syncScroll();
+    if (wasFollowing !== this.stickToBottom || this.needsMoreRows()) cx.notify();
+    else if (this.pillKey(active) !== this.liveDrawn.pill) cx.notify(this.livePill);
     this.sync.pollScreen(conv, active, cx);
     this.prefetchHidden(cx);
   }
 
-  /**
-   * Loads the other agents' conversations one at a time in the background, and
-   * again after each status report, so switching to one shows it at once.
-   */
   prefetchHidden(cx: Context) {
     if (this.prefetching || checking() || props()?.overlay) return;
     const live = this.liveData();
@@ -938,10 +1194,9 @@ export default class AgentChat extends View {
     });
   }
 
-  /** Reads the screen now and, with `force`, the whole transcript again. */
   refresh(cx: Context, force = false) {
     if (!this.isChatShown()) return;
-    const { active } = this.resolveActiveTarget();
+    const active = this.active();
     if (!this.isConversationTarget(active)) return;
     const conv = this.conversation(active.address);
     if (!conv) return;
@@ -972,22 +1227,56 @@ export default class AgentChat extends View {
 
   cacheLater(conv: Conversation, cx: Context) {
     if (!this.transcripts) return;
-    this.cacheDirty.add(conv);
+    if (!conv.session) {
+      this.cacheDirty.delete(conv);
+      return this.transcripts.save(conv);
+    }
+    const shown = conv.address === this.currentAddress;
+    if (shown) this.cacheDirty.delete(conv);
+    if (!this.cacheDirty.has(conv)) this.cacheDirty.set(conv, shown);
     if (this.cacheScheduled) return;
     this.cacheScheduled = true;
     cx.timer.after(3000, () => {
       this.cacheScheduled = false;
-      for (const dirty of this.cacheDirty) this.transcripts.save(dirty);
-      this.cacheDirty.clear();
+      this.flushCache();
     });
+  }
+
+  flushCache() {
+    for (const [conv, shown] of this.cacheDirty) this.transcripts.save(conv, shown);
+    this.cacheDirty.clear();
+    for (const conv of this.store.byAddress.values()) {
+      if (conv.address !== this.currentAddress && conv.address !== this.previousAddress) conv.compactHistory();
+    }
   }
 
   waitingForChoice(active: Target | null) {
     if (!active) return false;
+    const conv = this.conversation(active.address);
+    if (conv?.redrawing) return true;
     const entry = this.entryOf(active.address);
     if (pendingBlockedRequest(active, entry)) return true;
     const meta = entry?.termParsed?.meta;
+    if (meta?.picker?.kind === "copilot-command" && !meta.approvalKind && (conv?.sending || this.resetPending(conv))) return false;
+    const slash = this.#insertedSlash;
+    if (
+      meta?.picker?.kind === "terminal-only" &&
+      !meta.approvalKind &&
+      slash?.pending &&
+      slash.address === active.address &&
+      slash.ownsSlash(conv?.screen?.controlScreen)
+    )
+      return false;
     return Boolean(meta?.picker || (meta?.approvalKind && meta.approvalKind !== "unknown" && !hasAnswerField(meta)));
+  }
+
+  canDismissSuggestion(active: Target, browse = false) {
+    return (
+      !this.answer &&
+      !this.conversation(active.address)?.redrawing &&
+      grokSuggestion(this.entryOf(active.address)?.termParsed?.meta, active.status) != null &&
+      (browse || canDismissGrokSuggestion(this.composer.value()))
+    );
   }
 
   actionSnapshot(target: Target, prompt?: Prompt | null): Request;
@@ -1000,28 +1289,44 @@ export default class AgentChat extends View {
     const fgName = terminal?.foreground?.name;
     const fgArgv = terminal?.foreground?.argv;
     const agentKey = detectFirstClassAgent(target, { fgName, fgArgv });
+    const child = this.childOf(target);
+    const conv = this.conversation(addr);
+    const sessionless =
+      agentKey === "pi" &&
+      conv?.lookup?.noSession &&
+      !conv.lookup.ambiguous &&
+      !conv.lastResolvedSession &&
+      !conv.session &&
+      !conv.entry?.sessionId &&
+      launchSessionOptions(agentKey, child ? target.foregroundArgv : fgArgv).piNoSession;
     return {
       address: addr,
       app: target.app || target.program?.key || agentKey,
       agentKey,
-      sessionId: this.entryOf(addr)?.sessionId,
+      sessionId: conv?.entry?.sessionId ?? (agentKey === "grok" && conv?.reset ? conv.freshDraftId : null),
+      sessionSlot: conv?.entry?.termParsed?.meta.sessionSlot,
+      copilotStatusLine: conv?.copilotStatusLine,
+      sessionlessEpoch: sessionless ? conv.epoch : undefined,
       foregroundProgram: foregroundProgram(fgName, fgArgv),
+      windowsGrok: agentKey === "grok" && (child?.launcher.kind === "cmd" || windowsAgent("grok", fgName, fgArgv?.[0])),
+      ...(child ? { child } : {}),
       pid,
       createdMs: terminal?.created_ms,
       turn: terminal?.turn,
+      state: terminal?.report?.state ?? target.status,
       // Desktop and core can report different timestamps for the same idle turn.
       // The view clock is compared here; the core clock inside sendVerifiedAction.
       identity: terminal?.identity,
       viewStatusMs: terminal?.status_ms,
       prompt,
       expectPicker: Boolean(prompt?.picker),
-      beforeReset: this.conversation(addr)?.reset?.baseline,
+      beforeReset: conv?.reset?.baseline,
     };
   }
 
   isActionTarget(snapshot: Request | null) {
-    if (!snapshot) return false;
-    const target = this.resolveActiveTarget().active;
+    if (!snapshot || this.conversation(snapshot.address)?.sessionCheck) return false;
+    const target = this.active();
     const current = this.actionSnapshot(target);
     return (
       current !== null &&
@@ -1030,9 +1335,12 @@ export default class AgentChat extends View {
       (snapshot.turn == null || current?.turn == null || snapshot.turn === current.turn) &&
       (snapshot.viewStatusMs == null || snapshot.viewStatusMs === current?.viewStatusMs) &&
       (snapshot.pid == null || snapshot.pid === current.pid) &&
+      snapshot.child?.pid === current.child?.pid &&
       (snapshot.createdMs == null || snapshot.createdMs === current.createdMs) &&
       (!snapshot.identity || snapshot.identity === current.identity) &&
       (!snapshot.sessionId || snapshot.sessionId === current.sessionId) &&
+      (snapshot.sessionSlot == null || snapshot.sessionSlot === current.sessionSlot) &&
+      (snapshot.sessionlessEpoch == null || snapshot.sessionlessEpoch === current.sessionlessEpoch) &&
       current.app === snapshot.app &&
       (!snapshot.agentKey || snapshot.agentKey === current.agentKey) &&
       (!snapshot.foregroundProgram || snapshot.foregroundProgram === current.foregroundProgram) &&
@@ -1042,7 +1350,9 @@ export default class AgentChat extends View {
 
   async verifiedAction(request: Request, action: Action, cx: Context, stillCurrent = () => true) {
     const selected = (snapshot: Request) => stillCurrent() && this.isActionTarget(snapshot);
-    const current = () => this.actionSnapshot(this.resolveActiveTarget().active);
+    const closing = action.kind === "message" && this.#insertedSlash?.address === request.address ? this.#insertedSlash.pending : null;
+    if (closing && !(await closing)) throw new Error("Check the command in the terminal before sending. Your draft is saved.");
+    const current = () => this.actionSnapshot(this.active());
     if ("text" in action) request = resolveActionRequest(request, action, { selected, current });
     const identify = (app: string | null | undefined, argv?: string[]) =>
       detectFirstClassAgent({ app }, { fgArgv: argv }) ||
@@ -1071,8 +1381,14 @@ export default class AgentChat extends View {
           current,
           identify,
           hc: prepared?.send ?? hc,
+          press: pressTerminalKeys,
           owner: async (address, launcher) => {
+            const child = this.agentChild;
             const owner = await agentOwner(exec, launcher, machineOf(address));
+            if (child && this.agentChild === child && request.child && owner?.pid !== request.child.pid) {
+              this.agentChild = null;
+              cx?.notify();
+            }
             if (ownerPid != null && owner?.pid !== ownerPid) return null;
             ownerPid = owner?.pid;
             return owner;
@@ -1082,7 +1398,7 @@ export default class AgentChat extends View {
             const term = this.liveData().terminals.find((term) => term.address === address);
             return term ? { ...term, status: term.report ?? null } : null;
           },
-          screen: (address) => this.trustedView(address),
+          screen: (address, purpose) => (closing && purpose === "source" ? null : this.attachedView(address, purpose)),
         });
       } catch (error) {
         if (!(error instanceof TurnCompletedBeforeSend) || action.kind !== "message" || action.queued) throw error;
@@ -1104,30 +1420,57 @@ export default class AgentChat extends View {
     }
   }
 
-  /** The present screen from the attached view, or null when hc read must serve it. */
-  trustedView(address: string) {
+  attachedView(address: string, purpose: ScreenPurpose) {
     const conv = this.conversation(address);
     const term = this.liveData().terminals.find((t) => t.address === address);
-    if (!conv?.viewTrust.usable() || !term?.rows) return null;
-    return readView(terminalRows, address, term.rows);
+    // Reflowed history can differ even when the current editor matches the core.
+    if (!conv || !term?.rows || (purpose === "source" && !conv.viewTrust.usable())) return null;
+    return readView(terminalRows, address, term.rows, { physical: conv.agentKey === "opencode", padded: purpose === "padded" });
+  }
+
+  actionOwner(address: string) {
+    const token = this.conversation(address)?.capture();
+    return () => !token || token.conv.owns(token);
   }
 
   sendMessage(cx: Context, answerRequest: Request | null = null) {
-    if (this.attachingTo?.has(this.currentAddress)) return;
-    const { active } = this.resolveActiveTarget();
-    if (
-      !this.isConversationTarget(active) ||
-      active.address !== this.currentAddress ||
-      this.waitingForChoice(active) ||
-      this.sendingTo.has(active.address)
-    )
+    if (!this.currentAddress || this.commandBusy(this.currentAddress)) return;
+    const active = this.currentTarget();
+    if (!active) return;
+    if (this.holdingDraft) {
+      this.focusAnswer(cx);
       return;
+    }
+    if (!answerRequest && this.answer?.earlyPi && active.status === "blocked") {
+      // The key can arrive between the status report and its first screen poll.
+      const previous = this.answer;
+      if (pendingBlockedRequest(active, this.entryOf(active.address))) this.refresh(cx);
+      if (previous !== this.answer) return;
+      const confirmed = this.syncAnswer(active, this.entryOf(active.address), cx);
+      if (!confirmed) return;
+      answerRequest = this.actionSnapshot(active, confirmed);
+    }
+    if (this.waitingForChoice(active) && (answerRequest || !this.canDismissSuggestion(active))) return;
 
     const reply = answerRequest ?? (this.blockedReply?.address === active.address ? this.blockedReply : null);
     const answer = this.answer;
     if (Boolean(answer) !== hasAnswerField(reply?.prompt) || (answer && answer.address !== active.address)) return;
     const text = (answer?.editor ?? this.composer).value();
     if (!text.trim()) return;
+    // A drawer can own the slash before the underlying composer loses focus.
+    const transfer = this.#slashTransfer;
+    if (!answer && transfer?.address === active.address && (transfer.target || transfer.current())) {
+      const target = editorCommand(text).startsWith(transfer.value) && this.extendCommand();
+      if (target && text !== "/" && menuCommand(text, target.agentKey))
+        this.runUserAction(
+          cx,
+          target,
+          confirmCommand(text, target.state ?? null, { attached: true, previous: transfer.previous }),
+          transfer.overlay,
+        );
+      return;
+    }
+    this.pendingSlash = null;
     const rendered = this.messageTarget;
     if (rendered?.address !== active.address || rendered.app !== (active.app || active.program?.key)) {
       this.sendErrors.set(active.address, "The active agent changed. Review the destination and send again.");
@@ -1141,10 +1484,20 @@ export default class AgentChat extends View {
       return;
     }
     const addr = active.address;
-    // A command answers in the harness's own editor, not as a conversation turn.
-    const command = !reply && !answer && text.trimStart().startsWith("/") ? text.trim() : null;
+    const current = this.actionOwner(addr);
+    const conv = this.conversation(addr);
+    const command = reply || answer ? null : submittedCommand(text, conv?.agentKey ?? null);
+    if (command === "/") return this.startCommand(active, cx);
     const before = this.entryOf(addr);
-    const receipt = command ? null : this.promptReceipt(addr, text);
+    if (!reply && before?.termParsed?.meta.piShell && text.trimStart().startsWith("!")) return;
+    const release = answer ? null : this.draftStore.hold(addr, { value: text, range: this.composer.selected_range() });
+    if (!answer && !release) {
+      this.sendErrors.set(addr, "Another Chat view is sending a message. Your draft is saved.");
+      cx.notify();
+      return;
+    }
+    const origin = command ? commandSource(addr) : undefined;
+    const receipt = command || answer ? null : this.promptReceipt(addr, text);
     if (answer) {
       this.saveAnswer();
       this.sendingAnswers.set(addr, answer.key);
@@ -1153,81 +1506,213 @@ export default class AgentChat extends View {
     this.sendErrors.delete(addr);
     this.fastPollUntil = Date.now() + 9000;
     // The prompt shows and the composer clears now; a failed write takes both back.
-    const optimistic = !answer && !command;
-    if (optimistic && receipt) {
-      this.recordSentPrompt(addr, text, cx, receipt);
+    const owner = this.draftStore.owner(addr);
+    const reset = resetsConversation(conv?.agentKey ?? null, command);
+    this.resetCommand = null;
+    const restorePending = () => {
+      this.withdrawPrompt(addr, receipt, text, owner, false);
+      release?.();
+    };
+    if (!answer) {
+      this.pendingDrafts.add(restorePending);
+      if (receipt) this.recordSentPrompt(addr, text, cx, receipt);
       this.finishDraft(addr, text);
     }
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
+        const message = command ?? text;
+        const action: Action = { kind: reply ? "reply" : "message", text: message };
+        if (conv && reset)
+          action.beforeSubmit = () => {
+            const pending = { ...conv.capture(), owner, until: Date.now() + RESET_WAIT_MS };
+            this.resetCommand = pending;
+            const checkReset = (cx: Context) => {
+              if (this.resetCommand !== pending) return;
+              const screen = conv.screen;
+              const live = screen?.controlScreen;
+              if (
+                conv.agentKey === "claude" &&
+                (screen?.status === "working" || screen?.parsed.meta.claudeInterrupt) &&
+                live?.includes("❯ " + command + "\n  ⎿  Queued · ") &&
+                live.includes("❯\u00a0Press up to edit queued")
+              ) {
+                pending.until = Date.now() + RESET_WAIT_MS;
+                cx.timer.after(RESET_WAIT_MS, checkReset);
+              } else cx.notify();
+            };
+            cx.timer.after(RESET_WAIT_MS, checkReset);
+          };
         const res = await this.verifiedAction(
           reply || rendered,
-          { kind: reply ? "reply" : "message", text },
+          action,
           cx,
-          () => !answer || (this.answer?.address === addr && this.answer.key === answer.key),
+          () => current() && (!answer || (this.answer?.address === addr && this.answer.key === answer.key)),
         );
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Failed to send message").trim());
+        if (!current()) return;
+        if (receipt && receipt.owner?.conv.agentKey === "pi" && launchSessionOptions("pi", active.foregroundArgv).piNoSession)
+          receipt.piDelivered = true;
         if (answer) {
           this.finishAnswer(answer, text);
           return;
         }
-        if (command) {
-          this.finishDraft(addr, text);
-          this.commandSent(active, command, before, cx);
-        }
+        if (res.commandOpen) this.resetCommand = null;
+        if (command && (!reset || res.commandOpen) && this.currentAddress === addr) this.openCommands(active, "", false, origin);
       } catch (e) {
+        const sameConversation = current();
+        if (this.pendingDrafts.has(restorePending) && (sameConversation || owner !== addr))
+          this.withdrawPrompt(addr, receipt, text, owner, sameConversation);
+        if (!sameConversation) return;
+        if (this.resetCommand?.conv === conv) this.resetCommand = null;
         this.sendErrors.set(addr, String(e instanceof Error ? e.message : e));
-        if (optimistic && receipt) this.withdrawPrompt(addr, receipt, text);
       } finally {
-        if (answer) {
-          this.sendingAnswers.delete(addr);
-          this.answerScreen = null;
+        release?.();
+        this.pendingDrafts.delete(restorePending);
+        if (current()) {
+          if (answer) {
+            this.sendingAnswers.delete(addr);
+            if (this.currentAddress === addr) this.answerScreen = null;
+          }
+          this.sendingTo.delete(addr);
+          cx.notify();
+          await cx.sleep(80);
+          if (current() && this.currentAddress === addr) this.refresh(cx, false);
         }
-        this.sendingTo.delete(addr);
-        cx.notify();
-        await cx.sleep(80);
-        this.refresh(cx, false);
       }
     });
   }
 
-  commandSent(active: Target, command: string, before: Entry | null, cx: Context) {
-    const conv = this.conversation(active.address);
-    if (!conv || this.currentAddress !== active.address) return;
-    if (!RESET_COMMAND.test(command)) {
-      this.openCommands(active);
-      return;
-    }
-    conv.startOver(active.turn ?? 0, terminalResetBaseline(before?.rawText ?? ""));
-    this.followLatest(cx);
-  }
-
-  /** Shows the harness's own editor for its commands; `typed` is what the composer already received. */
-  openCommands(active: Target | null, typed = "") {
+  openCommands(active: Target | null, typed = "", attached = false, source?: DrawerSource) {
     if (!this.isConversationTarget(active) || props()?.part || checking()) return;
+    const conv = this.conversation(active.address);
+    if (conv?.sessionCheck) return;
+    if (typed && ((this.waitingForChoice(active) && !this.canDismissSuggestion(active, true)) || this.sendingTo.has(active.address)))
+      return;
     this.saveCurrentDraft();
-    openCommandDrawer({ address: active.address, width: this.bodyWidth, typed });
+    this.pendingSlash = null;
+    const overlay = openCommandDrawer(
+      active,
+      this.bodyWidth / this.zoom,
+      this.bodyHeight / this.zoom,
+      typed,
+      conv?.copilotStatusLine,
+      attached,
+      source,
+    );
+    this.#insertedSlash =
+      overlay && typed === "/" ? drawerSlash(active.address, overlay, attached, conv?.copilotStatusLine, this.childOf(active)?.pid) : null;
+    return overlay;
   }
 
-  /** A "/" typed into an empty composer goes to the harness, which owns its commands. */
-  handOffSlash(cx: Context) {
+  resetPending(conv: Conversation | null) {
+    const reset = this.resetCommand;
+    return reset?.conv === conv && Date.now() < reset.until;
+  }
+
+  commandBusy(address: string) {
+    const conv = this.conversation(address);
+    return !!(conv?.sending || conv?.attaching || conv?.sessionCheck || this.resetPending(conv));
+  }
+
+  currentTransfer() {
+    const transfer = this.#slashTransfer;
+    if (!transfer?.target || !this.composerFocused || !transfer.current() || !this.isActionTarget(transfer.target)) return;
+    if (this.active()?.status !== "blocked") return transfer;
+  }
+
+  retractCommand(transfer: CommandTransfer) {
+    this.#slashTransfer = null;
+    this.#insertedSlash = null;
+    typeCommand(transfer.address, "", transfer.value);
+    closeOverlay(transfer.overlay);
+  }
+
+  extendCommand() {
+    const transfer = this.currentTransfer();
+    if (!transfer) return;
+    const value = editorCommand(this.composer.value());
+    if (!value.startsWith(transfer.value)) {
+      if (!value || !transfer.value.startsWith(value)) return this.retractCommand(transfer);
+      transfer.previous = transfer.value;
+      if (value === "/")
+        this.#insertedSlash ??= drawerSlash(
+          transfer.address,
+          transfer.overlay,
+          true,
+          transfer.target?.copilotStatusLine,
+          transfer.target?.child?.pid,
+        );
+    }
+    typeCommand(transfer.address, value, transfer.value);
+    transfer.value = value;
+    return transfer.target;
+  }
+
+  startCommand(active: Target | null, cx: Context, automatic = false) {
+    if (!this.isConversationTarget(active) || this.commandBusy(active.address)) return;
+    const { address } = active;
+    if (this.#slashTransfer?.address === address && this.#slashTransfer.current()) return;
     const value = this.composer.value();
-    if (this.answer || !value.startsWith("/") || value.includes("\n")) return false;
-    const { active } = this.resolveActiveTarget();
-    if (
-      !this.isConversationTarget(active) ||
-      active.address !== this.currentAddress ||
-      this.waitingForChoice(active) ||
-      this.draftStore.draft(active.address)?.value
-    )
-      return false;
-    if (![...value].every(keyFor)) return false;
-    this.composer.set_value("");
-    this.openCommands(active, value);
-    cx.notify();
-    return true;
+    const waiting = this.waitingForChoice(active);
+    const resumable = () =>
+      this.conversation(address)?.redrawing ? undefined : unfinishedCommand(this.entryOf(address)?.termParsed?.meta, active.status);
+    const resume = waiting && (!automatic || value === "/") ? resumable() : undefined;
+    const dismiss = waiting && resume == null;
+    if (dismiss && !this.canDismissSuggestion(active, true)) return;
+    const draft = editorCommand(value);
+    const target = this.actionSnapshot(active);
+    const pending = { address, value: draft || "/", automatic };
+    this.pendingSlash = pending;
+    const current = this.actionOwner(address);
+    const closing = this.#insertedSlash?.address === address && this.#insertedSlash.pending;
+    const valid = () =>
+      this.pendingSlash === pending &&
+      current() &&
+      !this.answer &&
+      !this.commandBusy(address) &&
+      this.isActionTarget(target) &&
+      (resume == null || resumable() === resume) &&
+      (automatic
+        ? this.composerFocused && window()?.active !== false && this.mentionTrigger()?.query === value
+        : this.composer.value() === value);
+    cx.spawn(async (cx) => {
+      let attached: boolean | null;
+      try {
+        if (automatic) await cx.sleep(220);
+        if ((closing && !(await closing)) || !valid()) return;
+        if (dismiss) {
+          await this.verifiedAction(target, { kind: "grok-command" }, cx, valid);
+          if (!valid()) return;
+        }
+        const check = attachedCommand(address, pending.value, valid, target.copilotStatusLine, target.child?.pid, resume);
+        attached = check && (await check);
+        if (!valid()) return;
+      } catch (error) {
+        if (valid()) {
+          this.sendErrors.set(address, error instanceof Error ? error.message : String(error));
+          cx.notify();
+        }
+        return;
+      } finally {
+        if (this.pendingSlash === pending) this.pendingSlash = null;
+      }
+      if ((automatic || resume != null) && !attached) return;
+      if (resume != null) {
+        if (this.openCommands(active, "", true) && automatic) this.finishDraft(address, value);
+        cx.notify();
+        return;
+      }
+      if (draft && (attached === false || (!attached && ![...draft].every(hcKey)))) {
+        this.sendErrors.set(address, "Check the current input in Terminal. Your command is saved.");
+        cx.notify();
+        return;
+      }
+      const overlay = this.openCommands(active, attached === false ? "" : pending.value, !!attached);
+      if (overlay && draft) this.#slashTransfer = { ...pending, overlay, current, target: automatic ? target : null };
+      cx.notify();
+    });
   }
 
   promptReceipt(addr: string, text: string) {
@@ -1266,21 +1751,23 @@ export default class AgentChat extends View {
     this.fastPollUntil = Date.now() + 9000;
   }
 
-  /** Takes back a prompt that never reached the terminal, returning its text to an empty draft. */
-  withdrawPrompt(addr: string, receipt: OwnedReceipt, text: string) {
+  withdrawPrompt(addr: string, receipt: OwnedReceipt | null, text: string, owner: string, sameConversation: boolean) {
     const conv = this.conversation(addr);
-    if (conv?.receipts.includes(receipt)) {
+    if (receipt && conv?.receipts.includes(receipt)) {
       conv.receipts = conv.receipts.filter((item) => item !== receipt);
       const target = this.liveTargetOf(conv);
       if (target) conv.entry = composeEntry(conv, target);
     }
-    if (this.currentAddress === addr) {
-      if (this.composer.value()) return;
-      this.composer.set_value(text);
-      this.saveCurrentDraft();
-    } else if (!this.draftStore.draft(addr)?.value) {
-      this.draftStore.saveDraft(addr, text, null);
-    }
+    const visible = sameConversation && this.currentAddress === addr && (owner === addr || this.draftStore.owner(addr) === owner);
+    const later =
+      visible && !this.draftStore.changed(owner)
+        ? {
+            value: this.composer.value(),
+            range: this.composer.selected_range(),
+          }
+        : this.draftStore.draft(owner);
+    const draft = this.draftStore.restorePrompt(owner, text, later);
+    if (visible) this.restoreEditor(this.composer, draft);
   }
 
   followLatest(cx: Context) {
@@ -1292,26 +1779,35 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
-  runUserAction(cx: Context, request: Request, action: Action) {
+  runUserAction(cx: Context, request: Request, action: Action, overlay?: string) {
     if (!request) return;
     const addr = request.address;
-    if (this.sendingTo.has(addr)) return;
-    this.sendingTo.add(addr);
+    const sending = this.sendingTo.has(addr);
+    if (sending && !(action.kind === "interrupt" && request.prompt?.piShell)) return;
+    const current = this.actionOwner(addr);
+    if (overlay) DrawerBar.confirming.add(overlay);
+    else if (this.currentAddress === addr && action.kind !== "interrupt")
+      (this.controlFocus?.surface === "editor" ? this.composer : this.handle).focus();
+    if (!sending) this.sendingTo.add(addr);
     this.sendErrors.delete(addr);
     this.fastPollUntil = Date.now() + 6000;
     cx.notify();
     cx.spawn(async (cx) => {
+      const valid = () => current() && (!overlay || DrawerBar.confirming.has(overlay));
       try {
-        const res = await this.verifiedAction(request, action, cx);
+        const res = await this.verifiedAction(request, action, cx, valid);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Terminal action failed").trim());
       } catch (e) {
-        this.sendErrors.set(addr, String(e instanceof Error ? e.message : e));
+        if (valid()) this.sendErrors.set(addr, String(e instanceof Error ? e.message : e));
       } finally {
+        if (overlay) DrawerBar.confirming.delete(overlay);
         cx.notify();
         await cx.sleep(80);
-        this.sendingTo.delete(addr);
-        if (this.currentAddress === addr) this.refresh(cx, false);
-        cx.notify();
+        if (current()) {
+          if (!sending) this.sendingTo.delete(addr);
+          if (this.currentAddress === addr) this.refresh(cx, false);
+          cx.notify();
+        }
       }
     });
   }
@@ -1321,6 +1817,11 @@ export default class AgentChat extends View {
   }
 
   sendQuickApproval(cx: Context, request: Request, key: string) {
+    if (key === "enter" && hasAnswerField(request?.prompt) && this.holdingDraft) {
+      if (request.address === this.currentAddress && requestIdentity(request.prompt) === requestIdentity(this.blockedReply?.prompt))
+        this.focusAnswer(cx);
+      return;
+    }
     if (key === "enter" && hasAnswerField(request?.prompt) && this.answer?.editor.value().trim()) {
       if (this.answer.address === request.address && requestIdentity(request.prompt) === requestIdentity(this.blockedReply?.prompt)) {
         this.sendMessage(cx, request);
@@ -1335,11 +1836,21 @@ export default class AgentChat extends View {
   }
 
   mentionTrigger(value = this.composer.value()) {
-    if (this.answer) return null;
-    const draft = parseFileMention(value, this.composer.selected_range());
+    if (this.answer || this.sendErrors.has(this.currentAddress)) return null;
+    const range = this.composer.selected_range();
+    const draft: Mention | null =
+      range.start === value.length &&
+      range.end === range.start &&
+      (isCommandName(value) || (copilotSubcommand(value) && this.conversation(this.currentAddress)?.agentKey === "copilot"))
+        ? { start: 0, end: range.end, query: value, slash: true }
+        : parseFileMention(value, range);
     if (!draft) return null;
-    const dismissed = this.dismissedTrigger;
-    return dismissed?.start === draft.start && dismissed.query === draft.query ? null : draft;
+    const dismissed = this.#dismissedTrigger;
+    return dismissed?.value === value && dismissed.start === draft.start && dismissed.query === draft.query ? null : draft;
+  }
+
+  dismissMention(draft = this.mentionTrigger(), completed = false) {
+    if (draft) this.#dismissedTrigger = { ...draft, value: this.composer.value(), completed };
   }
 
   fileIndexFor(target: Target, cx: Context, refresh: boolean): FileIndex {
@@ -1408,10 +1919,15 @@ export default class AgentChat extends View {
   }
 
   composerControls() {
-    if (this.answer) return { hasText: Boolean(this.answerEditor.value().trim()), draft: null };
+    if (this.answer) return { hasText: Boolean((this.holdingDraft ? this.composer : this.answerEditor).value().trim()), draft: null };
     const value = this.composer.value();
     const text = value.trimStart();
-    return { hasText: Boolean(text), draft: this.mentionTrigger(value) };
+    return {
+      hasText: Boolean(text),
+      draft: this.mentionTrigger(value),
+      shell: text.startsWith("!"),
+      slash: text.startsWith("/"),
+    };
   }
 
   notifyComposerControls(cx: Context, controls = this.composerControls()) {
@@ -1422,6 +1938,8 @@ export default class AgentChat extends View {
     if (
       !prev ||
       prev.hasText !== controls.hasText ||
+      prev.shell !== controls.shell ||
+      prev.slash !== controls.slash ||
       lastDraft?.query !== draft?.query ||
       lastDraft?.start !== draft?.start ||
       lastDraft?.end !== draft?.end
@@ -1430,25 +1948,45 @@ export default class AgentChat extends View {
     }
   }
 
-  handleMenuAction(action: string, target: Target, cx: Context, fromMenuInput = false) {
+  suggestionIndex(items: Suggestion[]) {
+    return Math.max(
+      0,
+      items.findIndex((item) => item.id === this.highlightedCommand),
+    );
+  }
+
+  handleMenuAction(action: string, target: Target, cx: Context, fromMenuInput = false, requested?: string | null) {
     // The Input key binding can arrive before the textarea's focus notification.
-    if (!target || (!fromMenuInput && !this.composerFocused) || this.answer || this.waitingForChoice(target)) return false;
+    if (!target || (!fromMenuInput && !this.composerFocused) || this.answer) return false;
+    const waiting = this.waitingForChoice(target);
+    if (waiting && !(action === "dismiss" && this.pendingSlash?.automatic) && !this.canDismissSuggestion(target, true)) return false;
     const draft = this.mentionTrigger();
-    if (!draft) return false;
+    if (!draft || (draft.slash ? this.commandBusy(target.address) : waiting)) return false;
+    if (draft.slash && action !== "dismiss") {
+      if (requested) return false;
+      if (action !== "activate" && action !== "complete") {
+        this.pendingSlash = null;
+        return false;
+      }
+      if (this.currentTransfer()) {
+        if (action === "activate") this.sendMessage(cx);
+      } else this.startCommand(target, cx);
+      return true;
+    }
+    this.pendingSlash = null;
     if (action === "dismiss") {
-      this.dismissedTrigger = draft;
+      this.dismissMention(draft);
+      const transfer = this.currentTransfer();
+      if (draft.slash && transfer?.value === draft.query) this.retractCommand(transfer);
     } else {
       const { items } = this.suggestions(target, draft, cx);
+      const complete = action === "complete" || action === "activate";
       if (!items.length) return false;
-      const index = Math.max(
-        0,
-        items.findIndex((item) => item.id === this.highlightedCommand),
-      );
-      if (action === "complete" || action === "activate") {
-        const selected = items[index];
+      const index = this.suggestionIndex(items);
+      if (complete) {
+        const selected = requested ? items.find((item) => item.id === requested) : items[requested === null ? 0 : index];
         if (!selected) return false;
-        if (action === "activate") this.activateCommand(selected, draft, cx);
-        else this.completeCommand(selected, draft, cx);
+        this.completeCommand(selected, draft, cx);
         return true;
       }
       const step = action === "next" ? 1 : -1;
@@ -1458,10 +1996,6 @@ export default class AgentChat extends View {
     }
     cx.notify();
     return true;
-  }
-
-  activateCommand(item: Suggestion, draft: Mention, cx: Context) {
-    this.completeCommand(item, draft, cx);
   }
 
   completeCommand(item: Suggestion, draft: Mention, cx: Context) {
@@ -1476,7 +2010,7 @@ export default class AgentChat extends View {
   openUnderlyingTerminal(target: Target | null) {
     const p = props();
     if (p?.stack) {
-      if (target?.address === this.resolveActiveTarget().active?.address) run("agent-chat.terminal", {});
+      if (target?.address === this.active()?.address) run("agent-chat.terminal", {});
       return;
     }
     if (!target) return;
@@ -1505,11 +2039,65 @@ export default class AgentChat extends View {
         .frames(SPIN, 90)
         .child(SPIN[0] ?? "");
     }
-    const color = status === "blocked" || status === "done" || status === "working" ? t[status] : t.dim;
+    const color = status === "error" ? t.ansi1 : status === "blocked" || status === "done" || status === "working" ? t[status] : t.dim;
     return div().size(size).rounded_full().flex_none().bg(color);
   }
 
+  checkingAgentChild(target: Target | null, cx: Context) {
+    const launcher = target?.launcher;
+    const key = launcherKey(target);
+    if (!launcher || !key || !target || checking()) {
+      this.agentChild = null;
+      return false;
+    }
+    if (this.agentChild?.key === key) return this.agentChild.pid === undefined;
+    const probe: NonNullable<typeof this.agentChild> = { key };
+    this.agentChild = probe;
+    let lastScreen: string | null = null;
+    const check = (cx: Context, delay: number) => {
+      if (this.agentChild !== probe) return;
+      const current = this.active();
+      if (!current || launcherKey(current) !== key) {
+        this.agentChild = null;
+        return;
+      }
+      const retry = (wait: number) => cx.timer.after(wait, (cx) => check(cx, Math.min(wait * 2, 10000)));
+      if (launcher.unreported) {
+        const screen = readView(terminalRows, current.address, current.rows);
+        const editor = screen && terminalEditor(screen.split("\n"), "claude");
+        if ((!probe.pid && !editor) || (probe.pid && (editor || screen === lastScreen))) {
+          if (probe.pid === undefined) {
+            probe.pid = null;
+            cx.notify();
+          }
+          retry(probe.pid ? 1200 : Math.min(delay, 3000));
+          return;
+        }
+        lastScreen = screen;
+      }
+      cx.spawn(async (cx) => {
+        const owner = await agentOwner(exec, launcher, machineOf(target.address), !this.isTogglePart);
+        if (this.agentChild !== probe) return;
+        const resolved = owner?.pid ?? null;
+        const changed = probe.pid !== resolved;
+        probe.pid = resolved;
+        if (owner) probe.argv = owner.argv;
+        if (changed) cx.notify();
+        // A shell's startup jobs can share the foreground group until they finish.
+        if (!owner || launcher.unreported) retry(owner ? 1200 : delay);
+      });
+    };
+    cx.timer.after(0, (cx) => check(cx, 500));
+    return true;
+  }
+
+  currentTarget() {
+    const active = this.active();
+    return this.isConversationTarget(active) && active.address === this.currentAddress ? active : null;
+  }
+
   isConversationTarget(target: Target | null): target is Target {
+    if (target?.launcher) return !!this.childOf(target);
     return this.conversationFilter.accepts(target);
   }
 
@@ -1519,48 +2107,73 @@ export default class AgentChat extends View {
 
   preferredChild(active: Target | null) {
     if (!this.isConversationTarget(active)) return "main";
-    return this.rawChoices?.read("terminal-view", active.address) === this.rawOwner(active) ? "main" : "chat";
+    return (this.rawChoices ?? this.draftStore)?.read("terminal-view", active.address) === this.rawOwner(active) ? "main" : "chat";
   }
 
   // The floating control stays mounted above both stack children. Observe
   // Herdr's live selection during render and change layout in an event task.
   scheduleStackSync(stack: Stack, active: Target | null, cx: Context) {
-    if (checking() || this.stackSyncPending || this.preferredChild(active) === stack.active) return;
+    if (checking() || this.stackSyncPending) return;
+    if (this.preferredChild(active) === stack.active && (stack.active === "chat" || !shared(CHAT_KEY))) return;
     this.stackSyncPending = true;
     cx.timer.after(0, () => {
       this.stackSyncPending = false;
       const currentStack = findNode(layout(), stack.id);
       if (!currentStack) return;
-      const child = this.preferredChild(this.resolveActiveTarget().active);
-      if (child !== currentStack.active) run("layout.select", { stack: stack.id, child });
+      const current = this.active();
+      this.selectStackChild(currentStack, this.preferredChild(current), current);
     });
+  }
+
+  selectStackChild(stack: Stack, child: string, active: Target | null) {
+    if (child === "main" && shared(CHAT_KEY)) setShared(CHAT_KEY, null);
+    if (child === stack.active) return;
+    run("layout.select", { stack: stack.id, child });
+    if (child !== "chat" || !active || window()?.active === false || focused()?.terminal !== active.address || commandDialogs.length)
+      return;
+    // Keystrokes can arrive before the hidden chat renders or receives a focus command.
+    const chat = stackChats.get(stack.id);
+    if (chat?.currentAddress === active.address && chat.conversation(active.address)?.identity === harnessIdentity(active))
+      chat.focusEditor(active);
   }
 
   switchStack(command: string, cx: Context) {
     const stack = findNode(layout(), props()?.stack ?? "main-stack");
     if (!stack) return;
-    const { active } = this.resolveActiveTarget();
+    const active = this.active();
     const agent = this.isConversationTarget(active);
-    if (!agent || !["toggle", "terminal"].includes(command)) return;
-    const child = command === "terminal" || stack.active === "chat" ? "main" : "chat";
-    if (agent) this.rawChoices?.write("terminal-view", active.address, child === "main" ? this.rawOwner(active) : null);
-    if (child !== stack.active) run("layout.select", { stack: stack.id, child });
+    if (!agent || !["toggle", "terminal", "chat"].includes(command)) return;
+    const child = command === "terminal" || (command === "toggle" && stack.active === "chat") ? "main" : "chat";
+    if (command === "chat" && stack.active === "chat") return;
+    this.rawChoices?.write("terminal-view", active.address, child === "main" ? this.rawOwner(active) : null);
+    this.selectStackChild(stack, child, active);
     cx.notify();
   }
 
-  /** With the terminal shown in the stack, its own editor takes the command. */
   typeIntoShownTerminal(key: string, cx: Context) {
     const stack = findNode(layout(), props()?.stack ?? "main-stack");
-    const { active } = this.resolveActiveTarget();
-    if (stack?.active !== "main" || !this.isConversationTarget(active)) return;
+    const active = this.active();
+    if (stack?.active !== "main" || !this.isConversationTarget(active) || active.status === "blocked") return;
+    const term = this.liveData().terminals.find((term) => term.address === active.address);
+    if (!term) return;
+    const conv = stackChats.get(stack.id)?.conversation(active.address);
     run("pane.focus", { terminal: active.address });
-    cx.spawn(() => hc(["keys", active.address, key]));
+    cx.spawn(() =>
+      writeCommand(
+        term,
+        key,
+        () => findNode(layout(), stack.id)?.active === "main" && harnessIdentity(this.active()) === harnessIdentity(active),
+        conv?.identity === harnessIdentity(active) && conv.copilotStatusLine,
+        this.childOf(active)?.pid,
+      ),
+    );
   }
 
-  /** Binds the active pane to its conversation. True when a different harness replaced the previous one. */
   syncHarness(active: Target | null) {
     if (!active) return false;
-    const { replaced } = this.store.sync(active);
+    const { conv, replaced } = this.store.sync(active);
+    if ((conv.error === CODEX_BUSY || conv.error === STILL_WORKING) && (active.status === "idle" || active.status === "done"))
+      conv.error = null;
     if (!replaced) return false;
     if (this.currentAddress === active.address) {
       this.restorePosition = null;
@@ -1573,34 +2186,62 @@ export default class AgentChat extends View {
     return true;
   }
 
-  focusEditor() {
-    const active = this.resolveActiveTarget().active;
-    if (!this.isConversationTarget(active)) return;
-    if (this.waitingForChoice(active)) this.handle.focus();
+  focusChoice(active: Target | null) {
+    if (this.answer && this.answer.address === active?.address) return false;
+    if (this.conversation(active?.address)?.redrawing) return false;
+    const picker = this.entryOf(active?.address)?.termParsed?.meta.picker;
+    return this.waitingForChoice(active) && picker?.kind !== "terminal-only" && picker?.kind !== "grok-suggestion";
+  }
+
+  focusEditor(active = this.active()) {
+    if (DrawerBar.visible.size || !this.isConversationTarget(active)) return;
+    if (this.holdingDraft) this.composer.focus();
+    else if (this.focusChoice(active)) this.handle.focus();
     else (this.answer?.editor ?? this.composer).focus();
   }
 
+  get holdingDraft() {
+    return this.controlFocus?.surface === "draft" && this.controlFocus.addr === this.currentAddress;
+  }
+
+  focusAnswer(cx: Context) {
+    if (!this.holdingDraft || !this.answer || this.answer.address !== this.currentAddress) return;
+    this.controlFocus = { addr: this.currentAddress, surface: "answer", pending: false, fromTerminal: false };
+    this.answer.editor.focus();
+    cx.notify();
+  }
+
   syncControlFocus(active: Target | null, available: boolean, cx: Context) {
-    const addr = available && window()?.active !== false ? active?.address : null;
-    const surface = addr && (this.answer ? "answer" : this.waitingForChoice(active) ? "choices" : "editor");
+    const addr = available && !DrawerBar.visible.size && window()?.active !== false ? active?.address : null;
     const previous = this.controlFocus;
+    // A question can arrive in the middle of a paste or a single sequence of keystrokes.
+    const composing = addr && previous?.addr === addr && previous.surface === "editor" && this.composerFocused;
+    const reading = composing && active?.statusKind === "question" && pendingBlockedRequest(active, this.entryOf(addr));
+    const keepDraft =
+      this.answer && addr && previous?.addr === addr && (previous.surface === "draft" || (composing && this.composer.value()));
+    const surface = addr && (keepDraft ? "draft" : this.answer ? "answer" : !reading && this.focusChoice(active) ? "choices" : "editor");
     if (previous?.addr === addr && previous?.surface === surface) return;
-    const next = { addr, surface, fromTerminal: false };
+    const next = { addr, surface, fromTerminal: false, pending: false };
     this.controlFocus = next;
-    if (!addr) return;
+    if (!addr || keepDraft) return;
     // On a stack handover its former terminal may still own the keyboard.
     // During a conversation, transfer only the editor/root this card replaces.
     const entering = (previous?.addr !== addr || previous.fromTerminal) && props()?.stack && focused()?.terminal === addr;
     next.fromTerminal = Boolean(entering);
-    if (!entering && !this.composerFocused && !this.answerFocused && !this.handle.is_focused()) return;
-    cx.timer.after(0, () => {
-      if (
-        this.controlFocus !== next ||
-        this.resolveActiveTarget().active?.address !== addr ||
-        !this.isChatShown() ||
-        window()?.active === false
-      )
-        return;
+    // A status refresh can unmount the old editor before its queued focus transfer runs.
+    const transferring = previous?.addr === addr && previous.pending;
+    if (!entering && !transferring && !this.composerFocused && !this.answerFocused && !this.handle.is_focused()) return;
+    // Keystrokes can arrive between unmounting the old input and the first timer of the new one.
+    const editor = this.answer?.editor ?? this.composer;
+    if (!entering && previous?.addr === addr && surface !== "choices" && !this.#restoring.has(editor)) {
+      editor.focus();
+      next.fromTerminal = false;
+      return;
+    }
+    next.pending = true;
+    this.updateEditorAfterRender(cx, () => {
+      next.pending = false;
+      if (this.controlFocus !== next || this.active()?.address !== addr || !this.isChatShown() || window()?.active === false) return;
       if (entering && focused()?.terminal !== addr) return;
       this.focusEditor();
       if (surface === "choices") next.fromTerminal = false;
@@ -1608,8 +2249,8 @@ export default class AgentChat extends View {
   }
 
   appendContext(text: string, cx: Context, fromAttachment = false) {
-    const { active } = this.resolveActiveTarget();
-    if (!text || !this.isConversationTarget(active) || active.address !== this.currentAddress) return;
+    const active = this.currentTarget();
+    if (!text || !active) return;
     const draft = this.composer.value();
     if (fromAttachment) {
       const suffix = (draft ? "\n\n" : "") + text;
@@ -1622,8 +2263,12 @@ export default class AgentChat extends View {
       const before = draft.slice(Math.max(0, start - 2), start);
       const after = draft.slice(end, end + 2);
       const lead = before ? "\n\n".slice(before.match(/\n*$/u)?.[0].length ?? 0) : "";
-      const tail = after ? "\n\n".slice(after.match(/^\n*/u)?.[0].length ?? 0) : "";
+      const tail = "\n\n".slice(after.match(/^\n*/u)?.[0].length ?? 0);
       this.composer.replace(lead + text + tail);
+      if (tail.length < 2) {
+        const caret = start + lead.length + text.length + 2;
+        this.composer.set_selected_range({ start: caret, end: caret });
+      }
       this.composer.focus();
     }
     this.saveCurrentDraft();
@@ -1637,7 +2282,7 @@ export default class AgentChat extends View {
     const sideChat = Boolean(initial?.termParsed?.meta?.sideChat);
     const token = this.conversation(addr)?.capture();
     return () => {
-      const current = this.resolveActiveTarget().active;
+      const current = this.active();
       const entry = this.entryOf(addr);
       origin ??= entry?.sessionId;
       return (
@@ -1650,11 +2295,18 @@ export default class AgentChat extends View {
         Boolean(entry?.termParsed?.meta?.sideChat) === sideChat &&
         (!origin || entry?.sessionId === origin) &&
         this.isChatShown() &&
-        !this.answer &&
-        !this.waitingForChoice(current) &&
-        current.status !== "blocked"
+        this.acceptsFiles(current)
       );
     };
+  }
+
+  async attachmentPath(addr: string, path: string, current: () => boolean) {
+    const local = await localAttachmentPath(path, Boolean(settings()?.wsl), exec);
+    if (!current()) throw new Error("The conversation changed while adding files.");
+    if (!machineOf(addr)) return local;
+    const res = await hc(["put", "--json", "--", addr, local]);
+    if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Could not copy the file").trim());
+    return checkedAttachmentPath(field(parseResponse(res.stdout, "file transfer"), "path"));
   }
 
   attachFiles(active: Target, cx: Context, droppedPaths?: string[] | undefined) {
@@ -1662,13 +2314,13 @@ export default class AgentChat extends View {
     const available = this.draftContextOwner(active);
     if (!available() || checking()) return;
     const pending = this.attachingTo.get(addr);
+    const paths = droppedPaths ?? [];
     if (pending?.available()) {
-      for (const path of droppedPaths ?? []) pending.paths.add(path);
+      for (const path of paths) pending.paths.add(path);
       return;
     }
     const machine = machineOf(addr);
-    const wsl = Boolean(settings()?.wsl);
-    const batch = { available, paths: new Set(droppedPaths), pastes: [] };
+    const batch = { available, paths: new Set(paths), pastes: [] };
     this.attachingTo.set(addr, batch);
     const current = () => this.attachingTo.get(addr) === batch && available();
     cx.notify();
@@ -1686,17 +2338,15 @@ export default class AgentChat extends View {
             errors.push(String(error instanceof Error ? error.message : error));
           }
         }
-        for (const path of batch.paths) {
+        const remaining = batch.paths.values();
+        for (;;) {
+          const next = remaining.next();
+          if (next.done) break;
+          const path = next.value;
           if (!current()) break;
           try {
-            let dest = await localAttachmentPath(path, wsl, exec);
-            if (!current()) break;
-            if (machine) {
-              const res = await hc(["put", "--json", "--", addr, dest]);
-              if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Could not copy the file").trim());
-              dest = checkedAttachmentPath(JSON.parse(res.stdout)?.path);
-            }
-            if (!current()) break;
+            const dest = await this.attachmentPath(addr, path, current);
+            if (!current()) continue;
             this.appendContext("Attached file: " + dest, cx, true);
           } catch (error) {
             const name =
@@ -1725,8 +2375,7 @@ export default class AgentChat extends View {
     this.stickToBottom = false;
     this.pendingScrollBottom = false;
     this.scrollSettleGen++;
-    conv.loadingOlder = true;
-    conv.turnLimit += 40;
+    conv.expandHistory();
     this.sync.requestRead(conv, cx, true);
     cx.notify();
   }
@@ -1857,13 +2506,14 @@ export default class AgentChat extends View {
   }
 
   drawStatusPill() {
-    const { active } = this.resolveActiveTarget();
+    const active = this.active();
     this.liveDrawn.pill = this.pillKey(active);
-    return active?.status ? this.renderStatusPill(chatTheme(theme()), active) : div();
+    return active && this.displayedStatus(active) ? this.renderStatusPill(chatTheme(theme()), active) : div();
   }
 
   renderStatusPill(t: Theme, active: Target) {
-    const live = active.status === "working" || active.status === "blocked";
+    const status = this.displayedStatus(active);
+    const live = status === "working" || status === "blocked";
     const label = this.statusLabel(active);
     return h_flex()
       .id("chat-status")
@@ -1874,7 +2524,7 @@ export default class AgentChat extends View {
       .items_center()
       .rounded_full()
       .when(live, (el) => el.bg(t.surface))
-      .child(this.renderStatusDot(t, active.status, 6))
+      .child(this.renderStatusDot(t, status, 6))
       .child(
         div()
           .text_size(TEXT.meta)
@@ -1929,8 +2579,19 @@ export default class AgentChat extends View {
               .child(drawLabel === true ? label : drawLabel),
           ),
         );
-    const compact = (this.bodyWidth ?? 800) < 550;
+    const compact = this.compactHeader;
     const scope = [active?.space_name, active?.branch, machineOf(active?.address)].filter(Boolean).join("  /  ");
+    const meta = entry?.termParsed?.meta;
+    const canPreview =
+      (active.status === "working" || Boolean(meta?.piShell || meta?.claudeInterrupt)) &&
+      !meta?.picker &&
+      !meta?.approvalLines?.length &&
+      !pendingBlockedRequest(active, entry);
+    const preview = canPreview && this.openTerminalOutput === active.address;
+    if (!canPreview && this.openTerminalOutput === active.address) {
+      this.openTerminalOutput = null;
+      this.outputSnapshot = null;
+    }
     return v_flex()
       .on_size_change((size, cx) => this.measure("headerHeight", size, cx))
       .w_full()
@@ -1967,8 +2628,24 @@ export default class AgentChat extends View {
               .flex_none()
               .gap(6)
               .items_center()
-              .when(Boolean(entry?.model), (el) => el.child(this.renderModelLabel(t, entry, compact)))
-              .when(Boolean(active.status) && !compact, (el) => el.child(this.livePill))
+              .when(Boolean(entry?.model) && !this.narrowPane, (el) => el.child(this.renderModelLabel(t, entry, compact)))
+              .when(Boolean(this.displayedStatus(active)) && !compact, (el) => el.child(this.livePill))
+              .when(canPreview, (el) =>
+                el.child(
+                  button(
+                    "chat-live-output",
+                    preview ? "chevron-down" : "chevron-right",
+                    preview ? "Hide recent terminal output" : "Show recent terminal output",
+                    (cx) => {
+                      this.openTerminalOutput = preview ? null : active.address;
+                      this.outputSnapshot = null;
+                      cx.notify();
+                    },
+                    preview,
+                    compact ? false : "Output",
+                  ),
+                ),
+              )
               .when(Boolean(active), (el) =>
                 el.child(
                   props()?.stack
@@ -1988,6 +2665,7 @@ export default class AgentChat extends View {
               ),
           ),
       )
+      .when(preview, (el) => el.child(this.liveOutput))
       .when(tabPanes.length > 1, (el) =>
         el.child(
           h_flex()
@@ -3258,7 +3936,7 @@ export default class AgentChat extends View {
                       !controls.some((row) => row.lineIndex != null && (item.label === "Confirm selection" || item.label === row.label)),
                   )
                   .map(({ key, label }) =>
-                    btn(`appr-${key}`, label, key === "enter", (_e, cx) => {
+                    btn(`appr-${key}`, key === "enter" && this.holdingDraft ? "Write answer" : label, key === "enter", (_e, cx) => {
                       if (key) this.sendQuickApproval(cx, request, key);
                     }),
                   ),
@@ -3270,21 +3948,18 @@ export default class AgentChat extends View {
 
   renderSuggestions(t: Theme, draft: Mention, items: Suggestion[], loading: boolean, error: string | undefined) {
     const target = this.messageTarget;
-    const selected = items.find((item) => item.id === this.highlightedCommand) ?? items[0];
+    const selected = this.suggestionIndex(items);
     const list = v_flex()
       .id("file-suggestions")
       .role("list_box")
-      .absolute()
-      .bottom("100%")
-      .left(0)
-      .right(0)
-      .mb(4)
+      .w(Math.max(1, Math.min(760, this.bodyWidth / this.zoom - 2 * this.gutter)))
       .p(4)
       .rounded(RADIUS.card)
       .bg(t.surface)
       .border_1()
       .border_color(t.border)
       .shadow_md()
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
     if (!items.length) {
       return list.child(
@@ -3296,15 +3971,21 @@ export default class AgentChat extends View {
           .child(error || (loading ? "Finding project files…" : "No matching files")),
       );
     }
+    const rows = Math.max(1, Math.floor((this.viewportHeight / this.zoom - 8) / SUGGEST_ROW_H));
     return list.child(
       v_flex()
         .id("file-results")
-        .h(Math.min(SUGGEST_LIST_H, items.length * SUGGEST_ROW_H))
+        .h(Math.min(9, rows, items.length) * SUGGEST_ROW_H)
         .overflow_y_scrollbar()
         .track_scroll(this.suggestList)
+        .on_size_change((_size, cx) => {
+          this.suggestList.scroll_to_item(selected);
+          cx.notify();
+        })
         .children(
-          items.map((item) => {
-            const on = item === selected;
+          items.map((item, index) => {
+            const on = index === selected;
+            const start = item.name.lastIndexOf("/") + 1;
             return h_flex()
               .id(`file-${item.id}`)
               .role("list_box_option")
@@ -3327,7 +4008,8 @@ export default class AgentChat extends View {
                 if (!this.isActionTarget(target)) return;
                 const current = this.mentionTrigger();
                 if (current?.start === draft.start && current.end === draft.end && current.query === draft.query) {
-                  this.activateCommand(item, current, cx);
+                  const active = this.active();
+                  if (active) this.handleMenuAction("complete", active, cx, true, item.id);
                 }
               })
               .child(icon("file", 13, t.muted))
@@ -3337,10 +4019,18 @@ export default class AgentChat extends View {
                   .truncate()
                   .text_size(TEXT.body)
                   .font_semibold()
-                  .child(item.name || item.dispatch),
+                  .child(pathLabel(item.name.slice(start))),
               )
-              .child(div().flex_1().min_w(0).truncate().text_size(TEXT.ui).text_color(t.muted).child(""))
-              .tooltip([item.dispatch].join(" "));
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(TEXT.ui)
+                  .text_color(t.muted)
+                  .child(pathLabel(item.name.slice(0, start))),
+              )
+              .tooltip(item.dispatch);
           }),
         ),
     );
@@ -3908,25 +4598,47 @@ export default class AgentChat extends View {
   }
 
   renderComposer(t: Theme, active: Target, entry: Entry | null, cx: Context) {
-    const editor = this.answer?.editor ?? this.composer;
+    const answering = this.answer && !this.holdingDraft;
+    const editor = answering ? this.answerEditor : this.composer;
     const questionKey = this.answer?.key;
     const send = (cx: Context) => {
       if (this.currentAddress === active?.address && this.answer?.key === questionKey) this.sendMessage(cx);
     };
     const controls = this.composerControls();
-    this.renderedComposerControls = controls;
     const { hasText, draft } = controls;
+    const openingMention = this.messageTarget?.address !== active.address || this.renderedComposerControls?.draft?.start !== draft?.start;
+    this.renderedComposerControls = controls;
     const isSending = this.sendingTo.has(active?.address);
     const waitingForChoice = this.waitingForChoice(active);
     const attaching = this.attachingTo.has(active?.address);
-    const canSend = !attaching && !isSending && !waitingForChoice && hasText;
-    const isWorking = active?.status === "working";
     this.messageTarget = this.actionSnapshot(active);
-    const stopRequest = isWorking ? this.messageTarget : null;
     const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
+    const shellBusy = controls.shell && prompt?.piShell;
+    const conversation = this.conversation(active.address);
+    const verifying = conversation?.sessionCheck;
+    const editorId = "chat-editor-" + JSON.stringify([harnessIdentity(active), conversation?.epoch, answering ? questionKey : null]);
+    const commandBusy = this.commandBusy(active.address);
+    const saved = !this.answer && !commandBusy && this.draftStore?.otherCount(active.address);
+    const owner = saved && this.draftStore.owner(active.address);
+    const switchLabel = hasText ? "Switch draft" : "Restore draft";
+    const dismissing = waitingForChoice && this.canDismissSuggestion(active);
+    const canSend = !this.holdingDraft && !commandBusy && !shellBusy && (!waitingForChoice || dismissing) && hasText;
+    const stopRequest =
+      prompt?.piShell?.command || (prompt?.claudeInterrupt && canInterrupt(prompt))
+        ? this.actionSnapshot(active, prompt)
+        : active.status === "working" && canInterrupt(prompt)
+          ? this.messageTarget
+          : null;
+    const stopLabel = prompt?.piShell ? "Cancel shell command" : "Interrupt agent";
     // A native picker replaces the agent's editor, so the draft box stays usable beside it.
-    const inputShown = !waitingForChoice || Boolean(prompt?.picker);
-    const pickerCard = prompt && !prompt.approvalLines?.length ? prompt.picker : null;
+    const reading = active.statusKind === "question" && pendingBlockedRequest(active, entry);
+    const inputShown =
+      !waitingForChoice || Boolean(conversation?.redrawing || prompt?.picker || this.answer || (reading && this.composerFocused));
+    const inDrawer = waitingForChoice && [...DrawerBar.visible.values()].includes(active.address);
+    const pickerCard =
+      waitingForChoice && !inDrawer && prompt && !prompt.approvalLines?.length && !(isSending && prompt.picker?.terminalInput)
+        ? prompt.picker
+        : null;
     const selected = pickerCard?.options[pickerCard.selectedOptionIdx];
     const cursor = selected
       ? JSON.stringify([active.address, pickerCard?.kind, pickerCard?.title, pickerCard?.position, selected.lineIndex, selected.text])
@@ -3934,27 +4646,83 @@ export default class AgentChat extends View {
     if (selected?.lineIndex != null && this.pickerCursor !== cursor) this.pickerList.scroll_to_item(selected.lineIndex);
     this.pickerCursor = cursor;
     this.blockedReply = prompt && (active?.status === "blocked" || hasAnswerField(prompt)) ? { ...this.messageTarget, prompt } : null;
+    const actionError =
+      this.sendErrors.get(active.address) ||
+      (!this.answer &&
+        this.#draftSnapshot?.unconfirmed &&
+        "Delivery was interrupted. Check the conversation before sending this draft again.") ||
+      recentOutput(active.agentError);
     const errText =
-      this.sendErrors.get(active?.address) ||
+      actionError ||
       entry?.error ||
       (entry?.sessionError && entry.source === "session" ? "Showing saved history · " + entry.sessionError : entry?.sessionError);
     const contextBadge = entry?.context;
-    const shortcut = window()?.platform === "macos" ? "⌘ Enter" : "Ctrl+Enter";
-    const sendLabel = this.answer ? "Submit answer" : "Send message";
-    let hint = `/ commands · @ files · ${shortcut} send`;
-    if (props()?.overlay) hint += " · Esc close";
+    const shortcut = sendShortcut();
+    const button = (id: string, label: string) =>
+      Button.new(id).tab_stop(true).accessibility_label(label).flex_none().items_center().justify_center();
+    const draftButton = () =>
+      button("chat-switch-draft", switchLabel)
+        .h(24)
+        .px(6)
+        .rounded(RADIUS.control)
+        .bg(t.raised)
+        .text_size(TEXT.meta)
+        .text_color(t.foreground)
+        .focus((s) => s.bg(t.selected))
+        .cursor_pointer()
+        .tooltip(switchLabel + " · " + saved + " saved")
+        .hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          if (owner) this.switchDraft(active.address, owner, cx);
+        })
+        .child(switchLabel);
+    const canAttach = this.acceptsFiles(active);
+    const commands = !this.answer && (!waitingForChoice || this.canDismissSuggestion(active, true));
+    const inset = this.narrowPane ? 8 : 14;
+    const toolbarWidth = Math.min(760, (this.bodyWidth / this.zoom || 760) - 2 * this.gutter) - 2 * (inset + 1);
+    const toolSize = 24;
+    const actionSize = 30;
+    // Reserve Stop's place even at rest so a finishing turn cannot change the toolbar layout under the pointer.
+    const stacked = toolbarWidth < 2 * toolSize + 8 + 10 + 2 * actionSize + 6;
+    const labelRoom =
+      toolbarWidth - (Number(canAttach) + Number(commands)) * (toolSize + 8) - 10 - actionSize - (stopRequest ? actionSize + 6 : 0);
+    const roundButton = (id: string, label: string) =>
+      button(id, label)
+        .size(stacked ? HEIGHT.row : actionSize)
+        .rounded_full()
+        .border_1()
+        .focus((s) => s.border_color(t.accent));
+    const sending = isSending && !prompt?.piShell;
+    const sendLabel = sending
+      ? conversation?.sending?.delayed
+        ? "Waiting for Herdr… Terminal typing can pause delivery for 60s by default."
+        : "Sending…"
+      : answering
+        ? "Submit answer"
+        : "Send message";
+    let hint = this.compactHeader ? `${shortcut} send` : `/ commands · @ files · ${shortcut} send`;
+    if (props()?.overlay && !this.compactHeader) hint += " · Esc close";
     if (hasAnswerField(prompt)) hint = `${shortcut} answers this question`;
     if (waitingForChoice)
       hint =
-        ["auth", "permission", "opencode-permission", "pi-input"].includes(prompt?.approvalKind ?? "") ||
+        inDrawer ||
+        ["auth", "permission", "opencode-permission"].includes(prompt?.approvalKind ?? "") ||
+        prompt?.approvalKind?.endsWith("-input") ||
         ["sign-in", "terminal-only"].includes(prompt?.picker?.kind ?? "")
           ? "Continue in the terminal"
           : "Choose an option above to continue";
-    if (isSending) hint = "Sending…";
+    if (dismissing) hint = `${shortcut} send · Checks for unsent text in Grok`;
+    if (sending) hint = sendLabel;
+    if (shellBusy) hint = "Wait for the running command or stop it first.";
+    if (!isSending && this.resetPending(conversation)) hint = "Switching conversation…";
     if (attaching) hint = "Adding files…";
-    const canSuggest = Boolean(draft) && !waitingForChoice && !this.blockedReply;
-    const { items, loading, error } = canSuggest && draft ? this.suggestions(active, draft, cx) : { items: [] };
-    const paletteVisible = canSuggest;
+    if (this.holdingDraft) hint = `Message draft · ${shortcut} switches to the answer`;
+    if (verifying || reading || (waitingForChoice && this.answer)) hint = "Checking conversation…";
+    if (conversation?.redrawing && !isSending) hint = "Waiting for the terminal to redraw…";
+    const commandInput = draft?.slash && commands && this.composerFocused && !commandBusy;
+    const canSuggest = Boolean(draft && !draft.slash && !waitingForChoice && canAttach);
+    const { items, loading, error } = canSuggest && draft ? this.suggestions(active, draft, cx, openingMention) : { items: [] };
     const room = Math.max(
       56,
       (this.bodyHeight - this.headerHeight - (inputShown ? this.inputHeight : 0)) / this.zoom - 54 - (this.stickToBottom ? 0 : 32),
@@ -3971,7 +4739,7 @@ export default class AgentChat extends View {
       .flex_none()
       .w_full()
       .justify_center()
-      .px(24)
+      .px(this.gutter)
       .pt(8)
       .pb(18)
       .child(
@@ -3989,6 +4757,7 @@ export default class AgentChat extends View {
                 .when(Boolean(errText), (el) =>
                   el.child(
                     h_flex()
+                      .flex_none()
                       .px(12)
                       .py(7)
                       .gap(10)
@@ -4005,8 +4774,25 @@ export default class AgentChat extends View {
                           .min_w(0)
                           .child(errText ?? ""),
                       )
-                      // Reading recovers by itself; Retry asks for the full transcript now.
-                      .when(!this.sendErrors.get(active?.address), (row) =>
+                      .when(actionError === GROK_PASTE && hasText, (row) =>
+                        row.child(
+                          actionButton(t, "chat-copy-grok-draft", "Copy the draft and open Grok in the terminal")
+                            .flex_none()
+                            .px(8)
+                            .py(2)
+                            .rounded(RADIUS.control)
+                            .text_color(t.foreground)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => {
+                              if (active.address !== this.active()?.address || this.answer?.key !== questionKey) return;
+                              cx.write_to_clipboard(editor.value());
+                              this.openUnderlyingTerminal(active);
+                            })
+                            .child("Copy & open"),
+                        ),
+                      )
+                      .when(!actionError, (row) =>
                         row.child(
                           actionButton(t, "chat-retry-read", "Read the conversation again")
                             .flex_none()
@@ -4031,14 +4817,15 @@ export default class AgentChat extends View {
           .when(inputShown, (col) =>
             col.child(
               v_flex()
+                .id(editorId)
                 .relative()
                 .flex_none()
                 .on_size_change((size, cx) => this.measure("inputHeight", size, cx))
-                .when(Boolean(active) && !this.blockedReply && !waitingForChoice, (el) =>
-                  el.on_drop((event, cx) => this.attachFiles(active, cx, event.paths)),
-                )
-                .when(items.length > 0, (el) => {
-                  el = el.key_context("AgentChatMenu");
+                .when(canAttach, (el) => el.on_drop((event, cx) => this.attachFiles(active, cx, event.paths)))
+                .when(canSuggest || commandInput, (el) => {
+                  el = el.key_context(
+                    commandInput || items.length || loading ? "AgentChatFilePopup AgentChatResults" : "AgentChatFilePopup",
+                  );
                   for (const action of new Set(Object.values(MENU_KEYS))) {
                     el = el.on_action(`agent-chat-menu-${action}`, (_e, cx) => {
                       if (this.handleMenuAction(action, active, cx, true)) cx.stop_propagation();
@@ -4047,61 +4834,65 @@ export default class AgentChat extends View {
                   return el;
                 })
                 .on_key_up((e, cx) => {
+                  if (!answering && (e.key === "backspace" || e.key === "delete" || /^(?:ctrl|cmd)-a$/.test(e.keystroke)))
+                    this.draftStore.beginInput(active.address);
+                  this.trackFullSelection();
                   if (["left", "right", "home", "end", "up", "down"].includes(e.key)) {
                     this.notifyComposerControls(cx);
                   }
                 })
-                .on_mouse_up("left", (_e, cx) => this.notifyComposerControls(cx))
+                .on_mouse_up("left", (_e, cx) => {
+                  this.trackFullSelection();
+                  this.notifyComposerControls(cx);
+                })
                 .w_full()
-                .px(14)
+                .px(inset)
                 .pt(10)
                 .pb(9)
                 .gap(8)
                 .rounded(RADIUS.card)
                 .bg(t.surface)
                 .border_1()
-                .border_color((this.answer ? this.answerFocused : this.composerFocused) ? t.accent : t.input)
+                .border_color((answering ? this.answerFocused : this.composerFocused) ? t.accent : t.input)
                 .on_mouse_down("left", (_e, cx) => {
+                  if (!answering) this.draftStore.beginInput(active.address);
                   editor.focus();
                   cx.stop_propagation();
                 })
                 .child(
                   Textarea.new(editor)
-                    .accessibility_label(this.answer ? "Answer the current question" : "Message to agent")
+                    .accessibility_label(answering ? "Answer the current question" : "Message to agent")
                     .w_full()
                     .text_size(TEXT.read)
                     .text_color(t.foreground),
                 )
+                .when(Boolean(saved && !isSending && this.compactHeader), (el) => el.child(draftButton()))
                 .child(
-                  h_flex()
+                  (stacked ? v_flex() : h_flex())
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(10)
+                    .gap(stacked ? 4 : 10)
                     .child(
                       h_flex()
-                        .flex_1()
+                        .when(stacked, (el) => el.w_full().flex_none().flex_wrap().justify_center())
+                        .when(!stacked, (el) => el.flex_1())
                         .min_w(0)
                         .gap(8)
                         .items_center()
                         .when(Boolean(active), (el) =>
                           el
-                            .when(!this.blockedReply && inputShown, (row) =>
+                            .when(canAttach, (row) =>
                               row.child(
-                                Button.new("attach-files")
-                                  .tab_stop(true)
+                                button("attach-files", "Add file references")
                                   .disabled(attaching)
-                                  .accessibility_label("Add file references")
                                   .focus((s) => s.bg(t.selected))
                                   .tooltip(
                                     machineOf(active.address)
                                       ? "Copy files to " + machineOf(active.address) + " and add their paths to the draft"
                                       : "Add file paths to the draft",
                                   )
-                                  .size(24)
-                                  .flex_none()
-                                  .items_center()
-                                  .justify_center()
+                                  .size(toolSize)
                                   .rounded(RADIUS.control)
                                   .when(!attaching, (b) =>
                                     b
@@ -4112,78 +4903,65 @@ export default class AgentChat extends View {
                                   .child(icon("file", 14, attaching ? t.dim : t.muted)),
                               ),
                             )
-                            .when(!this.answer && !waitingForChoice, (row) =>
+                            .when(commands, (row) =>
                               row.child(
-                                Button.new("chat-slash-btn")
-                                  .tab_stop(true)
-                                  .accessibility_label("Agent commands")
+                                button("chat-slash-btn", "Agent commands")
                                   .focus((s) => s.border_color(t.accent))
-                                  .size(24)
-                                  .flex_none()
-                                  .items_center()
-                                  .justify_center()
+                                  .size(toolSize)
                                   .rounded(RADIUS.control)
                                   .bg(t.raised)
                                   .border_1()
                                   .border_color(t.border)
-                                  .cursor_pointer()
+                                  .disabled(commandBusy)
                                   .tooltip("Agent commands, skills and settings (/)")
-                                  .hover((s) => s.bg(t.hover))
+                                  .when(!commandBusy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
                                   .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                                  .on_click(() => this.openCommands(active, "/"))
-                                  .child(icon("slash", 13, t.muted)),
+                                  .on_click((_e, cx) => this.startCommand(active, cx))
+                                  .child(icon("slash", 13, commandBusy ? t.dim : t.muted)),
                               ),
                             ),
                         )
-                        .when(Boolean(contextBadge), (el) =>
+                        .when(Boolean(saved && !isSending && !this.compactHeader), (el) => el.child(draftButton()))
+                        .when(Boolean(contextBadge) && !stacked && labelRoom >= 160, (el) =>
                           el.child(
                             div()
+                              .id("chat-context-badge")
+                              .tooltip(contextBadge ?? "")
                               .truncate()
                               .text_size(TEXT.meta)
                               .text_color(t.dim)
                               .child(contextBadge ?? ""),
                           ),
                         )
-                        .child(div().truncate().text_size(TEXT.meta).text_color(t.dim).child(hint)),
+                        .when(!stacked && labelRoom >= 76, (el) =>
+                          el.child(
+                            div().id("chat-composer-hint").tooltip(hint).truncate().text_size(TEXT.meta).text_color(t.dim).child(hint),
+                          ),
+                        ),
                     )
                     .child(
                       h_flex()
                         .flex_none()
-                        .gap(6)
+                        .when(stacked, (row) => row.w_full().flex_wrap().justify_end())
+                        .gap(stacked ? 4 : 6)
                         .items_center()
-                        .when(isWorking, (el) =>
+                        .when(Boolean(stopRequest), (el) =>
                           el.child(
-                            Button.new("chat-stop-btn")
-                              .tab_stop(true)
-                              .accessibility_label("Interrupt agent")
-                              .focus((s) => s.border_color(t.accent))
-                              .size(30)
-                              .items_center()
-                              .justify_center()
-                              .rounded_full()
+                            roundButton("chat-stop-btn", stopLabel)
                               .bg(t.raised)
-                              .border_1()
                               .border_color(t.border)
                               .cursor_pointer()
-                              .tooltip("Interrupt agent")
+                              .tooltip(stopLabel)
                               .hover((s) => s.bg(t.hover))
                               .on_click((_e, cx) => stopRequest && this.interruptAgent(cx, stopRequest))
                               .child(icon("stop", 13, t.foreground)),
                           ),
                         )
                         .child(
-                          Button.new("chat-send-btn")
-                            .tab_stop(true)
+                          roundButton("chat-send-btn", sendLabel)
                             .disabled(!canSend)
-                            .accessibility_label(sendLabel)
-                            .tooltip(`${sendLabel} (${shortcut})`)
-                            .focus((s) => s.border_color(t.accent))
-                            .size(30)
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
+                            .tooltip(sending ? sendLabel : `${sendLabel} (${shortcut})`)
                             .bg(canSend ? t.solid : t.raised)
-                            .border_1()
                             .border_color(canSend ? t.solid : t.border)
                             .when(canSend, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
                             .on_click((_e, cx) => {
@@ -4192,11 +4970,24 @@ export default class AgentChat extends View {
                                 this.focusEditor();
                               }
                             })
-                            .child(icon("send", 15, canSend ? t.solid_foreground : t.dim)),
+                            .child(
+                              sending ? icon("refresh", 15, t.muted).spin(1000) : icon("send", 15, canSend ? t.solid_foreground : t.dim),
+                            ),
                         ),
                     ),
                 )
-                .when(paletteVisible, (el) => (draft ? el.child(this.renderSuggestions(t, draft, items, !!loading, error)) : el)),
+                .when(canSuggest, (el) =>
+                  !draft
+                    ? el
+                    : el.child(
+                        Popup.new("file-popup", div().size(1))
+                          .absolute()
+                          .left(0)
+                          .top(-4)
+                          .anchor("bottom_left")
+                          .content(this.renderSuggestions(t, draft, items, !!loading, error)),
+                      ),
+                ),
             ),
           ),
       );
@@ -4221,7 +5012,8 @@ export default class AgentChat extends View {
       const stackId = props()?.stack ?? "main-stack";
       const stack = findNode(layout(), stackId);
       if (!stack) return div();
-      const { active } = this.resolveActiveTarget();
+      const active = this.active();
+      if (this.checkingAgentChild(active, cx)) return div();
       this.scheduleStackSync(stack, active, cx);
       // The chat's own header has the way back to the terminal; floating over the chat or
       // the pane header would cover their controls.
@@ -4236,58 +5028,65 @@ export default class AgentChat extends View {
         .rounded(RADIUS.control)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => this.switchStack("toggle", cx))
+        .on_mouse_down("left", (_e, cx) => {
+          cx.stop_propagation();
+          this.switchStack("chat", cx);
+        })
+        .on_click((_e, cx) => this.switchStack("chat", cx))
         .child(icon("spark", 13, t.accent))
         .child(div().text_size(TEXT.ui).font_medium().text_color(t.foreground).child("Chat"));
     }
 
+    this.zoom = Number(settings().zoom) || 1;
     this.frameSnapshot = this.liveData();
     try {
       const { active, tabPanes, activeTabId } = this.resolveActiveTarget();
+      if (this.checkingAgentChild(active, cx)) return div();
       const nextAddr = active?.address ?? null;
       const harnessChanged = this.syncHarness(active);
 
-      if (nextAddr !== this.currentAddress || harnessChanged) {
-        this.switchTarget(nextAddr, cx);
-        if (nextAddr && !checking()) {
-          if (this.entryOf(nextAddr)) this.scheduleScrollSettle(cx, nextAddr);
-          this.refreshAfterRender(cx);
-        }
-      }
+      const switched = nextAddr !== this.currentAddress || harnessChanged;
+      if ((this.paused || switched) && this.isConversationTarget(active) && this.isChatShown())
+        this.conversation(active.address)?.checkResumedScreen(this.attachedView(active.address, "source"));
+      if (switched) this.switchTarget(nextAddr, cx);
+      this.syncDraftSession(cx, harnessChanged);
+      if (nextAddr && this.draftStore.changed(nextAddr)) this.restoreEditor(this.composer, this.draftStore.draft(nextAddr), cx);
 
-      this.syncFilesPanel(active, cx);
       if (!this.isConversationTarget(active)) {
+        this.syncFilesPanel(active, cx);
         const p = props();
         if (p?.overlay && !checking() && !this.closingForShell) {
           this.closingForShell = true;
           cx.timer.after(0, () => {
             this.closingForShell = false;
-            if (!this.isConversationTarget(this.resolveActiveTarget().active)) closeOverlay(p.overlay);
+            if (!this.isConversationTarget(this.active())) closeOverlay(p.overlay);
           });
         }
         return div();
       }
 
-      if (this.isChatShown()) {
+      const entry = this.entryOf(active.address) ?? null;
+      const shown = this.isChatShown();
+      this.syncAnswer(active, entry, cx);
+      this.syncControlFocus(active, shown, cx);
+      if (switched && !checking() && entry) this.scheduleScrollSettle(cx, active.address);
+      if (shown) {
         // A status report changes the screen first; read it without waiting for the next tick.
         const statusChanged = active.seq && active.seq !== this.lastSeenSeq;
         this.lastSeenSeq = active.seq;
-        if (this.paused || statusChanged) {
-          this.paused = false;
-          this.refreshAfterRender(cx, true);
-        }
+        const resume = this.paused || Boolean(statusChanged);
+        this.paused = false;
+        if (resume || (switched && !checking())) this.refreshAfterRender(cx, resume);
         this.schedulePoll(cx);
       }
 
-      const entry = active ? (this.entryOf(active.address) ?? null) : null;
-      this.syncAnswer(active, entry);
+      this.syncFilesPanel(active, cx);
       const overlay = props()?.overlay;
       const prompt = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
-      this.syncControlFocus(active, this.isChatShown(), cx);
       const dismissKey = promptDismissKey(prompt, active?.status);
       const dismissRequest = dismissKey ? this.actionSnapshot(active, prompt) : null;
-      this.zoom = Number(settings().zoom) || 1;
+      const piLatest =
+        entry?.source === "terminal" && prompt?.piScrolled && !this.waitingForChoice(active) ? this.actionSnapshot(active, prompt) : null;
       this.syncLiveParts(active, cx);
 
       return v_flex()
@@ -4298,13 +5097,31 @@ export default class AgentChat extends View {
         .bg(t.background)
         .text_color(t.foreground)
         .track_focus(this.handle)
+        .when(Boolean(overlay && dismissRequest), (root) =>
+          root.key_context("AgentChatDismiss").on_action("agent-chat-dismiss-request", (_e, cx) => {
+            if (dismissRequest && dismissKey) this.sendQuickApproval(cx, dismissRequest, dismissKey);
+            cx.stop_propagation();
+          }),
+        )
         .on_size_change((size, cx) => {
-          const before = this.bodyWidth ?? 800;
-          this.measure("bodyHeight", size, cx);
+          const before = this.compactHeader;
+          const narrow = this.narrowPane;
           this.bodyWidth = size.width;
-          if (before < 550 !== size.width < 550) cx.notify();
+          this.measure("bodyHeight", size, cx);
+          const rows = Math.max(1, Math.min(6, Math.floor((size.height / this.zoom - 300) / 24)));
+          this.composer.set_auto_grow(1, rows);
+          this.answerEditor.set_auto_grow(1, rows);
+          if (before !== this.compactHeader || narrow !== this.narrowPane) cx.notify();
         })
         .on_key_down((e, cx) => {
+          if (e.key_char === "/" && !this.answer) {
+            if (this.composerFocused) this.saveCurrentDraft();
+            else if (prompt?.picker?.kind === "copilot-command" && this.handle.is_focused()) {
+              if (!e.is_held) this.startCommand(active, cx);
+              cx.stop_propagation();
+              return;
+            }
+          }
           if (MENU_KEYS[e.keystroke] && this.handleMenuAction(MENU_KEYS[e.keystroke] ?? "", active, cx)) {
             cx.stop_propagation();
             return;
@@ -4320,7 +5137,7 @@ export default class AgentChat extends View {
         })
         .child(this.renderHeader(t, active, entry, tabPanes, activeTabId))
         .child(this.renderMessages(t, active, entry))
-        .when(!this.stickToBottom, (row) =>
+        .when(!this.stickToBottom || Boolean(piLatest), (row) =>
           row.child(
             h_flex()
               .w_full()
@@ -4330,7 +5147,7 @@ export default class AgentChat extends View {
                 Button.new("chat-latest")
                   .tab_stop(true)
                   .focus((s) => s.border_color(t.accent))
-                  .accessibility_label("Go to latest message")
+                  .accessibility_label(piLatest ? "Go to the latest message in Pi" : "Go to latest message")
                   .items_center()
                   .gap(5)
                   .px(10)
@@ -4341,9 +5158,17 @@ export default class AgentChat extends View {
                   .border_color(t.border)
                   .cursor_pointer()
                   .hover((style) => style.bg(t.hover))
-                  .on_click((_e, cx) => this.followLatest(cx))
+                  .on_click((_e, cx) => {
+                    this.followLatest(cx);
+                    if (piLatest) this.runUserAction(cx, piLatest, { kind: "pi-latest" });
+                  })
                   .child(icon("chevron-down", 12, t.muted))
-                  .child(div().text_size(TEXT.ui).text_color(t.foreground).child("Latest")),
+                  .child(
+                    div()
+                      .text_size(TEXT.ui)
+                      .text_color(t.foreground)
+                      .child(piLatest ? "Latest in Pi" : "Latest"),
+                  ),
               ),
           ),
         )
