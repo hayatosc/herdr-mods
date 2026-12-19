@@ -23,7 +23,6 @@ export function foregroundProgram(name: string | null | undefined, argv: string[
   return JSON.stringify([binary, ...args]);
 }
 
-/** Maps Herdr and foreground identities to a supported session reader. */
 export function detectFirstClassAgent(
   target: { app?: string | null | undefined; program?: { key?: string } | null } | null,
   termMeta: { fgArgv?: string[] | null | undefined; fgName?: string | null | undefined } | null = null,

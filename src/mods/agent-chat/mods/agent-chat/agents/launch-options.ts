@@ -114,6 +114,8 @@ export function launchSessionOptions(agent: string, argv?: string[] | null) {
     isResumed: boolean;
     launchSessionId?: string;
     piSessionArgs?: string[];
+    piNoSession?: true;
+    regularScreen?: boolean;
     copilotConfigDir?: string | null;
     copilotRemote?: boolean;
     openCodeLaunchSession?: string | null;
@@ -132,7 +134,8 @@ export function launchSessionOptions(agent: string, argv?: string[] | null) {
     const key = equals < 0 ? arg : arg.slice(0, equals);
     const value = () => (equals < 0 ? (i + 1 < end ? (argv[++i] ?? null) : null) : arg.slice(equals + 1));
     if (agent === "codex") {
-      if (CODEX_VALUE_OPTIONS.has(key)) {
+      if (arg === "--no-alt-screen") options.regularScreen = true;
+      else if (CODEX_VALUE_OPTIONS.has(key)) {
         value();
       } else if (!arg.startsWith("-")) {
         if (options.isResumed) {
@@ -173,10 +176,14 @@ export function launchSessionOptions(agent: string, argv?: string[] | null) {
         if (id && SESSION_UUID.test(id)) options.launchSessionId = id.toLowerCase();
       }
     } else if (agent === "pi") {
-      if (["--session", "--session-id", "--session-dir"].includes(key)) {
+      if (key === "--tui-mode") options.regularScreen = value() === "regular";
+      else if (["--session", "--session-id", "--session-dir"].includes(key)) {
         const selected = value();
         if (selected) pi.push(key, selected);
-      } else if (["--no-session", "--continue", "-c", "--resume", "-r"].includes(arg)) pi.push(arg);
+      } else if (["--no-session", "--continue", "-c", "--resume", "-r"].includes(arg)) {
+        if (arg === "--no-session") options.piNoSession = true;
+        pi.push(arg);
+      }
     } else if (agent === "opencode" && (key === "--session" || key === "-s")) {
       options.openCodeLaunchSession = value() || null;
     } else if (arg === "--continue" || arg === "-c") {

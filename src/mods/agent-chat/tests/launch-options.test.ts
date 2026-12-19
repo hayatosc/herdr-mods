@@ -1,6 +1,46 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { launchSessionOptions } from "../mods/agent-chat/agents/launch-options.ts";
+import { agentOwner, terminalLauncher } from "../../../shared/terminal-owner.ts";
+
+await test("a Windows batch launcher forwards only the actual child's session selectors to history", async () => {
+  const launcher = terminalLauncher("pi", 40776, "cmd.exe", ["cmd.exe", "/d", "/c", "C:\\tools\\run.cmd"]);
+  assert.ok(launcher);
+  const dir = "C:\\Work Files\\検証🍀\\sessions";
+  const lines = [
+    ['"C:\\Work Files\\pi.exe" --provider test --model qa-pi --session-dir "' + dir + '" -- "--no-session"', ["--session-dir", dir]],
+    ['pi.exe --session-dir="' + dir + '\\\\" --no-extensions', ["--session-dir", dir + "\\"]],
+    ['pi.exe --session-dir "" --no-session', ["--no-session"]],
+    ['pi.exe "use \\"--no-session\\" in the demo"', []],
+    ['pi.exe --session-dir C:\\logs\\pi -- "some text" --session other.jsonl', ["--session-dir", "C:\\logs\\pi"]],
+  ] satisfies [string, string[]][];
+  for (const [command, expected] of lines) {
+    const child = await agentOwner(
+      async (_, args) => {
+        assert.match(args.at(-1) ?? "", /CommandLine/);
+        assert.doesNotMatch(args.at(-1) ?? "", /C:\\tools|--session-dir/);
+        return { code: 0, stdout: "5552 pi.exe\r\n" + command };
+      },
+      launcher,
+      null,
+      true,
+    );
+    assert.ok(child);
+    assert.deepEqual(launchSessionOptions("pi", child.argv).piSessionArgs, expected, command);
+  }
+  assert.equal(
+    await agentOwner(async () => ({ code: 0, stdout: "5552 pi.exe\r\nnot-pi.exe --session-dir other" }), launcher, null, true),
+    null,
+  );
+  await agentOwner(
+    async (_, args) => {
+      assert.doesNotMatch(args.at(-1) ?? "", /CommandLine/);
+      return { code: 0, stdout: "5552 pi.exe\r\n" };
+    },
+    launcher,
+    null,
+  );
+});
 
 await test("Codex resume is the first subcommand, including after global options", () => {
   for (const args of [
