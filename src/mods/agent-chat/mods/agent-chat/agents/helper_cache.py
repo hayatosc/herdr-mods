@@ -7,6 +7,7 @@ import re
 import stat
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 root = Path.home() / ".herdr-agent-chat-cache"
@@ -32,17 +33,27 @@ if not re.fullmatch(r"[a-z]+-[0-9]+-[0-9a-f]+", key):
 script = root / (key + ".py")
 
 
-def contents(path):
+@contextmanager
+def cache_file(path, edit=False):
     # Nonblocking also lets us reject a non-regular cache entry without waiting.
     flags = (
-        os.O_RDONLY
+        (os.O_RDWR if edit else os.O_RDONLY)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    validate(path.lstat(), stat.S_ISREG)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        validate(os.fstat(stream.fileno()), stat.S_ISREG)
+    before = path.lstat()
+    validate(before, stat.S_ISREG)
+    with os.fdopen(os.open(path, flags), "r+b" if edit else "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        validate(opened, stat.S_ISREG)
+        if not os.path.samestat(before, opened):
+            raise ValueError("Helper cache entry changed")
+        yield stream
+
+
+def contents(path):
+    with cache_file(path) as stream:
         return stream.read()
 
 
@@ -57,6 +68,15 @@ def describe(data, token=None):
     if token is not None:
         info["token"] = token
     print(json.dumps(info))
+
+
+def fragment(value):
+    if value.startswith("z"):
+        import base64
+        import zlib
+
+        return zlib.decompress(base64.b64decode(value[1:], validate=True))
+    return json.loads(value).encode("utf8")
 
 
 if action in ("run", "run-file"):
@@ -125,7 +145,7 @@ else:
         try:
             with os.fdopen(fd, "wb") as stream:
                 if args:
-                    stream.write(json.loads(args[1]).encode("utf8"))
+                    stream.write(fragment(args[1]))
             if args and args[0] == "complete":
                 describe(contents(Path(name)), Path(name).name)
             else:
@@ -137,16 +157,12 @@ else:
         part = upload_file(args[0])
         if action in ("append", "inspect-upload"):
             if len(args) > 1:
-                flags = (
-                    os.O_WRONLY
-                    | os.O_APPEND
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_BINARY", 0)
-                )
-                validate(part.lstat(), stat.S_ISREG)
-                with os.fdopen(os.open(part, flags), "ab") as stream:
-                    validate(os.fstat(stream.fileno()), stat.S_ISREG)
-                    stream.write(json.loads(args[1]).encode("utf8"))
+                with cache_file(part, edit=True) as stream:
+                    if len(args) > 2:
+                        stream.seek(int(args[2]))
+                    else:
+                        stream.seek(0, os.SEEK_END)
+                    stream.write(fragment(args[1]))
             if action == "inspect-upload":
                 describe(contents(part))
         elif action == "publish":
@@ -154,9 +170,6 @@ else:
                 raise ValueError("Helper upload changed")
             os.replace(part, script)
         elif action == "discard":
-            try:
-                part.unlink()
-            except FileNotFoundError:
-                pass
+            part.unlink(missing_ok=True)
         else:
             raise ValueError("Unknown helper operation")

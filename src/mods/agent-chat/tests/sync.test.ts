@@ -2,6 +2,7 @@ import { required } from "./required.ts";
 import type { Task, Tick, Target, SyncModule, ConversationModule, Payload } from "./native-types.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { inflateSync } from "node:zlib";
 import { loadNativeView, seed } from "./native-view.ts";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
 
@@ -47,7 +48,8 @@ function python(respond: (payload: Payload) => unknown) {
         : { code: 0, stdout: JSON.stringify("t"), stderr: "" };
     }
     if (action === "append" || action === "inspect-upload") {
-      if (args[at + 5]) staged += JSON.parse(required(args[at + 5]));
+      const block = args[at + 5];
+      if (block) staged += block.startsWith("z") ? inflateSync(Buffer.from(block.slice(1), "base64")).toString("utf8") : JSON.parse(block);
       return action === "inspect-upload"
         ? { code: 0, stdout: JSON.stringify({ source: staged, digest: "d" }), stderr: "" }
         : { code: 0, stdout: "", stderr: "" };

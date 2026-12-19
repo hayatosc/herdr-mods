@@ -74,6 +74,27 @@ class HelperTests(unittest.TestCase):
         result = self.invoke("run", self.digest, json.dumps("literal\n--prompt"))
         self.assertEqual(json.loads(result.stdout), ["日本語🌱", "literal\n--prompt"])
 
+    def test_out_of_order_writes_use_utf8_byte_offsets(self):
+        token = json.loads(self.invoke("begin").stdout)
+        start = self.source.index("日")
+        parts = [self.source[:start], "日本", "語🌱", self.source[start + 4 :]]
+        offset = 0
+        writes = []
+        for part in parts:
+            writes.append((token, json.dumps(part), str(offset)))
+            offset += len(part.encode("utf8"))
+        self.invoke("append", *writes[-1])
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            list(pool.map(lambda args: self.invoke("append", *args), writes[-2::-1]))
+        self.assertEqual(
+            json.loads(self.invoke("inspect-upload", token).stdout),
+            {"source": self.source, "digest": self.digest},
+        )
+        self.invoke("publish", token, self.digest)
+        self.assertEqual(
+            json.loads(self.invoke("inspect").stdout)["source"], self.source
+        )
+
     def test_interrupted_upload_leaves_previous_version_and_stale_cache_is_not_run(
         self,
     ):
