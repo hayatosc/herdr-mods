@@ -1206,11 +1206,9 @@ export default class AgentChat extends View {
     if (
       !prev ||
       prev.hasText !== controls.hasText ||
-      lastDraft?.prefix !== draft?.prefix ||
       lastDraft?.query !== draft?.query ||
       lastDraft?.start !== draft?.start ||
-      lastDraft?.end !== draft?.end ||
-      lastDraft?.prefix !== draft?.prefix
+      lastDraft?.end !== draft?.end
     ) {
       cx.notify();
     }
@@ -2872,12 +2870,7 @@ export default class AgentChat extends View {
               .on_click((_e, cx) => {
                 if (!this.isActionTarget(target)) return;
                 const current = this.mentionTrigger();
-                if (
-                  current?.prefix === draft.prefix &&
-                  current.start === draft.start &&
-                  current.end === draft.end &&
-                  current.query === draft.query
-                ) {
+                if (current?.start === draft.start && current.end === draft.end && current.query === draft.query) {
                   this.activateCommand(item, current, cx);
                 }
               })

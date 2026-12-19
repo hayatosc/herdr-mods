@@ -1,12 +1,12 @@
 import { isRecord } from "../../../../../shared/decode.ts";
-type Exec = (
-  command: string,
-  args: string[],
-  opts: { cwd?: string; on?: string | null; timeout: number },
-) => Promise<{ code: number; stdout: string; stderr?: string }>;
+import { mentionPath, singleLinePath } from "../../../../../shared/paths.ts";
+import { insideCode } from "./transcript-state.ts";
+type Result = { code: number; stdout: string; stderr?: string };
+export type Exec = (command: string, args: string[], opts: { cwd?: string; on?: string | null; timeout: number }) => Promise<Result>;
+type More = (cmd: string[], cwd: string, on: string | null, skip: number) => Promise<Result>;
 type Match = { path: string; rank: number };
 export function checkedAttachmentPath(path: unknown) {
-  if (typeof path !== "string" || !path || /[\x00-\x1f\x7f-\x9f]/u.test(path)) {
+  if (typeof path !== "string" || !singleLinePath(path)) {
     throw new Error("Invalid attachment path.");
   }
   return path;
@@ -25,59 +25,105 @@ export async function localAttachmentPath(value: unknown, wsl: boolean | string,
 
 // Git supplies tracked and non-ignored untracked paths. In ordinary folders,
 // ripgrep applies .ignore and .gitignore without walking hidden directories.
-export async function projectFiles(exec: Exec, cwd: string, on: string | null) {
+export async function projectFiles(exec: Exec, cwd: string, on: string | null, more?: More, pause?: () => Promise<unknown>) {
   const options = { cwd, on, timeout: 8000 };
+  async function listing(bin: string, args: string[]) {
+    try {
+      return await exec(bin, args, options);
+    } catch (error) {
+      // A remote exec rejects an oversized response before providing any records.
+      if (!on || !more) throw error;
+      return more([bin, ...args], cwd, on, 0);
+    }
+  }
+  let args = ["ls-files", "-z", "-t", "--cached", "--deleted", "--others", "--exclude-standard", "--", "."];
   let git;
   try {
-    git = await exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], options);
+    git = await listing("git", args);
   } catch {
     // git is optional for projects that use another VCS.
   }
   let output = git?.stdout || "";
-  if (git?.code !== 0) {
+  const tagged = git?.code === 0;
+  if (!tagged) {
     if (git?.code === 128 && (await exec("git", ["rev-parse", "--is-inside-work-tree"], options)).code === 0) {
       throw new Error(git.stderr?.trim() || "Cannot list Git files");
     }
-    let files;
-    try {
-      files = await exec(
-        "rg",
-        ["--files", "--null", "--no-require-git", "--path-separator", "/", "--glob", "!**/node_modules/**", "--"],
-        options,
-      );
-    } catch {
-      throw new Error("File search outside a Git repository requires ripgrep.");
-    }
-    if (files.code !== 0 && files.code !== 1) throw new Error(files.stderr?.trim() || "Cannot list project files");
+    args = ["--files", "--null", "--sort", "path", "--no-require-git", "--path-separator", "/", "--glob", "!**/node_modules/**", "--"];
+    const files = await listing("rg", args).catch(() => null);
+    if (!files || files.code === 127) throw new Error("File search outside a Git repository requires ripgrep.");
+    if (files.code && (files.code !== 1 || files.stderr?.trim())) throw new Error(files.stderr?.trim() || "Cannot list project files");
     output = files.stdout || "";
   }
-  return [...new Set(output.split("\0").filter((path) => path && !/[\x00-\x1f]/u.test(path)))];
+  const paths = new Set<string>();
+  let skip = 0;
+  while (output) {
+    const rows = output.split("\0");
+    rows.pop();
+    for (const row of rows) {
+      if (++skip % 4096 === 0 && pause) await pause();
+      const path = tagged ? row.slice(2) : row;
+      // --deleted emits an R record after the ordinary cached entry.
+      if (tagged && (row[0] === "R" || row[0] === "S")) paths.delete(path);
+      else if (singleLinePath(path)) paths.add(path);
+    }
+    // exec can stop at 8 MiB even on a record boundary. One UTF-16 unit takes at most three UTF-8 bytes.
+    if (output.endsWith("\0") && output.length * 3 < 8388608) break;
+    if (!more || !rows.length) throw new Error("Incomplete project file list");
+    const next = await more([tagged ? "git" : "rg", ...args], cwd, on, skip);
+    if (next.code) throw new Error(next.stderr?.trim() || "Cannot continue file search");
+    output = next.stdout;
+  }
+  return [...paths];
 }
+
+const boundary = /[\s\u0085、。，．！？：；「」『』（）［］【】〈〉《》…([{]/u;
 
 // Keep mention offsets in the UTF-16 coordinates used by TextareaState.
 export function parseFileMention(text: string, selection: { start: number; end: number }) {
   if (selection.start !== selection.end) return null;
   const cursor = selection.end;
   const before = text.slice(0, cursor);
-  const quoted = before.match(/(?:^|\s)@"((?:[^"\\\r\n]|\\.)*)$/u);
-  if (quoted) {
-    const tail = text.slice(cursor).match(/^(?:[^"\\\r\n]|\\.)*"/u)?.[0] ?? text.slice(cursor).match(/^[^\s"]*/u)?.[0] ?? "";
-    return {
-      prefix: "@",
-      query: (quoted[1] ?? "").replace(/\\(["\\])/gu, "$1"),
-      start: cursor - (quoted[1] ?? "").length - 2,
-      end: cursor + tail.length,
-    };
+  let start = before.lastIndexOf("@");
+  if (start < 0) return null;
+  const quoted = before.match(/@"((?:[^"\\\r\n\u0085\u2028\u2029]|\\.)*)$/u);
+  if (quoted?.index !== undefined) start = quoted.index;
+  while (start > 0 && !boundary.test(before.charAt(start - 1))) start = before.lastIndexOf("@", start - 1);
+  if (start < 0) return null;
+  const query = before.slice(start + 1);
+  if (quoted?.index !== start && (/[\s\u0085"]/u.test(query) || /[^:]:\d+(?:-\d+)?[^\w/\\]*$/u.test(query))) return null;
+  if (insideCode(before.slice(0, start))) return null;
+  if (quoted?.index === start) {
+    const rest = text.slice(cursor).match(/^(?:[^"\\\r\n\u0085\u2028\u2029]|\\.)*"/u)?.[0] ?? "";
+    return { query: (quoted[1] ?? "").replace(/\\(["\\])/gu, "$1"), start, end: cursor + rest.length };
   }
-  const match = before.match(/(?:^|\s)@([^\s"]*)$/u);
-  if (!match) return null;
-  const query = match[1] ?? "";
-  const tail = text.slice(cursor).match(/^[^\s"]*/u)?.[0] ?? "";
-  return { prefix: "@", query, start: cursor - query.length - 1, end: cursor + tail.length };
+  return { query, start, end: cursor };
+}
+
+function searchKey(path: string) {
+  return path.normalize("NFC").toLowerCase();
+}
+
+export function completionEnd(text: string, token: NonNullable<ReturnType<typeof parseFileMention>>, path: string) {
+  const { query, end } = token;
+  if (!query || end >= text.length || text.charAt(end - 1) === '"') return end;
+  const full = searchKey(path);
+  let part = searchKey(query).replace(/^\.\//u, "");
+  const cluster = /\p{Regional_Indicator}{2}|\S(?:[\p{M}\p{Emoji_Modifier}]|\u200d\S)*/uy;
+  cluster.lastIndex = end;
+  let matched = end;
+  while (part.length < full.length) {
+    const next = cluster.exec(text)?.[0];
+    if (!next) break;
+    part += searchKey(next);
+    if (!full.includes(part)) break;
+    matched = cluster.lastIndex;
+  }
+  return end + text.slice(end, matched).replace(/\p{P}+$/u, "").length;
 }
 
 export function matchingFiles(paths: string[], query: string) {
-  const needle = query.normalize("NFC").toLowerCase().replace(/^\.\//u, "");
+  const needle = searchKey(query).replace(/^\.\//u, "");
   const fuzzy = needle.replace(/\s/gu, "");
   const follows = (value: string) => {
     let offset = 0;
@@ -92,7 +138,7 @@ export function matchingFiles(paths: string[], query: string) {
   const compare = (a: Match, b: Match | undefined) =>
     !b ? -1 : a.rank - b.rank || a.path.length - b.path.length || a.path.localeCompare(b.path);
   for (const path of paths) {
-    const full = path.normalize("NFC").toLowerCase();
+    const full = needle ? searchKey(path) : "";
     const name = full.slice(full.lastIndexOf("/") + 1);
     const rank =
       name === needle
@@ -121,7 +167,6 @@ export function matchingFiles(paths: string[], query: string) {
   return matches.map(({ path }) => ({
     id: `file:${path}`,
     name: path,
-    category: "file",
     dispatch: mentionText(path),
   }));
 }
@@ -137,7 +182,6 @@ export const CHAT_KEY = "agent-chat.chat";
 export const MENTION_KEY = "agent-chat.mention";
 const MENTION_FRESH_MS = 5000;
 
-/** The `@` reference for a Files panel request, or null when it is not for `target` now. */
 export function panelMention(
   request: unknown,
   target: { address: string; machine: string | null; cwd: string | null } | null,
@@ -146,7 +190,6 @@ export function panelMention(
   if (!isRecord(request) || typeof request.at !== "number") return null;
   if (typeof request?.path !== "string" || !target?.address || request.address !== target.address) return null;
   if (!(Math.abs(now - request.at) < MENTION_FRESH_MS) || (request.on ?? null) !== target.machine) return null;
-  const base = target.cwd ? target.cwd.replace(/\/+$/u, "") + "/" : null;
-  const path = request.path + "/" === base ? "." : base && request.path.startsWith(base) ? request.path.slice(base.length) : request.path;
-  return !path || /[\x00-\x1f\x7f-\x9f]/u.test(path) ? null : mentionText(path);
+  const path = mentionPath(request.path, target.cwd);
+  return path && mentionText(path);
 }

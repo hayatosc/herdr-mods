@@ -11,6 +11,14 @@ await test("a multiline user prompt keeps visible line breaks, code indentation 
   assert.equal(result.text.slice(required(result.range).start, required(result.range).end), "needle");
 });
 
+await test("list fences keep literal code and end before the next paragraph's search match", () => {
+  const code = "- ```js\n  @decorator\n  class X {}\n  ```";
+  const text = code + "\n\n次の段落\n確認🌿";
+  const result = userMarkdown(text, { start: text.indexOf("確認"), end: text.length });
+  assert.equal(result.text, code + "\n\n次の段落  \n確認🌿");
+  assert.equal(result.text.slice(required(result.range).start, required(result.range).end), "確認🌿");
+});
+
 const tail = [{ id: "reply", role: "assistant", text: "A partial response" }];
 const user = { id: "request", role: "user", text: "Question" };
 const noSession = { ok: false, noSession: true };

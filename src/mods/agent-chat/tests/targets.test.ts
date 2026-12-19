@@ -554,7 +554,7 @@ await test("a slow file refresh keeps the last project matches available while r
   // Suggestions are drawn during render; the read starts once it is over.
   assert.equal(finish, undefined);
   required(timers.shift())(cx);
-  pending.resolve({ code: 0, stdout: "a-new\0" });
+  pending.resolve({ code: 0, stdout: "? a-new\0" });
   await finish;
   assert.deepEqual(
     view.suggestions(target, draft, cx).items.map((i) => i.name),
