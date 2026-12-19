@@ -357,6 +357,79 @@ class SessionTests(unittest.TestCase):
             )
             self.assertEqual(self.extract("codex")["messages"][-1]["text"], raw)
 
+    def test_grok_questions_keep_updates_multiple_picks_and_typed_answers(self):
+        sid = str(uuid4())
+        cid = "ask"
+        questions = [
+            {
+                "question": "Which files?",
+                "options": [
+                    {"label": "Summary", "description": "Overview"},
+                    {"label": "Index"},
+                ],
+            },
+            {"question": "色は？", "options": [{"label": "青"}, {"label": "赤"}]},
+        ]
+        self.grok_session(
+            sid,
+            [
+                (
+                    "user_message_chunk",
+                    {"content": {"type": "text", "text": "Choose export settings"}},
+                ),
+                (
+                    "tool_call",
+                    {
+                        "toolCallId": cid,
+                        "_meta": {"x.ai/tool": {"name": "ask_user_question"}},
+                    },
+                ),
+                (
+                    "tool_call_update",
+                    {
+                        "toolCallId": cid,
+                        "status": "in_progress",
+                        "rawInput": {
+                            "variant": "AskUserQuestion",
+                            "questions": questions,
+                        },
+                    },
+                ),
+                (
+                    "tool_call_update",
+                    {
+                        "toolCallId": cid,
+                        "status": "completed",
+                        "rawOutput": {
+                            "type": "AskUserQuestion",
+                            "UserAnswered": {
+                                "answers": [
+                                    {
+                                        "question": "Which files?",
+                                        "picked": ["Summary", "Index"],
+                                    },
+                                    {
+                                        "question": "色は？",
+                                        "picked": [],
+                                        "typed": "深い緑",
+                                    },
+                                ]
+                            },
+                        },
+                    },
+                ),
+            ],
+        )
+        (block,) = self.extract("grok", launchSessionId=sid)["messages"][-1]["blocks"]
+        self.assertEqual(block["kind"], "questions")
+        self.assertFalse(block.get("pending"))
+        first, second = block["questions"]
+        self.assertEqual(
+            first["options"][0], {"label": "Summary", "description": "Overview"}
+        )
+        self.assertEqual(first["answers"], ["Summary", "Index"])
+        self.assertEqual(second["answers"], ["深い緑"])
+
     def test_copilot_questions_follow_schema_titles_in_detailed_results(self):
         sid = str(uuid4())
         tool = {
@@ -1164,6 +1237,60 @@ class SessionTests(unittest.TestCase):
         rows = self.extract("copilot", selectedSessionId=sid)["messages"]
         self.assertEqual([r["text"] for r in rows], markers)
 
+    def test_only_explicit_tool_denials_are_rejected_in_copilot_and_grok(self):
+        sid = str(uuid4())
+        pilot: list[tuple[str, dict[str, object]]] = [
+            ("user.message", {"content": "Write"})
+        ]
+        grok: list[tuple[str, dict[str, object]]] = [
+            ("user_message_chunk", {"content": {"type": "text", "text": "Write"}})
+        ]
+        for call, rejected in (("one", True), ("two", False)):
+            text = "User rejected the execution"
+            pilot += [
+                ("tool.execution_start", {"toolCallId": call, "toolName": "bash"}),
+                (
+                    "tool.execution_complete",
+                    {
+                        "toolCallId": call,
+                        "success": False,
+                        "error": {
+                            "message": text,
+                            "code": "rejected" if rejected else "permission_denied",
+                        },
+                    },
+                ),
+            ]
+            grok += [
+                ("tool_call", {"toolCallId": call, "title": "Test write"}),
+                (
+                    "tool_call_update",
+                    {
+                        "toolCallId": call,
+                        "status": "failed",
+                        "content": [
+                            {
+                                "type": "content",
+                                "content": {"type": "text", "text": text},
+                            }
+                        ],
+                        "_meta": {"toolNotRun": "rejected"} if rejected else {},
+                    },
+                ),
+            ]
+        self.copilot_log(sid, pilot)
+        self.grok_session(sid, grok)
+        for name in ("copilot", "grok"):
+            with self.subTest(agent=name):
+                result = self.extract(name, launchSessionId=sid)
+                items = result["messages"][-1]["blocks"][0]["items"]
+                self.assertEqual(
+                    [item["result"]["status"] for item in items], ["rejected", "failed"]
+                )
+                self.assertEqual(
+                    items[0]["result"]["text"], "User rejected the execution"
+                )
+
     def test_copilot_queue_keeps_its_delivery_kind_and_original_message(self):
         sid = str(uuid4())
         text = "続けて\n\n続けて"
@@ -1535,7 +1662,7 @@ class SessionTests(unittest.TestCase):
                 else:
                     method = (
                         "_x.ai/session/update"
-                        if kind in ("rewind_marker", "turn_completed")
+                        if kind in ("rewind_marker", "turn_completed", "retry_state")
                         else "session/update"
                     )
                     row = {
@@ -1545,6 +1672,79 @@ class SessionTests(unittest.TestCase):
                     }
                 stream.write(json.dumps(row) + "\n")
         return folder
+
+    def test_grok_launcher_follows_only_a_single_native_child_through_bubblewrap(self):
+        proc = self.home / "proc"
+        self.helper.write_text(
+            EXTRACTOR.replace('Path("/proc")', f"Path({str(proc)!r})"),
+            encoding="utf-8",
+        )
+        sid, other = str(uuid4()), str(uuid4())
+        for session in (sid, other):
+            self.grok_session(
+                session,
+                [
+                    (
+                        "user_message_chunk",
+                        {"content": {"type": "text", "text": "hello"}},
+                    )
+                ],
+            )
+        registry = self.home / ".grok/active_sessions.json"
+        registry.write_text(
+            json.dumps(
+                [
+                    {"pid": 113, "pid_start": 1234, "session_id": sid},
+                    {"pid": 114, "pid_start": 3456, "session_id": other},
+                ]
+            )
+        )
+
+        def process(pid, name, children=(), start=1234):
+            folder = proc / str(pid)
+            task = folder / "task" / str(pid)
+            task.mkdir(parents=True, exist_ok=True)
+            (task / "children").write_text(" ".join(map(str, children)))
+            (folder / "stat").write_text(f"{pid} ({name}) S " + "0 " * 18 + str(start))
+            (folder / "exe").unlink(missing_ok=True)
+            (folder / "exe").symlink_to("/opt/" + name)
+
+        process(111, "node", [113])
+        process(113, "grok-1.0.112")
+        process(114, "grok", start=3456)
+        self.assertEqual(self.extract("grok", pid=111)["sessionId"], sid)
+        process(111, "node", [112])
+        process(112, "bwrap", [113])
+        self.assertEqual(self.extract("grok", pid=111)["sessionId"], sid)
+        for name, children in (("bash", [113]), ("bwrap", [113, 114]), ("bwrap", [])):
+            process(112, name, children)
+            self.assertTrue(self.extract("grok", pid=111)["noSession"])
+        process(112, "bwrap", [113])
+        process(113, "grok-helper")
+        self.assertTrue(self.extract("grok", pid=111)["noSession"])
+        process(113, "grok-1.0.112", start=1235)
+        self.assertTrue(self.extract("grok", pid=111)["noSession"])
+
+    def test_grok_windows_registry_preserves_fractional_open_time_and_ownership(self):
+        sid = str(uuid4())
+        self.grok_session(
+            sid, [("user_message_chunk", {"content": {"type": "text", "text": "質問"}})]
+        )
+        pid = 999999991
+        registry = self.home / ".grok" / "active_sessions.json"
+        base = {"session_id": sid, "cwd": "/repo", "pid": pid}
+        for stamp, matched in [
+            ("2026-12-17T20:15:20.967900200Z", True),
+            ("2026-12-17T20:15:20.967900Z", True),
+            ("2026-12-18T05:15:20.968+09:00", True),
+            ("2026-12-17T20:15:20.97Z", True),
+            ("2026-12-17T20:15:20.966999900Z", False),
+            ("2026-12-17T20:15:20.brokenZ", False),
+        ]:
+            registry.write_text(json.dumps([{**base, "opened_at": stamp}]))
+            result = self.extract("grok", pid=pid, createdMs=1797538525967)
+            self.assertEqual(result.get("sessionId"), sid if matched else None, stamp)
+            self.assertEqual(bool(result.get("noSession")), not matched, stamp)
 
     @unittest.skipUnless(
         Path("/proc/self/fd").is_dir(), "Linux process writer ownership"
@@ -1595,10 +1795,115 @@ class SessionTests(unittest.TestCase):
         owner = {"session_id": b, "cwd": "/repo", "pid": pid, "pid_start": ticks}
         registry.write_text(json.dumps([owner]))
         self.assertEqual(self.extract("grok", pid=pid)["sessionId"], b)
+        self.assertTrue(self.extract("grok", pid=pid, conversationHint=a)["noSession"])
         registry.write_text(json.dumps([{**owner, "pid_start": ticks - 1}]))
         self.assertTrue(self.extract("grok", pid=pid)["noSession"])
         registry.write_text(json.dumps([owner, {**owner, "session_id": a}]))
         self.assertTrue(self.extract("grok", pid=pid)["noSession"])
+
+    @unittest.skipUnless(
+        Path("/proc/self/stat").is_file(), "Linux process registration"
+    )
+    def test_grok_multiple_owned_sessions_follow_the_visible_banner_and_root_text(self):
+        a, b, c = [str(uuid4()) for _ in range(3)]
+        pid = self.target_process()
+        ticks = int(
+            (Path("/proc") / str(pid) / "stat")
+            .read_text()
+            .rsplit(")", 1)[1]
+            .split()[19]
+        )
+        common = "This answer is repeated in both histories"
+        question = "A new question 🌸"
+        answer = "A distinct answer 🍁"
+
+        def chunk(role, text, index=None):
+            fields = {"_meta": {"promptIndex": index}} if index is not None else {}
+            return (
+                role + "_message_chunk",
+                {"content": {"type": "text", "text": text}, **fields},
+            )
+
+        self.grok_session(a, [chunk("user", common), chunk("user", "First question")])
+        self.grok_session(
+            b,
+            [
+                chunk("user", common, 0),
+                chunk("user", question, 1),
+                chunk("agent", answer),
+            ],
+        )
+        self.grok_session(c, [chunk("user", question), chunk("agent", answer)])
+        owner = {"cwd": "/repo", "pid": pid, "pid_start": ticks}
+        (self.home / ".grok/active_sessions.json").write_text(
+            json.dumps([{**owner, "session_id": sid} for sid in (a, b)])
+        )
+        self.assertEqual(
+            self.extract("grok", pid=pid, conversationHint=b)["sessionId"], b
+        )
+        self.assertTrue(self.extract("grok", pid=pid, conversationHint=c)["noSession"])
+        self.assertTrue(
+            self.extract("grok", pid=pid, fingerprint=[common])["noSession"]
+        )
+        self.assertTrue(self.extract("grok", pid=pid, launchSessionId=a)["noSession"])
+        opts = {"pid": pid, "fingerprint": [question, answer]}
+        self.assertEqual(self.extract("grok", **opts)["sessionId"], b)
+        self.assertTrue(
+            self.extract("grok", **opts, resetAt=1, clearedSessions=[b])["noSession"]
+        )
+        partial = {"pid": pid, "fingerprint": [answer]}
+        self.assertTrue(self.extract("grok", **partial)["noSession"])
+        self.assertEqual(
+            self.extract("grok", **partial, visibleTurn=dict(prompt=question))[
+                "sessionId"
+            ],
+            b,
+        )
+        self.assertTrue(
+            self.extract("grok", **partial, visibleTurn=dict(prompt="First question"))[
+                "noSession"
+            ]
+        )
+        d, e = str(uuid4()), str(uuid4())
+        (self.home / ".grok/active_sessions.json").write_text(
+            json.dumps([{**owner, "session_id": sid} for sid in (a, d, e)])
+        )
+        self.grok_session(
+            d,
+            [
+                chunk("user", "はい"),
+                chunk("agent", "A distinct "),
+                chunk("agent", "answer 🍁"),
+            ],
+        )
+        self.assertEqual(
+            self.extract("grok", **partial, visibleTurn=dict(prompt="はい"))[
+                "sessionId"
+            ],
+            d,
+        )
+        self.grok_session(e, [chunk("user", "はい"), chunk("agent", answer)])
+        self.assertTrue(
+            self.extract("grok", **partial, visibleTurn=dict(prompt="はい"))[
+                "noSession"
+            ]
+        )
+        f, g, h = [str(uuid4()) for _ in range(3)]
+        (self.home / ".grok/active_sessions.json").write_text(
+            json.dumps([{**owner, "session_id": sid} for sid in (a, d, f, g, h)])
+        )
+        tiny = dict(pid=pid, visibleTurn=dict(prompt="はい", reply="了解"))
+        self.grok_session(
+            f,
+            [chunk("user", "はい"), chunk("agent", "了解"), chunk("user", "もう一度")],
+        )
+        self.assertTrue(self.extract("grok", **tiny)["noSession"])
+        self.grok_session(
+            g, [chunk("user", "はい"), chunk("agent", "了"), chunk("agent", "解")]
+        )
+        self.assertEqual(self.extract("grok", **tiny)["sessionId"], g)
+        self.grok_session(h, [chunk("user", "はい"), chunk("agent", "了解")])
+        self.assertTrue(self.extract("grok", **tiny)["noSession"])
 
     def test_grok_canonical_acp_chunks_rewind_activity_and_handoff(self):
         sid, parent, foreign = [str(uuid4()) for _ in range(3)]
@@ -2400,6 +2705,33 @@ class SessionTests(unittest.TestCase):
             (item,) = m["blocks"][0]["items"]
             self.assertEqual(item["title"], "Provider error")
             self.assertEqual(item["result"], {"text": detail, "status": "failed"})
+
+    def test_grok_reports_only_a_final_failure_and_keeps_the_next_turn(self):
+        sid = str(uuid4())
+        self.grok_session(
+            sid,
+            [
+                ("user_message_chunk", {"content": {"type": "text", "text": "Try"}}),
+                ("retry_state", {"type": "failed", "message": "Temporary failure"}),
+                (
+                    "turn_completed",
+                    {
+                        "stop_reason": "error",
+                        "agent_result": "Bad request",
+                        "error": {"message": "Internal error"},
+                    },
+                ),
+                ("user_message_chunk", {"content": {"type": "text", "text": "Retry"}}),
+                ("retry_state", {"type": "retrying", "message": "Network failure"}),
+                ("agent_message_chunk", {"content": {"type": "text", "text": "OK"}}),
+                ("turn_completed", {"stop_reason": "end_turn"}),
+            ],
+        )
+        rows = self.extract("grok", launchSessionId=sid)["messages"]
+        self.assertEqual(len(rows), 4)
+        (item,) = rows[1]["blocks"][0]["items"]
+        self.assertEqual(item["result"], {"text": "Bad request", "status": "failed"})
+        self.assertEqual(rows[3]["blocks"], [{"kind": "markdown", "text": "OK"}])
 
     def test_codex_unavailable_tool_is_a_failed_attempt(self):
         path = self.rollout(str(uuid4()), "Try the change")

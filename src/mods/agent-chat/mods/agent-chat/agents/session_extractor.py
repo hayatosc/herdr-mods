@@ -357,6 +357,7 @@ def process_start_ms(pid):
 AGENT = REQ.get("agent")
 CHECKPOINT_VERSION = {
     "codex": 9,
+    "grok": 6,
     "copilot": 7,
 }.get(AGENT, 3)
 CWD = normpath(REQ["cwd"]) if REQ.get("cwd") else ""
@@ -2423,44 +2424,34 @@ def iso_millis(value):
     )
 
 
-def grok_owner(root):
-    import datetime
-    from pathlib import Path
+def grok_child(pid):
+    proc = Path("/proc") / str(pid)
+    (child,) = (proc / "task" / proc.name / "children").read_text().split()
+    return int(child), basename(os.readlink(proc.with_name(child) / "exe"))
 
-    # The npm launcher starts one native Grok child. A running shell, tool or
-    # background agent elsewhere in its process tree does not own this pane.
+
+def grok_owner(root):
+    # The npm launcher starts Grok directly or through bubblewrap on Linux.
     pids = {int(PID)} if PID else set()
     if PID:
         proc = Path("/proc") / str(PID)
-        try:
-            if Path(os.readlink(proc / "exe")).name in ("node", "bun"):
-                for child in (
-                    (proc / "task" / str(PID) / "children").read_text().split()
-                ):
-                    exe = Path(os.readlink(Path("/proc") / child / "exe")).name
-                    if re.fullmatch(r"grok(?:-\d+(?:\.\d+)+(?:-[\w.-]+)?)?", exe):
-                        pids.add(int(child))
-        except (OSError, ValueError):
-            pass
+        with suppress(OSError, ValueError):
+            if basename(os.readlink(proc / "exe")) in ("node", "bun"):
+                child, exe = grok_child(PID)
+                if exe == "bwrap":
+                    child, exe = grok_child(child)
+                if re.fullmatch(r"grok(?:-\d+(?:\.\d+)+(?:-[\w.-]+)?)?", exe):
+                    pids.add(child)
     owned = set()
     try:
         registry = json.loads((root / "active_sessions.json").read_bytes())
     except (OSError, ValueError):
         registry = []
-    for row in registry if isinstance(registry, list) else []:
-        if (
-            not isinstance(row, dict)
-            or row.get("pid") not in pids
-            or not isinstance(row.get("session_id"), str)
-        ):
+    for row in object_rows(registry):
+        if row.get("pid") not in pids or not isinstance(row.get("session_id"), str):
             continue
         try:
-            ticks = int(
-                (Path("/proc") / str(row["pid"]) / "stat")
-                .read_text()
-                .rsplit(")", 1)[1]
-                .split()[19]
-            )
+            ticks = process_start_ticks(row["pid"])
         except (OSError, ValueError, IndexError):
             ticks = None
         if ticks is not None and isinstance(row.get("pid_start"), int):
@@ -2468,12 +2459,7 @@ def grok_owner(root):
                 continue
         else:
             try:
-                opened = (
-                    datetime.datetime.fromisoformat(
-                        row["opened_at"].replace("Z", "+00:00")
-                    ).timestamp()
-                    * 1000
-                )
+                opened = iso_millis(row["opened_at"])
                 if not CREATED_MS or opened < int(CREATED_MS) - 5000:
                     continue
             except (KeyError, ValueError, TypeError, AttributeError):
@@ -2492,10 +2478,23 @@ def grok_owner(root):
             except (OSError, IndexError):
                 continue
     if len(owned) > 1:
-        return None
+        if HINT:
+            return grok_log(base, HINT) if HINT in owned else None
+        turn = REQ.get("visibleTurn")
+        if not (FPS or turn):
+            return None
+        candidates = dict(log for sid in owned if (log := grok_log(base, sid)))
+        path = visible_session(candidates, grok_text, turn)
+        return (path, candidates[path]) if path else None
     sid = next(iter(owned), None)
     if not sid and not RESET_AT and REQ.get("lastResolvedSession") in (None, LAUNCH_ID):
         sid = LAUNCH_ID
+    if HINT and sid != HINT:
+        return None
+    return grok_log(base, sid)
+
+
+def grok_log(base, sid):
     if not isinstance(sid, str) or not re.fullmatch(
         r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", sid, re.I
     ):
@@ -2518,73 +2517,106 @@ def grok_owner(root):
         return None
 
 
-def grok_rows(stream, sid):
-    # Match the native replay filter. A rewind target is the zero-based
-    # opening prompt to discard; old builds have unmarked user chunk runs.
-    offsets, starts = [], []
-    in_user = marked = False
-    previous_index = None
-
-    def read(line):
-        try:
-            envelope = json.loads(line)
-            params = envelope.get("params", envelope)
-            # Native fork replay rewrites copied notifications to the new ID.
-            if not isinstance(params, dict) or params.get("sessionId") != sid:
-                return None
-            event = params.get("update")
-            if isinstance(event, dict):
-                return (
-                    envelope.get("method", "session/update"),
-                    event,
-                    envelope.get("timestamp"),
-                )
-        except (ValueError, AttributeError):
-            pass
+def _grok_event(line, sid):
+    envelope = _json_row(line)
+    params = envelope.get("params", envelope)
+    # Native fork replay rewrites copied notifications to the new ID.
+    if not isinstance(params, dict) or params.get("sessionId") != sid:
         return None
+    event = params.get("update")
+    if not isinstance(event, dict):
+        return None
+    return envelope.get("method", "session/update"), event, envelope.get("timestamp")
 
+
+def grok_text(lines, sid):
+    messages = []
+    previous = None
+    for line in lines:
+        row = _grok_event(line, sid)
+        if not row:
+            continue
+        method, event, _ = row
+        kind = event.get("sessionUpdate")
+        if kind == "rewind_marker":
+            messages.clear()
+        meta = event.get("_meta")
+        key = (kind, as_dict(meta).get("promptIndex"))
+        if (
+            method == "session/update"
+            and kind in ("user_message_chunk", "agent_message_chunk")
+            and not (isinstance(meta, dict) and meta.get("hostTurn"))
+        ):
+            content = event.get("content")
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                if previous != key or not messages:
+                    messages.append((kind == "user_message_chunk", []))
+                messages[-1][1].append(content["text"])
+                previous = key
+                continue
+        previous = None
+    for user, chunks in messages:
+        yield user, "".join(chunks)
+
+
+def grok_rows(stream, sid, ckpt, progress):
+    # A rewind discards its zero-based opening prompt and all later updates.
+    # Cold replay keeps only offsets until all rewinds are known.
+    offsets, starts = [], []
+    saved = ckpt or {}
+    in_user = saved.get("grokInUser", False)
+    marked = saved.get("grokMarked", False)
+    previous_index = saved.get("grokPrevIndex")
+    stream.seek(saved.get("offset", 0))
     while True:
         offset = stream.tell()
         line = stream.readline()
         if not line:
             break
-        row = read(line)
+        row = _grok_event(line, sid)
         if not row:
             continue
         method, event, _ = row
         kind = event.get("sessionUpdate")
-        meta = event.get("_meta") or {}
-        if not isinstance(meta, dict):
-            meta = {}
         if method == "_x.ai/session/update" and kind == "rewind_marker":
+            if ckpt:
+                raise AbortIncremental()
             target = event.get("target_prompt_index")
             if isinstance(target, int) and 0 <= target < len(starts):
                 del offsets[starts[target] :]
                 del starts[target:]
             in_user = False
             continue
-        if (
-            method == "session/update"
-            and kind == "user_message_chunk"
-            and not meta.get("hostTurn")
-        ):
+        new_user = False
+        if kind == "user_message_chunk":
+            meta = as_dict(event.get("_meta"))
+            if method != "session/update" or meta.get("hostTurn"):
+                in_user = False
+                continue
+            # Older builds have unmarked runs of user chunks.
             index = meta.get("promptIndex")
-            marked |= index is not None
-            if (not in_user or index != previous_index) and (
-                index is not None or not marked
-            ):
-                starts.append(len(offsets))
-                offsets.append((offset, True))
-            elif index is not None or not marked:
-                offsets.append((offset, False))
+            new_user = not in_user or index != previous_index
             in_user, previous_index = True, index
+            if index is None and marked:
+                continue
+            marked |= index is not None
         else:
             in_user = False
-            if kind != "user_message_chunk":
-                offsets.append((offset, False))
+        if ckpt:
+            yield offset, new_user, *row
+        else:
+            if new_user:
+                starts.append(len(offsets))
+            offsets.append((offset, new_user))
+    progress.update(
+        offset=offset,
+        grokInUser=in_user,
+        grokMarked=marked,
+        grokPrevIndex=previous_index,
+    )
     for offset, new_user in offsets:
         stream.seek(offset)
-        row = read(stream.readline())
+        row = _grok_event(stream.readline(), sid)
         if row:
             yield offset, new_user, *row
 
@@ -2595,7 +2627,12 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
     meta = event.get("_meta") or {}
     if method == "_x.ai/session/update":
         reason = event.get("stop_reason")
-        if kind == "turn_completed" and reason in (
+        if kind == "turn_completed" and reason == "error":
+            completion_error(
+                state.ensure_cur(model, ts),
+                event.get("agent_result") or event.get("error"),
+            )
+        elif kind == "turn_completed" and reason in (
             "cancelled",
             "rate_limit",
             "max_tokens",
@@ -2663,21 +2700,12 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
             if blocks and blocks[-1]["kind"] == "markdown":
                 blocks[-1]["text"] += text
             else:
-                blocks.append({"kind": "markdown", "text": text})
+                blocks.append(markdown(text))
         elif blocks and blocks[-1].get("item", {}).get("kind") == "thinking":
             item = blocks[-1]["item"]
             item["detail"] = (item["detail"] + text)[:1200]
         else:
-            blocks.append(
-                {
-                    "kind": "activity",
-                    "item": {
-                        "kind": "thinking",
-                        "title": "Thought",
-                        "detail": text[:1200],
-                    },
-                }
-            )
+            blocks.append(thought(text))
     elif kind == "plan":
         entries = event.get("entries") or []
         steps = [
@@ -2685,17 +2713,15 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
             for e in entries
             if isinstance(e, dict)
         ]
-        blocks.append(
-            {"kind": "activity", "item": tool_activity("update_plan", {"plan": steps})}
-        )
+        blocks.append(activity(tool_activity("update_plan", {"plan": steps})))
     else:
         cid = event.get("toolCallId")
         if not isinstance(cid, str) or not cid:
             return user
-        tool = (meta.get("x.ai/tool") or {}) if isinstance(meta, dict) else {}
-        name = tool.get("name") if isinstance(tool, dict) else None
+        tool = as_dict(meta).get("x.ai/tool")
+        name = as_dict(tool).get("name")
         item = state.get_pending(cid)
-        raw = event.get("rawInput")
+        raw = as_dict(event.get("rawInput"))
         args = {
             k: raw[k]
             for k in (
@@ -2707,7 +2733,7 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
                 "pattern",
                 "query",
             )
-            if isinstance(raw, dict) and isinstance(raw.get(k), str)
+            if isinstance(raw.get(k), str)
         }
         if item is None:
             item = record_call(
@@ -2719,6 +2745,14 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
             )
         elif args:
             item["detail"] = tool_detail(args)
+        if (
+            name == "ask_user_question"
+            or raw.get("variant") == "AskUserQuestion"
+            or event.get("title") == "ask_user_question"
+        ):
+            questions = question_rows("ask_user_question", raw)
+            if questions:
+                item["questions"] = questions
         if isinstance(event.get("title"), str) and event["title"].strip():
             item["title"] = short(event["title"], 160)
         if event.get("kind") in ("read", "edit", "search", "execute"):
@@ -2726,9 +2760,7 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
                 "command" if event["kind"] == "execute" else event["kind"]
             )
         pieces = []
-        for part in content if isinstance(content, list) else []:
-            if not isinstance(part, dict):
-                continue
+        for part in object_rows(content):
             if part.get("type") == "diff":
                 patch = edit_preview(
                     "edit",
@@ -2743,163 +2775,61 @@ def _grok_step(offset, new_user, method, event, ts, state, model, user):
             if part.get("type") == "content" and isinstance(part.get("content"), dict):
                 pieces.append(part["content"])
         status = event.get("status")
-        if pieces:
-            attach_result(item, pieces, status or "in_progress")
-        elif status in ("completed", "failed"):
+        if (
+            status == "failed"
+            and isinstance(meta, dict)
+            and meta.get("toolNotRun") == "rejected"
+        ):
+            status = "rejected"
+        response = as_dict(as_dict(event.get("rawOutput")).get("UserAnswered"))
+        answers = [
+            [*as_list(row.get("picked")), as_text(row.get("typed"))]
+            for row in object_rows(response.get("answers"))
+        ]
+        if pieces or answers:
+            attach_result(item, pieces, status or "in_progress", answers)
+        elif status in ("completed", "failed", "rejected"):
             item.setdefault("result", {"text": ""})["status"] = status
     return user
 
 
 def run_grok():
-    from pathlib import Path
-
-    directory = profile_setting("GROK_HOME") or os.path.join(profile_home(), ".grok")
+    directory = profile_setting("GROK_HOME") or join(profile_home(), ".grok")
     owner = grok_owner(Path(directory)) if os.path.isabs(directory) else None
     if not owner:
-        return {"ok": False, "noSession": True, "error": "no confirmed Grok session"}
+        return no_session("no confirmed Grok session")
     path, summary = owner
     sid = path.parent.name
     st = os.stat(path)
     rev = (
-        f"{path}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{MAX_TURNS}:"
-        + rev_for_file(path.with_name("summary.json"))
+        history_revision(path, st) + ":" + rev_for_file(path.with_name("summary.json"))
     )
-    spath, sdir = str(path), os.path.dirname(str(path))
     if PREV_REV == rev:
-        return {
-            "ok": True,
-            "unchanged": True,
-            "rev": rev,
-            "sessionId": sid,
-            "sessionPath": spath,
-            "sessionDir": sdir,
-        }
+        return unchanged(rev, sid, path)
     model = summary.get("current_model_id")
     prev_ckpt, cpath = _load_ckpt("grok", path, st)
     if prev_ckpt and prev_ckpt.get("model") != model:
         prev_ckpt = None
     for use_ckpt in (prev_ckpt, None) if prev_ckpt else (None,):
         try:
-            if use_ckpt:
-                state = TurnState(use_ckpt)
-                user = (
-                    state.turns[-1]
-                    if use_ckpt.get("inUser")
-                    and state.turns
-                    and state.turns[-1].get("role") == "user"
-                    else None
-                )
-                if (
-                    user
-                    and state.first_user
-                    and state.first_user.get("id") == user.get("id")
-                ):
-                    state.first_user = user
-                in_user = bool(use_ckpt.get("grokInUser"))
-                marked = bool(use_ckpt.get("grokMarked"))
-                prev_index = use_ckpt.get("grokPrevIndex")
-                offset = use_ckpt["offset"]
-                lines, new_offset, tail_hex = _read_complete_lines(
-                    path, offset, as_bytes=True
-                )
-                pos = offset
-                for raw_line in lines:
-                    line_off = pos
-                    pos += len(raw_line)
-                    try:
-                        envelope = json.loads(raw_line)
-                        params = envelope.get("params", envelope)
-                        if (
-                            not isinstance(params, dict)
-                            or params.get("sessionId") != sid
-                        ):
-                            continue
-                        event = params.get("update")
-                        if not isinstance(event, dict):
-                            continue
-                        method = envelope.get("method", "session/update")
-                        ts = envelope.get("timestamp")
-                    except (ValueError, AttributeError):
-                        continue
-                    kind = event.get("sessionUpdate")
-                    meta = event.get("_meta") or {}
-                    if not isinstance(meta, dict):
-                        meta = {}
-                    if method == "_x.ai/session/update" and kind == "rewind_marker":
-                        raise AbortIncremental()
-                    if (
-                        method == "session/update"
-                        and kind == "user_message_chunk"
-                        and not meta.get("hostTurn")
+            state = TurnState(use_ckpt)
+            user = None
+            if use_ckpt and use_ckpt.get("inUser") and state.turns:
+                last = state.turns[-1]
+                if last.get("role") == "user":
+                    user = last
+                    if state.first_user and state.first_user.get("id") == user.get(
+                        "id"
                     ):
-                        index = meta.get("promptIndex")
-                        marked |= index is not None
-                        if (not in_user or index != prev_index) and (
-                            index is not None or not marked
-                        ):
-                            new_user = True
-                        elif index is not None or not marked:
-                            new_user = False
-                        else:
-                            in_user, prev_index = True, index
-                            continue
-                        in_user, prev_index = True, index
-                        user = _grok_step(
-                            line_off, new_user, method, event, ts, state, model, user
-                        )
-                    else:
-                        in_user = False
-                        if kind != "user_message_chunk":
-                            user = _grok_step(
-                                line_off, False, method, event, ts, state, model, user
-                            )
-            else:
-                state = TurnState()
-                user = None
-                in_user = marked = False
-                prev_index = None
-                with open(path, "rb") as stream:
-                    for line_off, new_user, method, event, ts in grok_rows(stream, sid):
-                        kind = event.get("sessionUpdate")
-                        meta = event.get("_meta") or {}
-                        if not isinstance(meta, dict):
-                            meta = {}
-                        if (
-                            method == "session/update"
-                            and kind == "user_message_chunk"
-                            and not meta.get("hostTurn")
-                        ):
-                            index = meta.get("promptIndex")
-                            marked |= index is not None
-                            in_user, prev_index = True, index
-                        else:
-                            in_user = False
-                        user = _grok_step(
-                            line_off, new_user, method, event, ts, state, model, user
-                        )
-                    stream.seek(0, os.SEEK_END)
-                    end_pos = stream.tell()
-                    new_offset = (
-                        end_pos if end_pos == 0 or _tail_hex(path, end_pos) else 0
-                    )
-                    if new_offset == 0 and end_pos > 0:
-                        stream.seek(0)
-                        data_b = stream.read()
-                        nl = data_b.rfind(b"\n")
-                        new_offset = nl + 1 if nl >= 0 else 0
-                    tail_hex = _tail_hex(path, new_offset)
-            ckpt_meta = (
-                {
-                    "offset": new_offset,
-                    "tailHex": tail_hex,
-                    "model": model,
-                    "inUser": user is not None,
-                    "grokInUser": in_user,
-                    "grokMarked": marked,
-                    "grokPrevIndex": prev_index,
-                }
-                if cpath
-                else None
+                        state.first_user = user
+            progress = {}
+            with open(path, "rb") as stream:
+                for row in grok_rows(stream, sid, use_ckpt, progress):
+                    user = _grok_step(*row, state, model, user)
+            offset = progress.pop("offset")
+            tail = _tail_hex(path, offset)
+            ckpt_meta = _checkpoint(
+                offset if tail else 0, tail, model, inUser=user is not None, **progress
             )
             page = _finish_page_and_ckpt(
                 state, path, st, rev, sid, prev_ckpt, cpath, ckpt_meta
@@ -2907,19 +2837,9 @@ def run_grok():
             title = (
                 summary.get("generated_title")
                 or summary.get("session_summary")
-                or (state.first_user["text"][:64] if state.first_user else None)
+                or state.title()
             )
-            return {
-                "ok": True,
-                "agent": "grok",
-                "sessionId": sid,
-                "sessionPath": spath,
-                "sessionDir": sdir,
-                "rev": rev,
-                "model": model,
-                "title": title,
-                **page,
-            }
+            return transcript(sid, path, rev, page, title=title, model=model)
         except AbortIncremental:
             continue
 
