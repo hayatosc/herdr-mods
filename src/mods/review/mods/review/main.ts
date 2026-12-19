@@ -37,13 +37,12 @@ import {
   window,
 } from "herdr";
 import {
-  EMPTY_TREE,
+  indexColumns,
   anchorFor,
   diffRows,
-  displayColumns,
   foldStatuses,
   formatReview,
-  hunkStarts,
+  changeStarts,
   lineOf,
   location,
   rowOfComment,
@@ -52,6 +51,7 @@ import {
   worktreeChange,
   wrapPoints,
 } from "./diff.ts";
+import { displayColumns } from "../../../../shared/text-columns.ts";
 import { languageOf, sliceSpans, tokenize } from "./highlight.ts";
 import { checksSummary, commitRange, templateArgv } from "./parse.ts";
 import { fuzzyScore, parentsOf, treeRows } from "./tree.ts";
@@ -108,7 +108,7 @@ type PickItem = {
   code?: boolean;
 };
 type PickOptions = { shift: boolean; query: string };
-type Spec = { kind: string; title: string; hint?: string; load: (repo: Repo) => Promise<PickItem[]> } & (
+type Spec = { kind: string; title: string; hint?: string; load: (repo: Repo, cx: Context) => Promise<PickItem[]> } & (
   | { free: true; pick: (item: PickItem | null, opts: PickOptions, cx: Context) => Promise<void> }
   | { free?: false; pick: (item: PickItem, opts: PickOptions, cx: Context) => void }
 );
@@ -487,15 +487,16 @@ export default class Review extends View {
         if (!range) {
           this.files = [];
         } else if (!same || force) {
-          this.files = await repo.files(range.base, range.tree);
+          this.files = await repo.files(range.base, range.tree, () => cx.sleep(1));
         }
         if (repo !== this.repo) return;
-        if (this.tab === "files" && (!this.all || force || this.loaded.worktree !== tree)) this.all = await repo.listFiles();
+        if (this.tab === "files" && (!this.all || force || this.loaded.worktree !== tree))
+          this.all = await repo.listFiles(tree, () => cx.sleep(1));
         if (this.tab === "pr" && (!this.pr || force)) await this.loadPr(repo);
         this.keepOpen();
         const file = { open: this.open, tab: this.tab, full: this.full, md: this.wantsMarkdown() };
         if (force || !same || this.loaded.worktree !== tree || JSON.stringify(this.loaded.file) !== JSON.stringify(file)) {
-          await this.loadFile(repo, range);
+          await this.loadFile(repo, range, cx);
         }
         this.loaded = { tree: range?.tree, base: range?.base, worktree: tree, file };
       } catch (e) {
@@ -512,9 +513,9 @@ export default class Review extends View {
   // The open file stays if the tab lists it, else the first file there.
   keepOpen() {
     if (this.tab === "pr") return;
-    const list = this.tab === "files" ? (this.all?.files ?? []) : this.files.map((f) => f.path);
+    const list = this.tab === "files" ? (this.all ?? []) : this.files.map((f) => f.path);
     if (this.open && list.includes(this.open)) return;
-    if (this.tab === "files" && this.open && this.all && !this.all.files.includes(this.open)) this.open = null;
+    if (this.tab === "files" && this.open && this.all && !this.all.includes(this.open)) this.open = null;
     if (this.tab === "changes") this.open = this.navRows().find((r) => r.path)?.path ?? list[0] ?? null;
   }
 
@@ -545,9 +546,9 @@ export default class Review extends View {
     }
     if (!worktree) return null;
     if (this.scope === "uncommitted") {
-      const head = await repo.head();
+      const head = await repo.resolve();
       this.baseLabel = head ? "HEAD" : "empty tree";
-      return { base: head ?? EMPTY_TREE, tree: worktree };
+      return { base: head ?? (await repo.emptyTree()), tree: worktree };
     }
     if (this.scope === "branch") {
       const ref = options().base ?? store.get(this.storeKey("base"), null) ?? (await repo.defaultBase());
@@ -556,7 +557,7 @@ export default class Review extends View {
         return null;
       }
       this.baseLabel = ref;
-      if (!(await repo.head())) return { base: EMPTY_TREE, tree: worktree };
+      if (!(await repo.resolve())) return { base: await repo.emptyTree(), tree: worktree };
       return { base: await repo.mergeBase(ref), tree: worktree };
     }
     const turn = state()[this.storeKey("turn")];
@@ -568,7 +569,7 @@ export default class Review extends View {
     return { base: turn.tree, tree: worktree };
   }
 
-  async loadFile(repo: Repo, range: { base: string; tree: string } | null) {
+  async loadFile(repo: Repo, range: { base: string; tree: string } | null, cx: Context) {
     this.markdown = null;
     const path = this.open;
     if (!path || this.tab === "pr") {
@@ -576,42 +577,33 @@ export default class Review extends View {
       this.setRows([]);
       return;
     }
-    if (this.wantsMarkdown()) {
-      const text = await repo.readFile(path);
-      if (repo === this.repo && this.open === path) this.markdown = text ?? "_This file can't be read (missing, binary or over 1 MiB)._";
-    }
-    if (this.tab === "files") {
-      const text = await repo.readFile(path);
-      if (repo !== this.repo || this.open !== path) return;
-      if (text === null) {
-        this.setRows([]);
-        this.fileNote = "Can't show this file: missing, unreadable or over 1 MiB";
-        return;
-      }
-      if (text.includes("\0")) {
-        this.setRows([]);
-        this.fileNote = "Binary file";
-        return;
-      }
-      this.setRows(contentRows(text), this.loaded.file?.open === path && this.loaded.file?.tab === "files");
-      this.fileNote = text ? null : "Empty file";
-      return;
-    }
+    const tab = this.tab;
+    const all = tab === "files";
     const file = this.files.find((f) => f.path === path);
-    if (!file || !range) {
-      this.fileNote = null;
+    if (!all && (!file || !range || file.binary)) {
       this.setRows([]);
+      this.fileNote = file?.binary ? "Binary file · no text diff" : null;
       return;
     }
-    if (file.binary) {
-      this.setRows([]);
-      this.fileNote = "Binary file · no text diff";
-      return;
-    }
-    const text = await repo.fileDiff(range.base, range.tree, path, this.full);
-    if (repo !== this.repo || this.open !== path) return;
-    this.setRows(diffRows(text), this.loaded.file?.open === path && this.loaded.file?.tab === "changes");
-    this.fileNote = this.rows.length ? null : "No text diff";
+    const revision = all ? undefined : file?.status === "D" ? range?.base : range?.tree;
+    const [content, patch] = await Promise.all([
+      all || this.wantsMarkdown() ? repo.readFile(path, revision) : null,
+      !all && range ? repo.fileDiff(range.base, range.tree, path, this.full) : null,
+    ]);
+    const current = () => repo === this.repo && this.open === path && this.tab === tab;
+    if (!current()) return;
+    const partial = content !== null && typeof content === "object";
+    const text = partial ? content.prefix : content;
+    const problem = text === null ? "Can't read file: missing or over 1 MiB" : text.includes("\0") ? "Binary file" : null;
+    const rows = patch !== null ? diffRows(patch) : text !== null && !problem ? contentRows(text, partial) : [];
+    const indexed = await indexColumns(rows, async () => {
+      await cx.sleep(1);
+      return current();
+    });
+    if (!indexed || !current()) return;
+    if (this.wantsMarkdown() && !partial) this.markdown = problem ?? (text || "Empty file");
+    this.setRows(rows, this.loaded.file?.open === path && this.loaded.file?.tab === tab);
+    this.fileNote = rows.length ? null : all ? (problem ?? "Empty file") : "No text diff";
   }
 
   setRows(rows: DiffRow[], keepCursor = false) {
@@ -750,7 +742,7 @@ export default class Review extends View {
   navRows() {
     if (this.tab === "files") {
       const changes = new Map(this.files.map((f) => [f.path, f]));
-      const entries = (this.all?.files ?? []).map((path) => ({ path, change: changes.get(path) ?? null }));
+      const entries = (this.all ?? []).map((path) => ({ path, change: changes.get(path) ?? null }));
       for (const f of this.files) if (f.status === "D" && !changes.has(f.path)) entries.push({ path: f.path, change: f });
       const dirs = this.dirs.files;
       return treeRows(entries, (d) => dirs.get(d) ?? false);
@@ -847,7 +839,7 @@ export default class Review extends View {
   }
 
   jumpHunk(delta: number, cx: Context) {
-    const starts = hunkStarts(this.rows);
+    const starts = changeStarts(this.rows);
     const next = delta > 0 ? starts.find((i) => i > this.cursor) : [...starts].reverse().find((i) => i < this.cursor);
     if (next === undefined) return;
     const change = this.rows.findIndex((r, i) => i > next && (r.kind === "+" || r.kind === "-"));
@@ -1133,7 +1125,7 @@ export default class Review extends View {
     const repo = this.repo;
     cx.spawn(async (cx) => {
       try {
-        const items = await spec.load(repo);
+        const items = await spec.load(repo, cx);
         if (this.picker?.kind !== spec.kind) return;
         this.picker.items = items;
         this.picker.loading = false;
@@ -1313,8 +1305,8 @@ export default class Review extends View {
         kind: "search",
         title: "Search",
         hint: "File names and code; Enter opens",
-        load: async (repo) => {
-          if (!this.all) this.all = await repo.listFiles();
+        load: async (repo, cx) => {
+          if (!this.all) this.all = await repo.listFiles(this.loaded.worktree, () => cx.sleep(1));
           return [];
         },
         pick: (item, _o, cx) => {
@@ -1331,7 +1323,7 @@ export default class Review extends View {
     const p = this.picker;
     if (!p || !this.repo) return;
     const repo = this.repo;
-    const files = (this.all?.files ?? [])
+    const files = (this.all ?? [])
       .map((path) => [fuzzyScore(q, path), path] as const)
       .filter(([s]) => q && s >= 0)
       .sort((a, b) => a[0] - b[0])
@@ -2131,10 +2123,7 @@ export default class Review extends View {
       bottom: "border_t",
     } as const;
     const border = edge[vertical && this.nav.position !== "top" && this.nav.position !== "bottom" ? "top" : this.nav.position];
-    const title =
-      this.tab === "files"
-        ? `${plural(this.all?.files.length ?? 0, "file")}${this.all?.truncated ? " (first 50,000)" : ""}`
-        : plural(this.files.length, "changed file");
+    const title = this.tab === "files" ? plural(this.all?.length ?? 0, "file") : plural(this.files.length, "changed file");
     const dark = settings()?.dark !== false;
     const list = v_virtual_list(
       "review-nav",

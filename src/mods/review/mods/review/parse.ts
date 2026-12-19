@@ -1,10 +1,10 @@
 // Parsers for git and gh output, and other pure helpers the view needs.
 
 import { isRecord, records, text, field, type Fields } from "../../../../shared/decode.ts";
+import { pathLabel } from "../../../../shared/paths.ts";
 
 export const LOG_FORMAT = "%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1e";
 
-/** `git log --format=LOG_FORMAT` → [{ hash, short, subject, author, when }], newest first. */
 export function parseLog(out: string) {
   return out
     .split("\x1e")
@@ -16,12 +16,11 @@ export function parseLog(out: string) {
     });
 }
 
-/** `git worktree list --porcelain` → [{ path, branch, head, bare, detached }]. */
 export function parseWorktrees(out: string) {
   type Worktree = { path: string; branch: string | null; head: string | null; bare: boolean; detached: boolean };
   const list: Worktree[] = [];
   let cur: Worktree | null = null;
-  for (const line of out.split("\n")) {
+  for (const line of out.split("\0")) {
     if (line.startsWith("worktree ")) {
       cur = { path: line.slice(9), branch: null, head: null, bare: false, detached: false };
       list.push(cur);
@@ -37,12 +36,14 @@ export function parseWorktrees(out: string) {
 /** `git grep -n -z` (path\0line\0text) → [{ path, line, text }]. */
 export function parseGrep(out: string, limit = 200) {
   const hits = [];
-  for (const record of out.split("\n")) {
-    if (!record) continue;
-    const [path = "", line, ...text] = record.split("\0");
-    if (!text.length) continue;
-    hits.push({ path, line: Number(line), text: text.join("\0").trim() });
-    if (hits.length >= limit) break;
+  for (let i = 0; i < out.length && hits.length < limit;) {
+    const pathEnd = out.indexOf("\0", i);
+    const lineEnd = out.indexOf("\0", pathEnd + 1);
+    if (pathEnd < 0 || lineEnd < 0) break;
+    const newline = out.indexOf("\n", lineEnd + 1);
+    const end = newline < 0 ? out.length : newline;
+    hits.push({ path: out.slice(i, pathEnd), line: Number(out.slice(pathEnd + 1, lineEnd)), text: out.slice(lineEnd + 1, end).trim() });
+    i = end + 1;
   }
   return hits;
 }
@@ -63,13 +64,13 @@ export function commitRange(log: readonly { hash: string; short: string }[], fro
   };
 }
 
-/** Words of a command template, honouring "double" and 'single' quotes, with {file} and {line} filled. */
 export function templateArgv(template: string, values: Record<string, string | number>) {
-  const words = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(template))) words.push(m[1] ?? m[2] ?? m[3] ?? "");
-  return words.map((w) => w.replace(/\{(\w+)\}/g, (all, k: string) => (k in values ? String(values[k]) : all)));
+  const words = template.match(/(?:"[^"]*"|'[^']*'|\S)+/g) ?? [];
+  return words.map((w) =>
+    w
+      .replace(/"([^"]*)"|'([^']*)'/g, "$1$2")
+      .replace(/\{(\w+)\}/g, (all, k: string) => (Object.hasOwn(values, k) ? String(values[k]) : all)),
+  );
 }
 
 // --- pull requests ----------------------------------------------------------------
@@ -77,7 +78,7 @@ export function templateArgv(template: string, values: Record<string, string | n
 export const PR_FIELDS =
   "number,title,url,body,state,isDraft,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews,author,isCrossRepository";
 
-export const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(last:100){nodes{isResolved isOutdated path line startLine originalLine originalStartLine diffSide comments(first:50){nodes{author{login} body createdAt diffHunk}}}}}}}`;
+export const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(last:100){nodes{id isResolved isOutdated path line startLine originalLine originalStartLine diffSide comments(first:50){nodes{author{login} body createdAt diffHunk}}}}}}}`;
 
 function checkStatus(c: Fields) {
   if (c.__typename === "StatusContext" || c.state) {
@@ -92,13 +93,11 @@ function checkStatus(c: Fields) {
   return "failure";
 }
 
-/** `{owner, name}` from a PR URL. */
 export function repoOfUrl(url: string) {
   const m = /^https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/\d+/.exec(url ?? "");
   return m?.[1] && m[2] ? { owner: m[1], name: m[2] } : null;
 }
 
-/** One view of a PR from `gh pr view --json PR_FIELDS` and (optionally) the threads query's JSON. */
 export function parsePr(view: unknown, threads: unknown = null) {
   if (!isRecord(view) || typeof view.number !== "number" || !Number.isSafeInteger(view.number) || view.number <= 0)
     throw new Error("Invalid GitHub pull request");
@@ -112,6 +111,7 @@ export function parsePr(view: unknown, threads: unknown = null) {
     resolved?: boolean;
     outdated?: boolean;
     snippet?: string | null;
+    thread?: string;
     path?: string;
     line?: number | null;
   };
@@ -145,9 +145,10 @@ export function parsePr(view: unknown, threads: unknown = null) {
     if (!root || typeof t.path !== "string") continue;
     const end = line(t.line) ?? line(t.originalLine),
       start = line(t.startLine) ?? line(t.originalStartLine) ?? end;
-    const where = end ? (start && start !== end ? `${t.path}:${start}-${end}` : `${t.path}:${end}`) : t.path;
+    const where = pathLabel(t.path) + (end ? `:${start && start !== end ? start + "-" : ""}${end}` : "");
     cards.push({
       kind: "finding",
+      thread: text(t.id),
       author: login(root.author),
       anchor: where + (t.diffSide === "LEFT" ? " (removed)" : ""),
       body: text(root.body),
@@ -180,7 +181,6 @@ export function parsePr(view: unknown, threads: unknown = null) {
   };
 }
 
-/** "3 failing · 12 passed · 1 running" for a PR's checks. */
 export function checksSummary(checks: ReturnType<typeof parsePr>["checks"]) {
   const n = (s: string) => checks.filter((c) => c.status === s).length;
   return [

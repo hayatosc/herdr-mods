@@ -1,24 +1,32 @@
 // Pure diff and review helpers: no herdr imports, so Node tests can load them.
+import { pathKey, pathLabel } from "../../../../shared/paths.ts";
+import { displayColumns, wideGlyph } from "../../../../shared/text-columns.ts";
 
-export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 export const MAX_ROWS = 6000;
 const MAX_LINE = 4000;
 
-// The worktree as a tree object, staged into a private copy of the index so the real one
-// stays untouched; untracked files are included, ignored ones are not.
-export const SNAPSHOT_SH = `set -e
+// Git for Windows supplies its shell to aliases even when sh is absent from PATH.
+export const snapshotArgs = [
+  "-c",
+  `alias.herdr-snapshot=!set -e
 idx=$(git rev-parse --git-path index)
 tmp=$(mktemp "\${TMPDIR:-/tmp}/herdr-review-index.XXXXXX")
 trap 'rm -f "$tmp" "$tmp.lock"' EXIT
 if [ -f "$idx" ]; then cp "$idx" "$tmp"; else rm -f "$tmp"; fi
-GIT_INDEX_FILE=$tmp git -c core.fsmonitor=false add -A
-GIT_INDEX_FILE=$tmp git write-tree`;
-
-const wideGlyph =
-  /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
+GIT_INDEX_FILE=$tmp git -c core.hooksPath=/dev/null -c core.fsmonitor=false add -A
+GIT_INDEX_FILE=$tmp git -c core.hooksPath=/dev/null -c core.fsmonitor=false write-tree`,
+  "herdr-snapshot",
+];
 
 export type Side = "old" | "new";
-export type DiffRow = { kind: "@" | "+" | "-" | " " | ""; old?: number; new?: number; text: string; raw: string };
+export type DiffRow = {
+  kind: "@" | "+" | "-" | " " | "";
+  old?: number;
+  new?: number;
+  text: string;
+  raw: string;
+  columnOffsets?: Uint32Array;
+};
 type Pair<T extends DiffRow> = { left: T | null; right: T | null; hunk?: never } | { hunk: T; left?: never; right?: never };
 export interface Anchor {
   file: string;
@@ -27,22 +35,64 @@ export interface Anchor {
   end: number;
   lines: string;
 }
-export function displayColumns(text: string) {
-  let columns = text.length;
-  for (const glyph of text.match(wideGlyph) ?? []) if (glyph.length === 1) columns++;
-  return columns;
+
+export const COLUMN_INDEX_THRESHOLD = 16384;
+export async function indexColumns(rows: DiffRow[], resume: () => Promise<boolean>) {
+  if (rows.reduce((n, row) => n + row.text.length, 0) <= COLUMN_INDEX_THRESHOLD) return true;
+  let budget = 16384;
+  for (const row of rows) {
+    const { text } = row;
+    if (!/[^\x00-\x7f]/.test(text)) continue;
+    // Both cells of a wide glyph point to its first UTF-16 unit.
+    const offsets = new Uint32Array(text.length * 2 + 1);
+    let column = 0,
+      offset = 0;
+    for (const ch of text) {
+      if (--budget <= 0) {
+        if (!(await resume())) return false;
+        budget = 16384;
+      }
+      offsets[column++] = offset;
+      if (ch.charCodeAt(0) >= 128 && wideGlyph.test(ch)) offsets[column++] = offset;
+      offset += ch.length;
+    }
+    offsets[column] = text.length;
+    row.columnOffsets = offsets.subarray(0, column + 1);
+  }
+  return true;
 }
 
-const wide = new RegExp(wideGlyph.source, "u");
+export function visibleColumns(row: DiffRow, first: number, end: number) {
+  const offsets = row.columnOffsets;
+  const width = offsets ? offsets.length - 1 : row.text.length;
+  if (first >= width) return { skip: 0, text: "" };
+  let skip = Math.max(0, first);
+  let stop = Math.min(width, end);
+  if (offsets) {
+    if (skip && offsets[skip] === offsets[skip - 1]) skip--;
+    if (stop < width && offsets[stop] === offsets[stop - 1]) stop++;
+  }
+  return { skip, text: row.text.slice(offsets?.[skip] ?? skip, offsets?.[stop] ?? stop) };
+}
 
-/** Character offsets where `text` breaks into lines of at most `columns` display columns. */
-export function wrapPoints(text: string, columns: number) {
+export function wrapPoints(text: string, columns: number, offsets?: Uint32Array) {
   const points = [0];
-  if (columns < 2) return points;
+  if (columns < 2 || text.length * 2 <= columns) return points;
+  if (offsets) {
+    for (let i = columns; i < offsets.length - 1; i += columns) {
+      if (offsets[i] === offsets[i - 1]) i--;
+      points.push(offsets[i] ?? 0);
+    }
+    return points;
+  }
+  if (!/[^\x00-\x7f]/.test(text)) {
+    for (let i = columns; i < text.length; i += columns) points.push(i);
+    return points;
+  }
   let width = 0,
     i = 0;
   for (const ch of text) {
-    const w = wide.test(ch) ? 2 : 1;
+    const w = wideGlyph.test(ch) ? 2 : 1;
     if (width + w > columns) {
       points.push(i);
       width = 0;
@@ -54,17 +104,14 @@ export function wrapPoints(text: string, columns: number) {
 }
 
 // GPUI draws a tab as nothing: pad each to the next 4-column stop.
-export const untab = (text: string) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd(s.length - 1 - ((s.length - 1) % 4) + 4));
-
-/** `git diff --numstat -z` → { path: { add, del, binary } }. */
-export function parseNumstat(out: string) {
-  const stats: Record<string, { add: number; del: number; binary: boolean }> = Object.create(null);
-  for (const entry of out.split("\0")) {
-    const [a, d, ...parts] = entry.split("\t");
-    if (!parts.length) continue;
-    stats[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
-  }
-  return stats;
+export function untab(text: string) {
+  if (!text.includes("\t")) return text;
+  let start = 0;
+  return text.replace(/\t/g, (_, at: number) => {
+    const width = 4 - (displayColumns(text.slice(start, at)) % 4);
+    start = at + 1;
+    return " ".repeat(width);
+  });
 }
 
 /** `git diff --name-status -z --no-renames` → [{ path, status }]. */
@@ -80,23 +127,21 @@ export function parseNameStatus(out: string) {
   return files;
 }
 
-/**
- * Unified rows from a `git diff` of one file. Each row: { kind, old?, new?, text, raw }.
- * kind is "@" (hunk header), "+", "-", " " or "" (other text such as "\ No newline").
- */
 export function diffRows(text: string): DiffRow[] {
-  const lines = text.replace(/\n$/, "").split("\n");
-  const first = lines.findIndex((l) => l.startsWith("@@"));
+  const first = text.search(/^@@/m);
   if (first < 0) return [];
   let old = 0,
     next = 0;
   const rows: DiffRow[] = [];
-  for (const line of lines.slice(first)) {
+  for (const line of text
+    .slice(first)
+    .replace(/\n$/, "")
+    .split("\n", MAX_ROWS + 1)) {
     if (rows.length >= MAX_ROWS) {
       rows.push({ kind: "", text: `… diff truncated at ${MAX_ROWS} lines`, raw: "" });
       break;
     }
-    const raw = line.length > MAX_LINE ? line.slice(0, MAX_LINE) + "…" : line;
+    const raw = line.length > MAX_LINE ? line.slice(0, MAX_LINE).replace(/[\uD800-\uDBFF]$/, "") + "…" : line;
     const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
     if (match) {
       old = Number(match[1]);
@@ -114,10 +159,6 @@ export function diffRows(text: string): DiffRow[] {
   return rows;
 }
 
-/**
- * Side-by-side rows: each { left, right, hunk } where left/right are unified rows (or null).
- * Removals pair with the additions that follow them, line by line.
- */
 export function splitRows<T extends DiffRow>(rows: T[]) {
   const out: Pair<T>[] = [];
   let dels: T[] = [],
@@ -142,9 +183,9 @@ export function splitRows<T extends DiffRow>(rows: T[]) {
   return out;
 }
 
-/** The line a comment on this unified row anchors to, on the given side. */
 export function lineOf(row: DiffRow | null | undefined, side: Side) {
-  return side === "old" ? row?.old : row?.new;
+  if (row?.kind === " " || row?.kind === (side === "old" ? "-" : "+")) return row[side];
+  return undefined;
 }
 
 /**
@@ -168,9 +209,8 @@ export function anchorFor(rows: DiffRow[], from: number, to: number, file: strin
   };
 }
 
-/** `path:start-end`, with " (removed)" for the old side. */
 export function location(c: Omit<Anchor, "lines">) {
-  const range = c.start === c.end ? `${c.file}:${c.start}` : `${c.file}:${c.start}-${c.end}`;
+  const range = `${pathLabel(c.file)}:${c.start}${c.start === c.end ? "" : "-" + c.end}`;
   return c.side === "old" ? `${range} (removed)` : range;
 }
 
@@ -183,32 +223,55 @@ const normalize = (text: string) =>
     .filter((l) => l.trim())
     .join("\n");
 
-/** The review as one message: optional prefix, the worktree, then each comment by file and line. */
+export const byPlace = (a: Anchor, b: Anchor) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start);
+
 export function formatReview(root: string, comments: (Anchor & { text: string })[], prefix = "") {
-  const sorted = [...comments].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start));
+  const sorted = [...comments].sort(byPlace);
   const head = prefix.replace(/\r/g, "").trimEnd();
-  return [...(head ? [head] : []), `Worktree: ${root}`, ...sorted.map((c) => `${location(c)}\n${c.lines}\n${normalize(c.text)}`)].join(
-    "\n\n",
-  );
+  return [
+    ...(head ? [head] : []),
+    `Worktree: ${pathLabel(root)}`,
+    ...sorted.map((c) => `${location(c)}\n${c.lines}\n${normalize(c.text)}`),
+  ].join("\n\n");
 }
 
-/** Index of the unified row a comment ends on, or -1 when its line is not in this diff. */
 export function rowOfComment(rows: DiffRow[], c: Pick<Anchor, "side" | "end">) {
-  return rows.findIndex(
-    (r) => r.kind !== "@" && r.kind !== "" && lineOf(r, c.side) === c.end && (c.side === "new" ? r.kind !== "-" : r.kind !== "+"),
-  );
+  return rows.findIndex((r) => lineOf(r, c.side) === c.end);
 }
 
-/** Indexes of hunk headers, for next/previous change. */
-export function hunkStarts(rows: DiffRow[]) {
+export function commentRange(rows: DiffRow[], c: Anchor) {
+  const i = rowOfComment(rows, c);
+  let first = c.start === c.end ? i : rowOfComment(rows, { side: c.side, end: c.start });
+  if (first < 0 || i < first) return { first, i, stale: true };
+  const saved = c.lines.split("\n");
+  const mixed = c.side === "new" && saved.some((line) => line.startsWith("-"));
+  let last = i;
+  if (mixed) {
+    // Unified selections can include removals outside the numbered range on the new side.
+    for (let p = 0; saved[p]?.startsWith("-") && rows[first - 1]?.kind === "-"; p++) first--;
+    for (let p = saved.length - 1; saved[p]?.startsWith("-") && rows[last + 1]?.kind === "-"; p--) last++;
+  }
+  let n = 0;
+  for (let index = first; index <= last; index++) {
+    const row = rows[index];
+    if (!row || (lineOf(row, c.side) === undefined && !(mixed && row.kind === "-"))) continue;
+    const line = saved[n++];
+    if (line?.slice(1) !== row.raw.slice(1) || (mixed && line.startsWith("-") !== (row.kind === "-"))) return { first, i, stale: true };
+  }
+  return { first, i, stale: n !== saved.length };
+}
+
+export function changeStarts(rows: DiffRow[]) {
   const out: number[] = [];
+  let changing = false;
   rows.forEach((r, i) => {
-    if (r.kind === "@") out.push(i);
+    const change = r.kind === "+" || r.kind === "-";
+    if (change && !changing) out.push(i);
+    changing = change;
   });
   return out;
 }
 
-/** Agents' statuses folded the way a worktree works: any working wins; blocked holds a turn open. */
 export function foldStatuses(statuses: Iterable<string>) {
   let held = false;
   for (const s of statuses) {
@@ -218,15 +281,16 @@ export function foldStatuses(statuses: Iterable<string>) {
   return held ? "neither" : "resting";
 }
 
-/** True when `path` is `root` or inside it (both absolute, "/"-separated). */
 export function within(root: string | null | undefined, path: string | null | undefined) {
   if (!root || !path) return false;
-  const r = root.replace(/\/+$/, "");
-  return path === r || path.startsWith(r + "/");
+  const r = pathKey(root).replace(/\/+$/, "");
+  const p = pathKey(path);
+  return p === r || p.startsWith(r + "/");
 }
 
-/** A changed path the watch reports that is not Git's own bookkeeping. */
 export function worktreeChange(root: string, path: string) {
-  const rel = path.startsWith(root) ? path.slice(root.length).replace(/^\/+/, "") : path;
+  const prefix = pathKey(root).replace(/\/+$/, "") + "/";
+  const changed = pathKey(path, root);
+  const rel = changed.startsWith(prefix) ? changed.slice(prefix.length) : changed;
   return rel !== ".git" && !rel.startsWith(".git/");
 }
