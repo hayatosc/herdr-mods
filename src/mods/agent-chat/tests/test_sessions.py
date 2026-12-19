@@ -1203,12 +1203,16 @@ class SessionTests(unittest.TestCase):
 
     def test_project_search_uses_the_nearest_worktree_including_linked_gitfiles(self):
         repo = self.home / "repo"
+        (self.home / ".git").mkdir()
         (repo / ".git").mkdir(parents=True)
+        (repo / ".git/HEAD").write_text("ref: refs/heads/main\n")
         for root in [repo, repo / "linked", self.home / "plain"]:
             cwd = root / "src"
             cwd.mkdir(parents=True)
             if root.name == "linked":
                 (root / ".git").write_text("gitdir: ../.git/worktrees/linked\n")
+            if root.name == "plain":
+                (root / ".git").write_text("empty checkout placeholder\n")
             folder = (
                 self.home / ".claude/projects" / re.sub("[^A-Za-z0-9]", "-", str(cwd))
             )

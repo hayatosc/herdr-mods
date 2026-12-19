@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager, suppress
-from os.path import basename, join
+from os.path import basename, dirname, isfile, join, normcase
 
 REQ = json.loads(sys.argv[1])
 
@@ -1371,6 +1371,22 @@ def claude_input(text):
             return ""
         return (name + " " + args).strip()
     return text
+
+
+def worktree_root(cwd):
+    start = current = os.path.realpath(cwd)
+    while True:
+        git = join(current, ".git")
+        if isfile(join(git, "HEAD")):
+            return current
+        if isfile(git):
+            with open(git, "rb") as marker:
+                if re.match(rb"gitdir: \S", marker.read(9)):
+                    return current
+        parent = dirname(current)
+        if parent == current:
+            return start
+        current = parent
 
 
 def after_reset(session_id, updated_ms):
@@ -5312,21 +5328,9 @@ try:
         ):
             # Resolve this on the provider's machine. Linked and nested Git
             # worktrees each have their own .git entry, including gitfiles.
-            try:
+            with suppress(OSError):
                 if os.path.exists(CWD):
-                    cur_dir = os.path.realpath(CWD)
-                    root = cur_dir
-                    while True:
-                        if os.path.exists(os.path.join(cur_dir, ".git")):
-                            root = cur_dir
-                            break
-                        parent = os.path.dirname(cur_dir)
-                        if parent == cur_dir:
-                            break
-                        cur_dir = parent
-                    result["worktreeRoot"] = os.path.normcase(root)
-            except OSError:
-                pass
+                    result["worktreeRoot"] = normcase(worktree_root(CWD))
         if (
             WATCH_SIG is not None
             and result.get("ok")
