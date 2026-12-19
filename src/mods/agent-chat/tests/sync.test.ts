@@ -5,6 +5,7 @@ import test from "node:test";
 import { inflateSync } from "node:zlib";
 import { loadNativeView, seed } from "./native-view.ts";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.ts";
 
 const Chat = await loadNativeView(`
   export class View {}
@@ -1847,6 +1848,187 @@ await test("the view polls quickly only while the agent works or waits for input
   assert.equal(view.pollInterval({ status: "idle", address: conv.address }), 500);
   assert.equal(view.pollInterval({ status: "working", address: conv.address }), 100);
   assert.equal(view.pollInterval({ status: "blocked", address: conv.address }), 100);
+});
+
+await test("a moving transcript window retains the message being read while dropping older rows", () => {
+  for (const mode of ["reading", "at top", "following", "different session"]) {
+    const view = new Chat();
+    const target = { address: "t1", app: "pi", processId: 42 };
+    const rows = Array.from({ length: 41 }, (_, i) => reply(String(i), "row " + i));
+    const first = rows.slice(0, 40);
+    const session = { id: "s", messages: first, rev: "r1", raw: {}, hasEarlier: true, processId: 42 };
+    const conv = seed(view, target, { sessionId: "s", hasEarlier: true, messages: first }, { session });
+    const top = mode === "at top";
+    Object.assign(view, {
+      currentAddress: "t1",
+      stickToBottom: mode === "following",
+      rowLayout: { width: 500, zoom: 1 },
+      rowHeights: new Map(rows.map((row) => [row.id, 100])),
+      scroll: { offset: () => ({ y: top ? 83 : 201 }), viewport_size: () => ({ height: 600 }) },
+    });
+    const cx = { notify() {}, timer: { after() {} } };
+    const update = { ok: true, sessionId: "s", hasEarlier: true, rev: "r2", messages: rows.slice(1) };
+    const change =
+      mode === "different session"
+        ? { ...update, sessionId: "new" }
+        : { ...update, delta: true, dropHead: 1, keepCount: 39, messages: rows.slice(-1) };
+    const result = view.sync.applySession(conv, target, { prevRev: "r1" }, change, cx);
+    if (top) {
+      assert.equal(result, "again");
+      assert.equal(conv.session, session);
+      assert.equal(conv.lane.force, true);
+      assert.equal(conv.turnLimit, 80);
+      view.sync.applySession(conv, target, {}, { ...update, messages: rows, hasEarlier: false }, cx);
+    } else assert.equal(result, "ok");
+    if (top || mode === "reading") {
+      assert.equal(view.restorePosition?.messageId, top ? "0" : "1");
+      assert.equal(view.restorePosition?.within, 17);
+    } else assert.equal(view.restorePosition, null);
+  }
+});
+
+await test("reflow anchors the visible message before replacing old row heights, including a zoom change", () => {
+  const view = new Chat();
+  const scroll = { offset: () => ({ y: 350 }), viewport_size: () => ({ height: 400 }) };
+  Object.assign(view, {
+    currentAddress: "t1",
+    stickToBottom: false,
+    scroll,
+    rowLayout: { width: 700, zoom: 2 },
+    zoom: 1,
+    rowHeights: new Map([
+      ["a", 200],
+      ["b", 240],
+    ]),
+  });
+  seed(view, "t1", { sessionId: "s", messages: [{ id: "a" }, { id: "b" }] });
+  const cx = { notify() {} };
+  view.handleRowSizeChange("a", { width: 350, height: 300 }, cx);
+  view.handleRowSizeChange("b", { width: 350, height: 310 }, cx);
+  assert.equal(view.restorePosition?.messageId, "b");
+  assert.equal(view.restorePosition?.within, 37);
+  view.restorePosition = null;
+  view.handleRowSizeChange("b", { width: 350, height: 350 }, cx);
+  assert.equal(view.restorePosition, null);
+});
+
+await test("shrinking the transcript across successive layouts preserves the last position before native clamping", () => {
+  const view = new Chat();
+  let y = 757;
+  let total = 2300;
+  const scroll = { offset: () => ({ y }), viewport_size: () => ({ height: 300 }), content_size: () => ({ height: total }) };
+  Object.assign(view, {
+    currentAddress: "t1",
+    stickToBottom: false,
+    scroll,
+    rowLayout: { width: 260, zoom: 1 },
+    zoom: 1,
+    rowHeights: new Map([
+      ["a", 700],
+      ["b", 900],
+      ["c", 500],
+    ]),
+  });
+  seed(view, "t1", { sessionId: "s", messages: [{ id: "a" }, { id: "b" }, { id: "c" }] });
+  const cx = { notify() {} };
+  view.syncScroll();
+  y = 480;
+  total = 780;
+  view.handleRowSizeChange("a", { width: 410, height: 240 }, cx);
+  assert.equal(view.restorePosition?.messageId, "b");
+  assert.equal(view.restorePosition?.within, 19);
+  view.syncScroll();
+  assert.equal(view.stickToBottom, false);
+  Object.assign(view, { restorePosition: null, scrollLockUntil: Date.now() + 600 });
+  y = 312;
+  view.handleRowSizeChange("a", { width: 660, height: 130 }, cx);
+  assert.equal(view.restorePosition?.messageId, "b");
+  assert.equal(view.restorePosition?.within, 19);
+  Object.assign(view, { restorePosition: null });
+  view.handleRowSizeChange("a", { width: 660, height: 109 }, cx);
+  assert.equal(view.restorePosition?.messageId, "b");
+  assert.equal(view.restorePosition?.within, 19);
+  view.handleScrollWheel({ delta_lines: { y: 2 } }, cx);
+  y = 71;
+  view.handleRowSizeChange("a", { width: 825, height: 125 }, cx);
+  assert.equal(view.restorePosition?.messageId, "a");
+  assert.equal(view.restorePosition?.within, 51);
+});
+
+await test("leaving a preview before the full transcript arrives cannot replace the original reading position", () => {
+  const view = new Chat();
+  const anchor = { sessionId: "s", messageId: "original", within: 21, height: 650, viewport: 390 };
+  seed(view, "t1", { sessionId: "s", messages: [reply("tail", "Latest reply")] }, { readingPosition: anchor });
+  Object.assign(view, {
+    currentAddress: "t1",
+    stickToBottom: false,
+    restorePosition: anchor,
+    scroll: { offset: () => ({ y: 21 }), viewport_size: () => ({ height: 390 }) },
+    rowLayout: { width: 640, zoom: 1 },
+    rowHeights: new Map([["tail", 420]]),
+    composer: { value: () => "", selected_range: () => ({ start: 0, end: 0 }), set_value() {} },
+    draftStore: new ComposerState(null),
+  });
+  view.switchTarget("t2", {});
+  view.switchTarget("t1", {});
+  assert.deepEqual(view.restorePosition, anchor);
+});
+
+await test("opening a long action keeps the header in view even when a jump to the latest reply was pending", () => {
+  const view = new Chat();
+  let jumps = 0;
+  const keys = new Set<string>();
+  const cx = { notify() {} };
+  Object.assign(view, {
+    currentAddress: "t1",
+    lastRowCount: 2,
+    stickToBottom: true,
+    pendingScrollBottom: true,
+    scrollToBottomNow: () => jumps++,
+  });
+  seed(view, "t1", { messages: [{ id: "reply" }] });
+  view.toggleSection(keys, "detail", false, cx);
+  view.handleRowSizeChange("reply", { height: 1400 }, cx);
+  assert.ok(keys.has("detail"));
+  assert.equal(view.stickToBottom, false);
+  assert.equal(jumps, 0);
+  view.stickToBottom = true;
+  view.toggleSection(keys, "detail", true, cx);
+  assert.equal(keys.has("detail"), false);
+  assert.equal(view.stickToBottom, true);
+});
+
+await test("mounting Markdown preserves the old height through the controls-only frame and discards stale measurements", () => {
+  const view = new Chat();
+  const visible = new Map([["long", 36000]]);
+  const measured: number[] = [],
+    timers: Tick[] = [];
+  Object.assign(view, {
+    currentAddress: "t1",
+    viewportHeight: 800,
+    zoom: 1,
+    rowWindow: { visible },
+    handleRowSizeChange: (_id: string, size: { height: number }) => measured.push(size.height),
+  });
+  seed(view, "t1", { sessionId: "s", messages: [{ id: "long" }] });
+  const cx = { notify() {}, timer: { after: (_ms: number, tick: Tick) => timers.push(tick) } };
+  const measure = (height: number) => view.measureMessage("long", { width: 700, height }, cx);
+  measure(64);
+  assert.deepEqual(measured, []);
+  measure(36320);
+  required(timers.shift())(cx);
+  assert.deepEqual(measured, [36320]);
+  measure(5400);
+  required(timers.shift())(cx);
+  assert.deepEqual(measured, [36320, 5400]);
+  measure(64);
+  visible.clear();
+  required(timers.shift())(cx);
+  visible.set("long", 36000);
+  measure(64);
+  view.currentAddress = "t2";
+  required(timers.shift())(cx);
+  assert.deepEqual(measured, [36320, 5400]);
 });
 
 await test("row measurements during one frame coalesce into a single notify", () => {

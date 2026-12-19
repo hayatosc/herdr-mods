@@ -1,7 +1,7 @@
 import type { Context, Entity, Size, ScrollWheelEvent, ClickEvent } from "gpui-kit";
 import type { Stack, Target, Live } from "./core/target.ts";
 import type { Conversation } from "./core/conversation.ts";
-import type { Activity, Entry, Message, Output, Page, Position, Receipt, Step, Range, Questions } from "./core/types.ts";
+import type { Activity, ActivityGroup, Entry, Message, Output, Page, Position, Receipt, Step, Questions } from "./core/types.ts";
 import type { Request, Action } from "./screen/terminal-action.ts";
 import type { Picker, Prompt } from "./screen/types.ts";
 import type { Scope } from "./chat/composer-state.ts";
@@ -13,7 +13,6 @@ type Mention = NonNullable<ReturnType<typeof parseFileMention>>;
 type Suggestion = ReturnType<typeof matchingFiles>[number];
 type FileIndex = { paths: string[]; loading: boolean; expires?: number; query?: string; items?: Suggestion[] | null; error?: string };
 type OwnedReceipt = Receipt & { owner: ReturnType<Conversation["capture"]> | null };
-type UserContent = { range?: Range | null; selectedText?: (r: Range) => string };
 type OutputTarget = {
   addr: string;
   agent: string | null | undefined;
@@ -79,7 +78,19 @@ import { ConversationSync } from "./core/sync.ts";
 import { TranscriptCache } from "./core/transcript-cache.ts";
 import { conversationProgress } from "./chat/conversation-progress.ts";
 import { createPromptReceipt } from "./chat/prompt-receipts.ts";
-import { recentOutput, locateMessage, offsetWithinMessage } from "./chat/transcript-state.ts";
+import {
+  MESSAGE_GAP,
+  assistantMarkdown,
+  recentOutput,
+  locateMessage,
+  offsetWithinMessage,
+  type TranscriptRow,
+  transcriptRows,
+  transcriptWindow,
+} from "./chat/transcript-state.ts";
+import { ACTIVITY_PAGE_SIZE, ActivityReader } from "./chat/activity-reader.ts";
+import { launchSessionOptions } from "./agents/launch-options.ts";
+
 import {
   isInfoPanel,
   pickerPageSteps,
@@ -107,10 +118,11 @@ import { icon, programIcon, actionButton, chatButton } from "./ui.ts";
 import { elapsedLabel, modelLabel, turnDurations } from "./ui/format.ts";
 import { DrawerBar, keyFor, openCommandDrawer } from "./ui/command-drawer.ts";
 import { LivePartView } from "./ui/live-part-view.ts";
-import { RADIUS, TEXT } from "../../../../shared/look.ts";
+import { HEIGHT, RADIUS, TEXT } from "../../../../shared/look.ts";
 import {
   cachedUserMarkdown,
   assistantCopyText,
+  cachedAssistantMarkdown,
   liveQuestion,
   summarizeActivities,
   messageViewKey,
@@ -124,7 +136,7 @@ import { grokWindowsText } from "../../../../shared/grok-editor.ts";
 import { agentOwner } from "../../../../shared/terminal-owner.ts";
 import { findNode, targetDisplayName } from "./core/target.ts";
 import { controlEpoch, pendingBlockedRequest } from "./core/sync.ts";
-import { nearBottom, scrollWheel } from "./chat/scroll.ts";
+import { detachFromBottom, followOutput, nearBottom, scrollWheel } from "./chat/scroll.ts";
 import { readView } from "./core/screen.ts";
 
 const MENU_KEYS: Record<string, string> = {
@@ -148,12 +160,16 @@ const RESET_COMMAND = /^\/(?:clear|new|reset)$/;
 const POLL_ACTIVE_MS = 100;
 const POLL_IDLE_MS = 500;
 
+const sendShortcut = () => (window()?.platform === "macos" ? "⌘ Enter" : "Ctrl+Enter");
+
 export default class AgentChat extends View {
   drawer?: DrawerBar;
   handle!: ReturnType<Context["focus_handle"]>;
   scroll!: ReturnType<typeof ScrollHandle.new>;
   suggestList!: ReturnType<typeof ScrollHandle.new>;
   composer!: Editor;
+  outputScroll!: ReturnType<typeof ScrollHandle.new>;
+  outputSnapshot: ReturnType<typeof followOutput> | null = null;
   answerEditor!: Editor;
   answer: Answer | null = null;
   answerScreen: { address: string | undefined; key: string | null; verified: boolean; editable: boolean } | null = null;
@@ -164,23 +180,27 @@ export default class AgentChat extends View {
   cacheDirty = new Set<Conversation>();
   fileIndexes = new Map<string, FileIndex>();
   rowHeights = new Map<string, number>();
+  rowWindow: ReturnType<typeof transcriptWindow> = null;
+  pendingRowSizes = new Map<string, Size>();
+  windowCheckScheduled = false;
   rowLayout = { width: 0, zoom: 1 };
   layoutRevision = 0;
   zoom = 1;
-  expandedActivities = new Set<string>();
   expandedDetails = new Set<string>();
   frameSnapshot: Live | null = null;
   livePill!: Entity;
-  liveWork!: Entity;
-  liveDrawn: { pill: string | null; work: string | null } = { pill: null, work: null };
+  liveOutput!: Entity;
+  liveDrawn: { pill: string | null; output: string | null } = { pill: null, output: null };
   lastSeenSeq: number | null = null;
   restorePosition: Position | null = null;
   copied: { key: string } | null = null;
   turnDurations = new Map<string, string>();
   dismissedTrigger: Mention | null = null;
   controlFocus?: { addr: string | null | undefined; surface: string | null | undefined; fromTerminal: boolean };
-  quoteSelection: { key: string; markdown: string; text: string; available: () => boolean } | null = null;
-  outputReader: Reader | null = null;
+  quoteSelection: { key: string; viewId: string; markdown: string; text: string; available: () => boolean } | null = null;
+  outputReaders = new WeakMap<Conversation, Reader>();
+  activityReaders = new WeakMap<Conversation, Map<string, ActivityReader>>();
+  activityScroll: number | null = null;
   messageTarget: Request | null = null;
   blockedReply: Request | null = null;
   renderedComposerControls?: ReturnType<AgentChat["composerControls"]>;
@@ -203,6 +223,9 @@ export default class AgentChat extends View {
   stickToBottom = false;
   pendingScrollBottom = false;
   bodyWidth = 0;
+  bodyHeight = 0;
+  inputHeight = 0;
+  headerHeight = 0;
   fastPollUntil = 0;
   lastRowCount = 0;
   pollDue = 0;
@@ -226,6 +249,11 @@ export default class AgentChat extends View {
     {
       target: (conv) => this.liveTargetOf(conv),
       visible: (conv) => conv.address === this.currentAddress && this.isChatShown(),
+      beforePageShift: (conv) => {
+        if (conv.address !== this.currentAddress || this.restorePosition) return;
+        this.rememberReadingPosition();
+        this.restorePosition = conv.readingPosition;
+      },
       changed: (conv, cx, kind) => this.conversationChanged(conv, cx, kind),
     },
   );
@@ -245,6 +273,7 @@ export default class AgentChat extends View {
     }
 
     this.handle = cx.focus_handle();
+    this.outputScroll = ScrollHandle.new();
     this.scroll = ScrollHandle.new();
     this.composer = TextareaState.new({
       placeholder: "Write a message…",
@@ -256,7 +285,6 @@ export default class AgentChat extends View {
     this.answerEditor.set_auto_grow(1, 6);
 
     this.currentAddress = null;
-    this.expandedActivities = new Set();
     this.expandedDetails = new Set();
     this.sendSerial = 0;
     this.suggestList = ScrollHandle.new();
@@ -290,8 +318,8 @@ export default class AgentChat extends View {
     this.viewportHeight = 0;
     this.scrollSettleGen = 0;
     this.livePill = cx.new(LivePartView, { draw: () => this.drawStatusPill() });
-    this.liveWork = cx.new(LivePartView, { draw: () => this.drawWorkingRows() });
-    this.liveDrawn = { pill: null, work: null };
+    this.liveOutput = cx.new(LivePartView, { draw: () => this.drawLiveOutput() });
+    this.liveDrawn = { pill: null, output: null };
     this.liveSyncScheduled = false;
 
     this.composer.on("change", (_e, cx) => {
@@ -474,6 +502,10 @@ export default class AgentChat extends View {
     return resolveActive(this.liveData(), props()?.terminal ?? null);
   }
 
+  active() {
+    return this.resolveActiveTarget().active;
+  }
+
   selectSplitPane(tabId: string | null, address: string) {
     const { activeTabId, tabPanes } = this.resolveActiveTarget();
     if (!tabId || activeTabId !== tabId || !tabPanes.some((p) => p.address === address)) return;
@@ -486,6 +518,9 @@ export default class AgentChat extends View {
     this.rememberReadingPosition();
     this.saveCurrentDraft();
     this.quoteSelection = null;
+    const previous = this.conversation(this.currentAddress);
+    if (previous) this.activityReaders.get(previous)?.forEach((reader) => reader.release());
+    this.outputSnapshot = null;
     this.currentAddress = nextAddr;
     this.openTerminalOutput = null;
     this.restorePosition = this.readingPositions.get(nextAddr) ?? null;
@@ -586,7 +621,7 @@ export default class AgentChat extends View {
     // ScrollHandle has already adopted the new zoom when size callbacks
     // arrive. The row heights still belong to the preceding layout.
     const offset = (this.scroll.offset().y * this.zoom) / zoom;
-    const row = locateMessage(entry.messages, this.rowHeights, offset, zoom, entry.hasEarlier);
+    const row = locateMessage(transcriptRows(entry.messages), this.rowHeights, offset, zoom, entry.hasEarlier);
     if (!row) return;
     this.readingPositions.set(addr, {
       sessionId: entry.sessionId,
@@ -601,6 +636,33 @@ export default class AgentChat extends View {
 
   isNearBottom() {
     return nearBottom(this.scroll);
+  }
+
+  syncScroll() {
+    if (this.restorePosition || Date.now() <= this.scrollLockUntil) return;
+    this.stickToBottom = this.isNearBottom();
+    if (!this.stickToBottom) this.rememberReadingPosition();
+  }
+
+  needsMoreRows() {
+    if (
+      this.activityScroll != null &&
+      Math.abs(this.scroll.offset().y - this.activityScroll) > Math.max(80, this.scroll.viewport_size().height / 3)
+    )
+      return true;
+    if (!this.rowWindow || this.stickToBottom || this.restorePosition) return false;
+    const top = this.scroll.offset().y;
+    const height = this.scroll.viewport_size().height;
+    return top < this.rowWindow.above + height / 2 || top + height * 1.5 > this.rowWindow.below;
+  }
+
+  checkRowWindow(cx: Context) {
+    if ((!this.rowWindow && this.activityScroll == null) || this.windowCheckScheduled) return;
+    this.windowCheckScheduled = true;
+    cx.timer.after(0, (cx) => {
+      this.windowCheckScheduled = false;
+      if (this.needsMoreRows()) cx.notify();
+    });
   }
 
   scrollToBottomNow(addr = this.currentAddress) {
@@ -629,6 +691,26 @@ export default class AgentChat extends View {
     }
   }
 
+  measureMessage(id: string, size: Size, cx: Context) {
+    this.pendingRowSizes.delete(id);
+    const reserved = this.rowWindow?.visible.get(id);
+    if (reserved === undefined || reserved * this.zoom - size.height <= this.viewportHeight / 2) {
+      this.handleRowSizeChange(id, size, cx);
+      return;
+    }
+    // A remounted TextView reports only the surrounding controls until its Markdown layout is ready.
+    this.pendingRowSizes.set(id, size);
+    const addr = this.currentAddress;
+    const session = this.entryOf(addr)?.sessionId;
+    cx.timer.after(200, (cx) => {
+      if (this.pendingRowSizes.get(id) !== size) return;
+      this.pendingRowSizes.delete(id);
+      if (this.currentAddress !== addr || this.entryOf(addr)?.sessionId !== session || !this.rowWindow?.visible.has(id)) return;
+      this.handleRowSizeChange(id, size, cx);
+      cx.notify();
+    });
+  }
+
   handleRowSizeChange(rowKey: string, size: Size, cx: Context) {
     const prevH = this.rowHeights.get(rowKey);
     const reflow = this.rowLayout.width !== size.width || this.rowLayout.zoom !== this.zoom;
@@ -636,18 +718,17 @@ export default class AgentChat extends View {
     if (prevH !== undefined && this.currentAddress && !this.stickToBottom && !this.restorePosition) {
       // GPUI clamps the old offset before reporting sizes. Markdown can report another height on the following frame.
       const settling = Date.now() < this.scrollLockUntil;
-      if (reflow && (!this.readingPositions.has(this.currentAddress) || (!settling && !this.isNearBottom())))
+      if ((reflow || this.rowWindow) && (!this.readingPositions.has(this.currentAddress) || (!settling && !this.isNearBottom())))
         this.rememberReadingPosition();
-      if (reflow || settling) this.restorePosition = this.readingPositions.get(this.currentAddress) ?? null;
+      if (reflow || settling || this.rowWindow) this.restorePosition = this.readingPositions.get(this.currentAddress) ?? null;
     }
     if (reflow) {
       this.rowLayout = { width: size.width, zoom: this.zoom };
       this.layoutRevision++;
     }
     this.rowHeights.set(rowKey, size.height);
-    const needFollow = this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress));
-    if (!this.restorePosition && !needFollow) return;
-    if (needFollow) this.scrollToBottomNow(this.currentAddress);
+    this.checkRowWindow(cx);
+    if (!this.followAfterResize() && !this.restorePosition) return;
     if (!cx?.timer?.after) {
       cx.notify();
       return;
@@ -656,24 +737,28 @@ export default class AgentChat extends View {
     this.rowSizeNotifyScheduled = true;
     cx.timer.after(0, (cx) => {
       this.rowSizeNotifyScheduled = false;
-      if (this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress))) {
-        this.scrollToBottomNow(this.currentAddress);
-      }
+      this.followAfterResize();
       cx.notify();
     });
+  }
+
+  followAfterResize() {
+    const address = this.currentAddress;
+    if (!this.stickToBottom || this.lastRowCount <= 0 || !address || !this.entryOf(address)) return false;
+    this.scrollToBottomNow(address);
+    return true;
   }
 
   handleViewportSizeChange(size: Size, cx: Context) {
     if (Math.abs(this.viewportHeight - size.height) < 0.5) return;
     this.viewportHeight = size.height;
-    if (this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress))) {
-      this.scrollToBottomNow(this.currentAddress);
-      cx.notify();
-    }
+    if (this.followAfterResize() || this.renderedComposerControls?.draft || this.rowWindow || this.activityScroll != null) cx.notify();
   }
 
   handleScrollWheel(e: ScrollWheelEvent, cx: Context) {
+    this.readingPositions.delete(this.currentAddress);
     if (scrollWheel(this, e?.delta_lines?.y ?? e?.delta?.y ?? 0)) cx.notify();
+    this.checkRowWindow(cx);
   }
 
   isChatShown() {
@@ -789,6 +874,7 @@ export default class AgentChat extends View {
     }
     if (wasFollowing !== this.stickToBottom) cx.notify();
     else if (this.pillKey(active) !== this.liveDrawn.pill) cx.notify(this.livePill);
+    if (conv.entry) this.syncScroll();
     this.sync.pollScreen(conv, active, cx);
     this.prefetchHidden(cx);
   }
@@ -844,10 +930,14 @@ export default class AgentChat extends View {
   }
 
   conversationChanged(conv: Conversation, cx: Context, kind: string) {
+    if (kind === "session-switched") {
+      this.outputReaders.delete(conv);
+      this.activityReaders.delete(conv);
+    }
     if (kind !== "screen" && kind !== "live") this.cacheLater(conv, cx);
     if (conv.address !== this.currentAddress) return;
     if (kind === "live") {
-      if (this.workKey(this.resolveActiveTarget().active) !== this.liveDrawn.work) cx.notify(this.liveWork);
+      if (this.outputKey(this.active()) !== this.liveDrawn.output) cx.notify(this.liveOutput);
       return;
     }
     if (kind === "session-switched") {
@@ -856,16 +946,10 @@ export default class AgentChat extends View {
       this.rowHeights.clear();
       this.quoteSelection = null;
     }
-    if (kind === "session-switched" || (this.stickToBottom && !this.restorePosition)) {
-      this.stickToBottom = true;
-      this.pendingScrollBottom = true;
-      this.scrollLockUntil = Date.now() + 600;
-      this.scheduleScrollSettle(cx, conv.address);
-    }
+    if (kind === "session-switched" || (this.stickToBottom && !this.restorePosition)) return this.followLatest(cx);
     cx.notify();
   }
 
-  /** Saves changed transcripts together, a few seconds after the first change. */
   cacheLater(conv: Conversation, cx: Context) {
     if (!this.transcripts) return;
     this.cacheDirty.add(conv);
@@ -1362,15 +1446,9 @@ export default class AgentChat extends View {
     }
   }
 
-  toggleActivities(key: string, cx: Context) {
-    if (this.expandedActivities.has(key)) this.expandedActivities.delete(key);
-    else this.expandedActivities.add(key);
-    cx.notify();
-  }
-
-  toggleActivityDetail(key: string, cx: Context) {
-    if (this.expandedDetails.has(key)) this.expandedDetails.delete(key);
-    else this.expandedDetails.add(key);
+  toggleSection(keys: Set<string>, key: string, open: boolean, cx: Context) {
+    if (!open) detachFromBottom(this);
+    if (!keys.delete(key)) keys.add(key);
     cx.notify();
   }
 
@@ -1883,7 +1961,7 @@ export default class AgentChat extends View {
       .child(div().h(1).w_full().bg(t.border));
   }
 
-  renderCopy(t: Theme, addr: string, msg: Pick<Message, "id">, content: string) {
+  renderCopy(t: Theme, addr: string, msg: Pick<Message, "id">, content: string | (() => string)) {
     const key = `copy-${addr}-${msg.id}`;
     const copied = this.copied?.key === key;
     const label = copied ? "Copied" : "Copy message as Markdown";
@@ -1897,7 +1975,7 @@ export default class AgentChat extends View {
       .hover((s) => s.bg(t.hover))
       .tooltip(label)
       .on_click((_e, cx) => {
-        cx.write_to_clipboard(content);
+        cx.write_to_clipboard(typeof content === "string" ? content : content());
         const feedback = { key };
         this.copied = feedback;
         cx.notify();
@@ -1910,17 +1988,19 @@ export default class AgentChat extends View {
       .child(icon(copied ? "check" : "copy", 13, copied ? t.accent : t.muted));
   }
 
-  renderUserBubble(t: Theme, addr: string, msg: Message) {
+  renderUserBubble(t: Theme, addr: string, msg: TranscriptRow) {
     const key = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
-    const content = cachedUserMarkdown(msg, null);
+    const source = msg.part?.source ?? msg;
+    const copyText = !msg.part || msg.part.last ? (source.text ?? "") : "";
+    const content = cachedUserMarkdown(msg);
     const files = Array.isArray(msg.attachments) ? msg.attachments : [];
     const count = Array.isArray(msg.attachments) ? files.length : msg.attachments || 0;
     return h_flex()
       .id(`row-${addr}-${msg.id}`)
       .w_full()
       .justify_center()
-      .px(24)
-      .on_size_change((sz, cx) => this.handleRowSizeChange(msg.id, sz, cx))
+      .px(this.gutter)
+      .on_size_change((sz, cx) => this.measureMessage(msg.id, sz, cx))
       .child(
         h_flex()
           .w_full()
@@ -1928,11 +2008,11 @@ export default class AgentChat extends View {
           .justify_end()
           .items_center()
           .gap(6)
-          .when(Boolean(msg.text), (el) => el.child(this.renderCopy(t, addr, msg, msg.text ?? "")))
+          .when(Boolean(copyText), (el) => el.child(this.renderCopy(t, addr, source, copyText)))
           .child(
             v_flex()
               .max_w("80%")
-              .px(16)
+              .px(this.narrowPane ? 8 : 16)
               .py(11)
               .gap(6)
               .rounded(RADIUS.card)
@@ -1960,15 +2040,9 @@ export default class AgentChat extends View {
                     .child(typeof file === "string" ? file : file?.name || file?.path || "Attachment"),
                 ),
               )
-              .child(this.renderSelectableMarkdown(t, addr, key, content.text, content)),
+              .when(Boolean(content.text), (el) => el.child(this.renderSelectableMarkdown(t, addr, key, content.text, true))),
           ),
       );
-  }
-
-  openPlan(key: string, steps: Step[]) {
-    if (!steps?.length) return;
-    if (planStartsOpen(steps)) this.expandedDetails.delete(key);
-    else this.expandedDetails.add(key);
   }
 
   renderPlanSteps(t: Theme, key: string, steps: Step[]) {
@@ -1995,7 +2069,7 @@ export default class AgentChat extends View {
             row
               .cursor_pointer()
               .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => this.toggleActivityDetail(key, cx)),
+              .on_click((_e, cx) => this.toggleSection(this.expandedDetails, key, expanded, cx)),
           )
           .child(icon("turns", 14, t.accent))
           .child(
@@ -2075,13 +2149,11 @@ export default class AgentChat extends View {
       );
   }
 
-  markdownView(t: Theme, key: string, markdown: string) {
-    return TextView.markdown(key, markdown).selectable(true).raw_html(false);
-  }
-
-  renderSelectableMarkdown(t: Theme, addr: string, key: string, markdown: string, userContent?: UserContent) {
+  renderSelectableMarkdown(t: Theme, addr: string, key: string, markdown: string, autoWidth = false) {
     const session = this.entryOf(addr)?.sessionId;
     const selection = this.quoteSelection?.key === key && this.quoteSelection.markdown === markdown ? this.quoteSelection : null;
+    // An auto-width TextView retains its line breaks and selection for the lifetime of its id.
+    const viewId = selection?.viewId ?? (autoWidth ? `${key}-${this.layoutRevision}` : key);
     const quote = (_e: ClickEvent, cx: Context) => {
       cx.stop_propagation();
       if (!selection || this.quoteSelection !== selection || !selection.available()) return;
@@ -2095,30 +2167,33 @@ export default class AgentChat extends View {
       );
       cx.notify();
     };
-    const view = this.markdownView(t, key, markdown).on_selection_change((sel, cx) => {
-      if (this.currentAddress !== addr || this.entryOf(addr)?.sessionId !== session) return;
-      if (!sel) {
-        const cleared = this.quoteSelection;
-        if (cleared?.key !== key) return;
-        // TextView can clear its selection before the outside press reaches
-        // the quote button. Keep the rendered action alive for that press.
-        cx.timer.after(100, (cx) => {
-          if (this.quoteSelection !== cleared) return;
-          this.quoteSelection = null;
-          cx.notify();
-        });
-        return;
-      } else {
-        const active = this.resolveActiveTarget().active;
-        if (active?.address !== addr) return;
-        const available = this.draftContextOwner(active);
-        if (!available()) return;
-        const source = sel.range ? (userContent?.selectedText?.(sel.range) ?? markdown.slice(sel.range.start, sel.range.end)) : sel.text;
-        const quoted = source.length > 8000 ? source.slice(0, 7999).replace(/[\uD800-\uDBFF]$/, "") + "…" : source;
-        this.quoteSelection = quoted ? { key, markdown, text: quoted, available } : null;
-      }
-      cx.notify();
-    });
+    const view = TextView.markdown(viewId, markdown)
+      .selectable(true)
+      .raw_html(false)
+      .on_selection_change((sel, cx) => {
+        if (this.currentAddress !== addr || this.entryOf(addr)?.sessionId !== session) return;
+        if (!sel) {
+          const cleared = this.quoteSelection;
+          if (cleared?.key !== key) return;
+          // TextView can clear its selection before the outside press reaches
+          // the quote button. Keep the rendered action alive for that press.
+          cx.timer.after(100, (cx) => {
+            if (this.quoteSelection !== cleared) return;
+            this.quoteSelection = null;
+            cx.notify();
+          });
+          return;
+        } else {
+          const active = this.active();
+          if (active?.address !== addr) return;
+          const available = this.draftContextOwner(active);
+          if (!available()) return;
+          const source = sel.text;
+          const quoted = source.length > 8000 ? source.slice(0, 7999).replace(/[\uD800-\uDBFF]$/, "") + "…" : source;
+          this.quoteSelection = quoted ? { key, viewId, markdown, text: quoted, available } : null;
+        }
+        cx.notify();
+      });
     return v_flex()
       .w_full()
       .gap(4)
@@ -2166,7 +2241,7 @@ export default class AgentChat extends View {
               .gap(7)
               .min_w(0)
               .flex_1()
-              .when(long, (row) => row.cursor_pointer().on_click((_e, cx) => this.toggleActivityDetail(key, cx)))
+              .when(long, (row) => row.cursor_pointer().on_click((_e, cx) => this.toggleSection(this.expandedDetails, key, open, cx)))
               .child(icon("turns", 14, t.accent))
               .child(div().text_size(TEXT.ui).font_semibold().text_color(t.foreground).child("Proposed plan"))
               .when(long, (row) => row.child(icon(open ? "chevron-down" : "chevron-right", 12, t.muted))),
@@ -2175,7 +2250,7 @@ export default class AgentChat extends View {
       )
       .child(
         open
-          ? this.renderSelectableMarkdown(t, addr, key, plan)
+          ? this.renderSelectableMarkdown(t, addr, key, assistantMarkdown(plan))
           : div()
               .text_size(TEXT.body)
               .text_color(t.muted)
@@ -2183,10 +2258,17 @@ export default class AgentChat extends View {
       );
   }
 
+  get outputReader() {
+    const conv = this.conversation(this.currentAddress);
+    return conv ? (this.outputReaders.get(conv) ?? null) : null;
+  }
+
   savedOutputOwner(target: OutputTarget) {
-    const active = this.resolveActiveTarget().active;
-    const entry = this.entryOf(target.addr);
+    const active = this.active();
+    const conv = this.conversation(target.addr);
+    const entry = conv?.entry;
     if (
+      !conv ||
       this.currentAddress !== target.addr ||
       active?.address !== target.addr ||
       !entry?.sessionLookup ||
@@ -2198,8 +2280,10 @@ export default class AgentChat extends View {
       return null;
     const msg = entry.messages.find((row) => row.id === target.messageId);
     const block = msg?.blocks?.[target.block];
-    const result = block?.kind === "activities" ? block.items[target.item]?.result : null;
-    return result?.ref === target.ref ? { active, entry } : null;
+    if (block?.kind !== "activities") return null;
+    const reader = this.activityReader(conv, target.messageId, target.block, block);
+    const result = (block.overview ? reader?.item(target.item) : block.items[target.item])?.result;
+    return result?.ref === target.ref ? { active, entry, conv } : null;
   }
 
   readSavedOutput(target: OutputTarget, offset: number, cx: Context) {
@@ -2207,8 +2291,11 @@ export default class AgentChat extends View {
     if (!owner) return;
     const previous = this.outputReader?.key === target.key ? this.outputReader : null;
     if (previous?.pending && previous.offset === offset) return;
+    detachFromBottom(this);
     const request: Reader = { key: target.key, offset, pending: true, page: previous?.page, jump: previous?.jump };
-    this.outputReader = request;
+    const { conv } = owner;
+    this.outputReaders.set(conv, request);
+    if (request.jump?.value()) request.jump.set_value("");
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -2218,9 +2305,10 @@ export default class AgentChat extends View {
           prevRev: null,
           outputPage: { sessionId, messageId, block, item, ref, offset },
         });
-        if (this.outputReader !== request) return;
+        if (this.outputReaders.get(conv) !== request) return;
         if (!this.savedOutputOwner(target)) {
-          this.outputReader = null;
+          if (previous?.page && this.currentAddress !== target.addr) this.outputReaders.set(conv, { ...previous, pending: false });
+          else this.outputReaders.delete(conv);
           return;
         }
         const page = result.outputPage;
@@ -2239,16 +2327,25 @@ export default class AgentChat extends View {
         ) {
           throw new Error("This saved output could not be read.");
         }
+        // The preview can still fit at the bottom when the scroll poll runs during the read.
+        detachFromBottom(this);
         request.page = page;
         if (page.length > page.size * 3 && !request.jump) {
           const input = InputState.new({ placeholder: "Page #" });
           request.jump = input;
+          input.on("change", (_e, cx) => {
+            const current = this.outputReader;
+            if (current?.jump !== input || !current.jumpError) return;
+            delete current.jumpError;
+            cx.notify();
+          });
           input.on("submit", (_e, cx) => {
             const current = this.outputReader;
-            if (current?.key !== target.key || !this.savedOutputOwner(target)) return;
-            const number = Number(input.value().trim());
+            if (current?.jump !== input || !this.savedOutputOwner(target)) return;
+            const value = input.value().trim();
+            const number = Number(value);
             const count = Math.ceil(page.length / page.size);
-            if (!Number.isSafeInteger(number) || number < 1 || number > count) {
+            if (!/^\d+$/u.test(value) || !Number.isSafeInteger(number) || number < 1 || number > count) {
               current.jumpError = `Enter a page from 1 to ${count}.`;
               cx.notify();
               return;
@@ -2311,9 +2408,10 @@ export default class AgentChat extends View {
           .child(div().text_size(TEXT.meta).font_medium().text_color(t.muted).child("Output"))
           .when(available, (el) =>
             el.child(
-              control("toggle", reader ? "Show preview" : "Read full output", false, (cx) => {
+              control("toggle", reader ? "Show preview" : "Read saved output", false, (cx) => {
                 if (reader && this.outputReader === reader) {
-                  this.outputReader = null;
+                  const conv = this.conversation(addr);
+                  if (conv) this.outputReaders.delete(conv);
                   cx.notify();
                 } else this.readSavedOutput(target, 0, cx);
               }),
@@ -2389,11 +2487,152 @@ export default class AgentChat extends View {
       );
   }
 
-  renderActivityGroup(t: Theme, addr: string, msgId: string, blockIdx: number, items: Activity[], key: string) {
-    const open = this.expandedActivities.has(key);
-    const summary = summarizeActivities(items);
+  prepareActivityReaders(conv: Conversation) {
+    const readers = this.activityReaders.get(conv);
+    readers?.forEach((reader, key) => {
+      const group = conv.entry?.messages.find((m) => m.id === reader.messageId)?.blocks?.[reader.block];
+      if (group?.kind !== "activities" || reader.epoch !== conv.epoch || reader.sessionId !== conv.entry?.sessionId) {
+        readers.delete(key);
+        return;
+      }
+      const current = reader.refresh(group);
+      current.mounted = false;
+      if (current !== reader) readers.set(key, current);
+    });
+    return readers;
+  }
 
-    // A work log row, not a card: prose stays the primary content of the turn.
+  activityReader(conv: Conversation | null, messageId: string, block: number, group: ActivityGroup) {
+    const reader = conv && this.activityReaders.get(conv)?.get(messageId + ":" + block);
+    return reader &&
+      reader.epoch === conv.epoch &&
+      reader.sessionId === conv.entry?.sessionId &&
+      reader.ref === (group.overview?.ref ?? null)
+      ? reader
+      : null;
+  }
+
+  readActivities(conv: Conversation, reader: ActivityReader, cx: Context) {
+    const entry = conv.entry;
+    const target = this.active();
+    const { sessionId, messageId, block, ref } = reader;
+    if (!sessionId || !ref) return;
+    const current = () => {
+      const group = conv.entry?.messages.find((m) => m.id === messageId)?.blocks?.[block];
+      return conv.alive && group?.kind === "activities" && this.activityReader(conv, messageId, block, group) === reader;
+    };
+    if (
+      !entry?.sessionLookup ||
+      target?.address !== conv.address ||
+      (target.processId != null && target.processId !== entry.processId) ||
+      !current()
+    )
+      return;
+    const offset = [...reader.visible].find((i) => !reader.pages.has(i) && !reader.pending.has(i) && !reader.failed.has(i));
+    if (offset == null || reader.pending.size >= 2) return;
+    const activityPage = { sessionId, messageId, block, ref, offset };
+    reader.pending.add(offset);
+    cx.spawn(async (cx) => {
+      try {
+        const result = await fetchAgentSession(target, { ...entry.sessionLookup, prevRev: null, activityPage });
+        if (current()) reader.accept(offset, result.ok && result.sessionId === sessionId ? result.activityPage : undefined);
+      } catch {
+        if (current()) reader.accept(offset, undefined);
+      } finally {
+        reader.pending.delete(offset);
+        if (this.currentAddress === conv.address && current()) {
+          this.readActivities(conv, reader, cx);
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  renderActivityList(
+    t: Theme,
+    conv: Conversation,
+    reader: ActivityReader,
+    key: string,
+    rowId: string,
+    renderItem: (act: Activity, idx: number) => ReturnType<typeof v_flex>,
+  ) {
+    const entry = conv.entry;
+    const long = reader.length > ACTIVITY_PAGE_SIZE || (this.activityReaders.get(conv)?.size ?? 0) > 1;
+    const offset = long ? this.scroll.offset().y : 0;
+    const row = long && entry ? locateMessage(transcriptRows(entry.messages), this.rowHeights, rowId, this.zoom, entry.hasEarlier) : null;
+    const height = long ? (this.viewportHeight || this.bodyHeight) / this.zoom || 800 : 800;
+    const top = row ? offset - row.top - reader.prefix - 32 : 0;
+    if (long) this.activityScroll = offset;
+    const { before, chunks, after } = reader.window(top, height);
+    const spacer = (size: number) => div().w_full().flex_none().h(size);
+    return v_flex()
+      .w_full()
+      .when(before > 0, (el) => el.child(spacer(before)))
+      .children(
+        chunks.map(({ offset, size }) => {
+          const page = reader.pages.get(offset);
+          const id = key + "-steps-" + offset;
+          if (!page) {
+            const failed = reader.failed.has(offset);
+            return v_flex()
+              .id(id + (failed ? "-error" : "-pending-") + reader.ref)
+              .w_full()
+              .h(size)
+              .flex_none()
+              .when(!failed, (el) =>
+                el
+                  .on_size_change((_size, cx) => this.readActivities(conv, reader, cx))
+                  .child(div().text_size(TEXT.meta).text_color(t.muted).child("Reading steps…")),
+              )
+              .when(failed, (el) =>
+                el.child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(div().text_size(TEXT.meta).text_color(t.ansi1).child("Could not read these steps."))
+                    .child(
+                      chatButton(t, id + "-retry", "Retry", false, (_e, cx) => {
+                        reader.failed.delete(offset);
+                        this.readActivities(conv, reader, cx);
+                        cx.notify();
+                      }),
+                    ),
+                ),
+              );
+          }
+          return v_flex()
+            .id(id)
+            .w_full()
+            .flex_none()
+            .gap(6)
+            .pb(6)
+            .when(long, (el) =>
+              el.on_size_change((size, cx) => {
+                const measured = size.height / this.zoom;
+                if (measured > 0 && reader.heights.get(offset) !== measured) {
+                  reader.heights.set(offset, measured);
+                  cx.notify();
+                }
+              }),
+            )
+            .children(page.items.map((act, idx) => renderItem(act, offset + idx)));
+        }),
+      )
+      .when(after > 0, (el) => el.child(spacer(after)));
+  }
+
+  renderActivityGroup(t: Theme, addr: string, msgId: string, blockIdx: number, group: ActivityGroup, key: string, rowId: string) {
+    const { items, overview } = group;
+    const conv = this.conversation(addr);
+    const reader = this.activityReader(conv, msgId, blockIdx, group);
+    const renderItem = (act: Activity, idx: number) => this.renderActivityItem(t, addr, msgId, blockIdx, key, act, idx);
+    if (items.length === 1 && items[0]?.kind === "notice") return renderItem(items[0], 0);
+    if (reader) reader.mounted = true;
+    const open = Boolean(reader);
+    const summary = summarizeActivities(items, overview);
+    const sessionId = conv?.entry?.sessionId;
+    const epoch = conv?.epoch;
+
     return v_flex()
       .w_full()
       .rounded(RADIUS.card)
@@ -2409,13 +2648,31 @@ export default class AgentChat extends View {
           .items_center()
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.toggleActivities(key, cx))
+          .on_click((_e, cx) => {
+            if (!conv?.entry || this.conversation(addr) !== conv || conv.epoch !== epoch || conv.entry.sessionId !== sessionId) return;
+            const block = conv.entry.messages.find((m) => m.id === msgId)?.blocks?.[blockIdx];
+            if (block?.kind !== "activities" || block.overview?.ref !== overview?.ref) return;
+            if (this.activityReader(conv, msgId, blockIdx, block) !== reader) return;
+            detachFromBottom(this);
+            const id = msgId + ":" + blockIdx;
+            if (reader) this.activityReaders.get(conv)?.delete(id);
+            else {
+              const next = new ActivityReader(sessionId, msgId, blockIdx, block, conv.epoch);
+              const readers = this.activityReaders.get(conv) ?? new Map<string, ActivityReader>();
+              readers.set(id, next);
+              this.activityReaders.set(conv, readers);
+              if (overview) this.readActivities(conv, next, cx);
+            }
+            cx.notify();
+          })
           .child(icon(open ? "chevron-down" : "chevron-right", 13, t.dim))
           .child(
             div()
+              .min_w(0)
+              .truncate()
               .text_size(TEXT.ui)
               .font_medium()
-              .text_color(items.some((item) => item.result?.status === "failed") ? t.ansi1 : t.muted)
+              .text_color(overview?.failed || items.some((item) => item.result?.status === "failed") ? t.ansi1 : t.muted)
               .child(summary ?? ""),
           ),
       )
@@ -2424,129 +2681,124 @@ export default class AgentChat extends View {
           v_flex()
             .w_full()
             .px(12)
-            .pb(10)
+            .pb(overview ? 4 : 10)
             .pt(4)
             .gap(6)
             .children(
-              items.map((act, idx) => {
-                const detailKey = `${key}:i${idx}`;
-                const hasDetail = Boolean(act.detail || act.patch || act.result?.text || act.steps);
-                const detailOpen = this.expandedDetails.has(detailKey);
-                const dotColor = act.kind === "notice" ? t.foreground : act.kind === "thinking" ? t.muted : t.dim;
-                return v_flex()
-                  .id(`act-item-${addr}-${msgId}-b${blockIdx}-${idx}`)
-                  .gap(4)
-                  .child(
-                    (hasDetail
-                      ? actionButton(t, `activity-${detailKey}`, `${detailOpen ? "Collapse" : "Expand"} · ${act.title}`)
-                      : h_flex()
-                    )
-                      .gap(7)
-                      .items_center()
-                      .when(hasDetail, (row) =>
-                        row
-                          .cursor_pointer()
-                          .rounded(RADIUS.badge)
-                          .px(4)
-                          .py(2)
-                          .hover((s) => s.bg(t.hover))
-                          .on_click((_e, cx) => this.toggleActivityDetail(detailKey, cx)),
-                      )
-                      .child(div().size(6).rounded_full().flex_none().bg(dotColor))
-                      .child(
-                        div()
-                          .flex_1()
-                          .min_w(0)
-                          .truncate()
-                          .text_size(TEXT.ui)
-                          .text_color(act.kind === "notice" ? t.foreground : t.muted)
-                          .child(act.title),
-                      )
-                      .when(Boolean(act.patch), (row) =>
-                        !act.patch
-                          ? row
-                          : row
-                              .child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${act.patch.added}`))
-                              .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${act.patch.removed}`)),
-                      )
-                      .when(Boolean(act.result), (row) =>
-                        !act.result
-                          ? row
-                          : row.child(
-                              div()
-                                .text_size(TEXT.meta)
-                                .text_color(act.result.status === "failed" ? t.ansi1 : t.dim)
-                                .child(
-                                  {
-                                    failed: "Failed",
-                                    interrupted: "Interrupted",
-                                    rejected: "Rejected",
-                                    completed: "Done",
-                                    returned: "Returned",
-                                  }[act.result.status] || act.result.status,
-                                ),
-                            ),
-                      )
-                      .when(hasDetail, (row) => row.child(icon(detailOpen ? "chevron-down" : "chevron-right", 11, t.dim))),
-                  )
-                  .when(detailOpen && Boolean(act.patch), (el) =>
-                    !act.patch
-                      ? el
-                      : el.child(
-                          v_flex()
-                            .ml(13)
-                            .p(8)
-                            .rounded(RADIUS.control)
-                            .bg(t.background)
-                            .border_1()
-                            .border_color(t.border)
-                            .child(div().pb(4).text_size(TEXT.meta).text_color(t.muted).child("Requested edit"))
-                            .when(Boolean(act.patch.file), (box) =>
-                              box.child(
-                                div()
-                                  .text_size(TEXT.meta)
-                                  .text_color(t.foreground)
-                                  .child(act.patch?.file ?? ""),
-                              ),
-                            )
-                            .children(
-                              act.patch.lines.map((line) => {
-                                const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : t.muted;
-                                return div()
-                                  .font_family("monospace")
-                                  .text_size(TEXT.meta)
-                                  .line_height("17px")
-                                  .text_color(color)
-                                  .child(line);
-                              }),
-                            )
-                            .when(act.patch.hidden > 0, (box) =>
-                              box.child(div().pt(4).text_size(TEXT.meta).text_color(t.dim).child(`… ${act.patch?.hidden} more lines`)),
-                            ),
-                        ),
-                  )
-                  .when(detailOpen && Boolean(act.steps), (el) => el.child(this.renderPlanSteps(t, detailKey + "-steps", act.steps ?? [])))
-                  .when(Boolean(act.detail) && detailOpen, (el) =>
-                    el.child(
-                      div()
-                        .ml(13)
-                        .p(8)
-                        .rounded(RADIUS.control)
-                        .bg(t.background)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_size(TEXT.meta)
-                        .line_height("17px")
-                        .text_color(t.dim)
-                        .child(act.detail ?? ""),
-                    ),
-                  )
-                  .when(detailOpen && Boolean(act.result?.text), (el) =>
-                    !act.result ? el : el.child(this.renderSavedOutput(t, addr, msgId, blockIdx, idx, act.result, detailKey)),
-                  );
-              }),
+              overview && reader && conv ? [this.renderActivityList(t, conv, reader, key, rowId, renderItem)] : items.map(renderItem),
             ),
         ),
+      );
+  }
+
+  renderActivityItem(t: Theme, addr: string, msgId: string, blockIdx: number, key: string, act: Activity, idx: number) {
+    const detailKey = `${key}:i${idx}`;
+    const hasDetail = Boolean(act.detail || act.patch || act.result?.text || act.steps);
+    const detailOpen = this.expandedDetails.has(detailKey);
+    const dotColor = act.kind === "notice" ? t.foreground : act.kind === "thinking" ? t.muted : t.dim;
+    return v_flex()
+      .id(`act-item-${addr}-${msgId}-b${blockIdx}-${idx}`)
+      .gap(4)
+      .child(
+        (hasDetail ? actionButton(t, `activity-${detailKey}`, `${detailOpen ? "Collapse" : "Expand"} · ${act.title}`) : h_flex())
+          .gap(7)
+          .items_center()
+          .when(hasDetail, (row) =>
+            row
+              .cursor_pointer()
+              .rounded(RADIUS.badge)
+              .px(4)
+              .py(2)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.toggleSection(this.expandedDetails, detailKey, detailOpen, cx)),
+          )
+          .child(div().size(6).rounded_full().flex_none().bg(dotColor))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .when(act.kind !== "notice", (el) => el.truncate())
+              .text_size(TEXT.ui)
+              .text_color(act.kind === "notice" ? t.foreground : t.muted)
+              .child(act.title),
+          )
+          .when(Boolean(act.patch), (row) =>
+            !act.patch
+              ? row
+              : row
+                  .child(div().text_size(TEXT.meta).text_color(t.ansi2).child(`+${act.patch.added}`))
+                  .child(div().text_size(TEXT.meta).text_color(t.ansi1).child(`−${act.patch.removed}`)),
+          )
+          .when(Boolean(act.result), (row) =>
+            !act.result
+              ? row
+              : row.child(
+                  div()
+                    .text_size(TEXT.meta)
+                    .text_color(act.result.status === "failed" ? t.ansi1 : t.dim)
+                    .child(
+                      {
+                        failed: "Failed",
+                        interrupted: "Interrupted",
+                        rejected: "Rejected",
+                        running: "Running",
+                        completed: "Done",
+                        returned: "Returned",
+                      }[act.result.status] || act.result.status,
+                    ),
+                ),
+          )
+          .when(hasDetail, (row) => row.child(icon(detailOpen ? "chevron-down" : "chevron-right", 11, t.dim))),
+      )
+      .when(detailOpen && Boolean(act.patch), (el) =>
+        !act.patch
+          ? el
+          : el.child(
+              v_flex()
+                .ml(13)
+                .p(8)
+                .rounded(RADIUS.control)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.border)
+                .child(div().pb(4).text_size(TEXT.meta).text_color(t.muted).child("Requested edit"))
+                .when(Boolean(act.patch.file), (box) =>
+                  box.child(
+                    div()
+                      .text_size(TEXT.meta)
+                      .text_color(t.foreground)
+                      .child(act.patch?.file ?? ""),
+                  ),
+                )
+                .children(
+                  act.patch.lines.map((line) => {
+                    const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : t.muted;
+                    return div().font_family("monospace").text_size(TEXT.meta).line_height("17px").text_color(color).child(line);
+                  }),
+                )
+                .when(act.patch.hidden > 0, (box) =>
+                  box.child(div().pt(4).text_size(TEXT.meta).text_color(t.dim).child(`… ${act.patch?.hidden} more lines`)),
+                ),
+            ),
+      )
+      .when(detailOpen && Boolean(act.steps), (el) => el.child(this.renderPlanSteps(t, detailKey + "-steps", act.steps ?? [])))
+      .when(Boolean(act.detail) && detailOpen, (el) =>
+        el.child(
+          div()
+            .ml(13)
+            .p(8)
+            .rounded(RADIUS.control)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .text_size(TEXT.meta)
+            .line_height("17px")
+            .text_color(t.dim)
+            .child(act.detail ?? ""),
+        ),
+      )
+      .when(detailOpen && Boolean(act.result?.text), (el) =>
+        !act.result ? el : el.child(this.renderSavedOutput(t, addr, msgId, blockIdx, idx, act.result, detailKey)),
       );
   }
 
@@ -2654,85 +2906,120 @@ export default class AgentChat extends View {
       );
   }
 
-  renderAssistantTurn(t: Theme, active: Target, msg: Message) {
+  renderAssistantTurn(t: Theme, active: Target, msg: TranscriptRow) {
     const addr = active.address;
     const rowKey = messageViewKey(addr, this.entryOf(addr)?.sessionId, msg.id);
     const label = active.program?.name || "Assistant";
     const blocks = msg.blocks ?? [];
-    const copyText = assistantCopyText(msg);
-    const worked = this.turnDurations?.get(msg.id) ?? null;
+    const source = msg.part?.source ?? msg;
+    const last = !msg.part || msg.part.last;
+    const canCopy = last && source.blocks?.some((b) => (b.kind === "markdown" && b.text) || b.kind === "questions");
+    const entry = this.entryOf(addr);
+    const latest = entry?.messages.at(-1) === source;
+    const prompt = latest && !pendingBlockedRequest(active, entry) ? entry?.termParsed?.meta : null;
+    if (blocks.length === 1 && blocks[0]?.kind === "questions" && liveQuestion(blocks[0], prompt)) return div();
+    const worked = last ? this.turnDurations?.get(source.id) : null;
+    const renderBlock = (block: (typeof blocks)[number], bIdx: number) => {
+      const key = rowKey + "-b" + bIdx;
+      if (block.kind === "questions") {
+        if (liveQuestion(block, prompt)) return div();
+        return div()
+          .w_full()
+          .pl(this.narrowPane ? 0 : 30)
+          .child(this.renderQuestions(t, active, key, block, latest));
+      }
+      if (block.kind === "plan" || block.kind === "proposal") {
+        return div()
+          .w_full()
+          .pl(this.narrowPane ? 0 : 30)
+          .child(block.kind === "plan" ? this.renderPlanSteps(t, key, block.steps) : this.renderProposal(t, addr, key, block.text));
+      }
+      if (block.kind === "activities") {
+        return div()
+          .id(`blk-${addr}-${msg.id}-b${bIdx}`)
+          .w_full()
+          .pl(this.narrowPane ? 0 : 30)
+          .child(this.renderActivityGroup(t, addr, source.id, (msg.part?.block ?? 0) + bIdx, block, key, msg.id));
+      }
+      const md = cachedAssistantMarkdown(block);
+      if (!md.trim()) return div();
+      return div()
+        .id(`blk-${addr}-${msg.id}-b${bIdx}`)
+        .w_full()
+        .pl(this.narrowPane ? 0 : 30)
+        .text_size(TEXT.read)
+        .line_height("22px")
+        .text_color(t.foreground)
+        .child(this.renderSelectableMarkdown(t, addr, key, md));
+    };
+    const conv = this.conversation(addr);
+    const content: ReturnType<typeof div>[] = [];
+    const segment: ReturnType<typeof div>[] = [];
+    let prefix = !msg.part || msg.part.first ? 32 : 0;
+    for (const [index, block] of blocks.entries()) {
+      const reader =
+        block.kind === "activities" && block.overview ? this.activityReader(conv, source.id, (msg.part?.block ?? 0) + index, block) : null;
+      if (reader) {
+        if (segment.length) {
+          content.push(
+            v_flex()
+              .id(rowKey + "-before-" + index)
+              .w_full()
+              .gap(10)
+              .children(segment.splice(0))
+              .on_size_change((size, cx) => {
+                const height = size.height / this.zoom;
+                if (reader.preceding !== height) {
+                  reader.preceding = height;
+                  cx.notify();
+                }
+              }),
+          );
+          prefix += reader.preceding + 10;
+        }
+        reader.prefix = prefix;
+      }
+      segment.push(renderBlock(block, index));
+    }
+    content.push(...segment);
 
     return h_flex()
       .id(`row-${addr}-${msg.id}`)
       .w_full()
       .justify_center()
-      .px(24)
-      .on_size_change((sz, cx) => this.handleRowSizeChange(msg.id, sz, cx))
+      .px(this.gutter)
+      .on_size_change((sz, cx) => this.measureMessage(msg.id, sz, cx))
       .child(
         v_flex()
           .w_full()
           .max_w(760)
           .gap(10)
-          .child(
-            h_flex()
-              .items_center()
-              .gap(8)
-              .child(
-                h_flex()
-                  .size(22)
-                  .flex_none()
-                  .items_center()
-                  .justify_center()
-                  .rounded_full()
-                  .bg(t.surface)
-                  .border_1()
-                  .border_color(t.border)
-                  .child(programIcon(active.program, 13, t.foreground)),
-              )
-              .child(div().text_size(TEXT.ui).font_semibold().text_color(t.muted).child(label))
-              .when(Boolean(msg.model), (el) => el.child(div().text_size(TEXT.meta).text_color(t.dim).child(`· ${msg.model}`))),
-          )
-          .children(
-            blocks.map((block, bIdx) => {
-              const key = rowKey + "-b" + bIdx;
-              if (block.kind === "questions") {
-                const entry = this.entryOf(addr);
-                const latest = entry?.messages.at(-1) === msg;
-                if (latest && liveQuestion(block, entry?.termParsed?.meta)) return div();
-                return div()
-                  .w_full()
-                  .pl(30)
-                  .child(this.renderQuestions(t, active, key, block, latest));
-              }
-              if (block.kind === "plan" || block.kind === "proposal") {
-                return div()
-                  .w_full()
-                  .pl(30)
-                  .child(block.kind === "plan" ? this.renderPlanSteps(t, key, block.steps) : this.renderProposal(t, addr, key, block.text));
-              }
-              if (block.kind === "activities") {
-                return div()
-                  .id(`blk-${addr}-${msg.id}-b${bIdx}`)
-                  .w_full()
-                  .pl(30)
-                  .child(this.renderActivityGroup(t, addr, msg.id, bIdx, block.items ?? [], key));
-              }
-              const md = block.text ?? "";
-              if (!md.trim()) return div();
-              return div()
-                .id(`blk-${addr}-${msg.id}-b${bIdx}`)
-                .w_full()
-                .pl(30)
-                .text_size(TEXT.read)
-                .line_height("22px")
-                .text_color(t.foreground)
-                .child(this.renderSelectableMarkdown(t, addr, key, md));
-            }),
-          )
-          .when(Boolean(worked || copyText), (col) =>
+          .when(!msg.part || msg.part.first, (col) =>
             col.child(
               h_flex()
-                .pl(30)
+                .items_center()
+                .gap(8)
+                .child(
+                  h_flex()
+                    .size(22)
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(programIcon(active.program, 13, t.foreground)),
+                )
+                .child(div().text_size(TEXT.ui).font_semibold().text_color(t.muted).child(label))
+                .when(Boolean(msg.model), (el) => el.child(div().text_size(TEXT.meta).text_color(t.dim).child(`· ${msg.model}`))),
+            ),
+          )
+          .children(content)
+          .when(Boolean(worked || canCopy), (col) =>
+            col.child(
+              h_flex()
+                .pl(this.narrowPane ? 0 : 30)
                 .h(22)
                 .gap(8)
                 .items_center()
@@ -2741,10 +3028,10 @@ export default class AgentChat extends View {
                     div()
                       .text_size(TEXT.meta)
                       .text_color(t.dim)
-                      .child("Worked for " + worked),
+                      .child((this.narrowPane ? "" : "Worked for ") + worked),
                   ),
                 )
-                .when(Boolean(copyText), (row) => row.child(this.renderCopy(t, addr, msg, copyText))),
+                .when(Boolean(canCopy), (row) => row.child(this.renderCopy(t, addr, source, () => assistantCopyText(source)))),
             ),
           ),
       );
@@ -3254,12 +3541,21 @@ export default class AgentChat extends View {
   }
 
   renderEmptyState(t: Theme, active: Target, entry: Entry | null) {
-    const reading = entry?.pendingHistory || (!entry?.sessionId && this.conversation(active.address)?.lane.running);
+    const conv = this.conversation(active.address);
+    const ambiguous = conv?.lookup?.ambiguous;
+    const pi = conv?.agentKey === "pi";
+    const missing = conv?.lookup?.noSession && (ambiguous || entry?.pendingHistory || conv.lastResolvedSession || conv.lookup.piResumed);
+    const unsaved = pi && missing && !ambiguous && launchSessionOptions("pi", active.foregroundArgv).piNoSession;
+    const reading =
+      conv?.sessionCheck ||
+      conv?.session?.restored ||
+      (!conv?.lookup && !entry?.sessionId && (entry?.pendingHistory || conv?.lane.running));
     const name = active.program?.name || "the agent";
     return v_flex()
       .id("chat-empty")
       .w_full()
-      .pt(64)
+      .px(this.gutter)
+      .pt(this.compactHeader ? 32 : 64)
       .gap(10)
       .items_center()
       .child(
@@ -3273,157 +3569,121 @@ export default class AgentChat extends View {
       )
       .child(
         div()
+          .w_full()
+          .text_center()
           .text_size(TEXT.title)
           .font_semibold()
           .text_color(t.foreground)
-          .child(reading ? "Reading the conversation…" : "Start a conversation with " + name),
+          .child(
+            entry?.sessionError
+              ? "Could not read the conversation"
+              : unsaved
+                ? "Pi is running without saved history"
+                : ambiguous && !pi
+                  ? "Multiple conversations match"
+                  : missing
+                    ? "Could not match the conversation"
+                    : reading
+                      ? "Reading the conversation…"
+                      : "Start a conversation with " + name,
+          ),
       )
-      .when(!reading, (col) =>
-        col.child(div().text_size(TEXT.ui).text_color(t.dim).child("Ctrl+Enter sends · / opens commands · drop files to reference them")),
-      );
-  }
-
-  /** What the working rows show; equal keys draw the same rows. */
-  workKey(active: Target | null) {
-    const entry = active ? this.entryOf(active.address) : null;
-    const meta = entry?.termParsed?.meta;
-    return JSON.stringify([
-      active?.address ?? null,
-      active?.status ?? null,
-      meta?.activity ?? null,
-      meta?.outputPreview ?? null,
-      this.openTerminalOutput === active?.address,
-      Boolean(entry?.termParsed?.messages?.length),
-      pendingBlockedRequest(active, entry),
-    ]);
-  }
-
-  /**
-   * The working line and the recent terminal output, as their own view: they change many
-   * times a second while an agent works, and redrawing them must not redraw the conversation.
-   */
-  drawWorkingRows() {
-    const t = chatTheme(theme());
-    const { active } = this.resolveActiveTarget();
-    this.liveDrawn.work = this.workKey(active);
-    if (!active || active.status !== "working") return div();
-    const entry = this.entryOf(active.address);
-    const termMeta = pendingBlockedRequest(active, entry) ? null : entry?.termParsed?.meta;
-    const preview = termMeta && entry?.termParsed?.messages?.length ? recentOutput(termMeta.outputPreview ?? "") : null;
-    const open = this.openTerminalOutput === active.address;
-    return v_flex()
-      .w_full()
-      .gap(18)
-      .when(Boolean(preview), (el) =>
-        el.child(
-          h_flex()
-            .w_full()
-            .justify_center()
-            .px(24)
+      .when(Boolean(ambiguous), (col) =>
+        col.child(
+          div()
+            .max_w(380)
+            .text_center()
+            .px(12)
+            .text_size(TEXT.ui)
+            .text_color(t.muted)
             .child(
-              v_flex()
-                .w_full()
-                .max_w(760)
-                .rounded(RADIUS.card)
-                .border_1()
-                .border_color(t.border)
-                .child(
-                  h_flex()
-                    .w_full()
-                    .min_w(0)
-                    .items_center()
-                    .gap(8)
-                    .px(12)
-                    .py(6)
-                    .child(
-                      actionButton(t, "chat-live-output", `${open ? "Collapse" : "Expand"} recent terminal output`)
-                        .flex_1()
-                        .min_w(0)
-                        .items_center()
-                        .gap(6)
-                        .text_size(TEXT.ui)
-                        .text_color(t.muted)
-                        .cursor_pointer()
-                        .on_click((_e, cx) => {
-                          this.openTerminalOutput = open ? null : active.address;
-                          cx.notify();
-                        })
-                        .child(icon(open ? "chevron-down" : "chevron-right", 11, t.muted))
-                        .child("Recent terminal output"),
-                    )
-                    .child(
-                      actionButton(t, "output-open-terminal", "Open terminal")
-                        .text_size(TEXT.meta)
-                        .text_color(t.accent)
-                        .cursor_pointer()
-                        .on_click(() => this.openUnderlyingTerminal(active))
-                        .child("Open terminal"),
-                    ),
-                )
-                .when(open, (el) =>
-                  el.child(
-                    div()
-                      .px(12)
-                      .pb(8)
-                      .max_h(200)
-                      .overflow_y_scrollbar()
-                      .font_family("monospace")
-                      .text_size(TEXT.ui)
-                      .line_height("17px")
-                      .text_color(t.foreground)
-                      .child(preview ?? ""),
-                  ),
-                ),
+              pi
+                ? "Run /session in Terminal, then return to Chat to match the conversation ID."
+                : "In Terminal, scroll to a question unique to this conversation, then return to Chat.",
             ),
         ),
       )
+      .when(Boolean(missing), (col) =>
+        col.child(
+          (this.narrowPane ? v_flex() : h_flex())
+            .gap(8)
+            .when(!unsaved, (row) => row.child(chatButton(t, "retry-history", "Retry", false, (_e, cx) => this.refresh(cx, true))))
+            .child(
+              chatButton(t, "inspect-history", this.narrowPane ? "Terminal" : "Open Terminal", false, () =>
+                this.openUnderlyingTerminal(active),
+              ).when(this.narrowPane, (el) => el.px(4)),
+            ),
+        ),
+      )
+      .when(!reading && !missing, (col) =>
+        col.child(
+          div()
+            .w_full()
+            .text_center()
+            .text_size(TEXT.ui)
+            .text_color(t.dim)
+            .child(`${sendShortcut()} sends · / opens commands${this.compactHeader ? "" : " · Drop files"}`),
+        ),
+      );
+  }
+
+  outputKey(active: Target | null) {
+    if (!active || this.openTerminalOutput !== active.address) return null;
+    const meta = this.entryOf(active.address)?.termParsed?.meta;
+    return JSON.stringify([active.address, active.processId, active.turn, meta?.outputPreview]);
+  }
+
+  drawLiveOutput() {
+    const active = this.active();
+    this.liveDrawn.output = this.outputKey(active);
+    if (!active || !this.liveDrawn.output) return div();
+    const t = chatTheme(theme());
+    const preview = recentOutput(this.entryOf(active.address)?.termParsed?.meta?.outputPreview ?? "");
+    const key = JSON.stringify([active.address, active.processId, active.turn]);
+    this.outputSnapshot = preview ? followOutput(this.outputScroll, this.outputSnapshot, key, preview) : null;
+    return v_flex()
+      .id("terminal-output-" + key)
+      .w_full()
+      .px(12)
+      .py(6)
+      .max_h(200)
+      .overflow_y_scroll()
+      .track_scroll(this.outputScroll)
+      .on_scroll_wheel((_e, cx) => {
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .font_family("monospace")
+      .text_size(TEXT.ui)
+      .line_height("17px")
+      .text_color(t.foreground)
       .child(
-        h_flex()
+        div()
           .w_full()
-          .justify_center()
-          .px(24)
-          .child(
-            h_flex()
-              .w_full()
-              .max_w(760)
-              .pl(30)
-              .gap(8)
-              .items_center()
-              .child(
-                div()
-                  .w(14)
-                  .flex_none()
-                  .text_size(TEXT.body)
-                  .text_color(t.working)
-                  .frames(SPIN, 90)
-                  .child(SPIN[0] ?? ""),
-              )
-              .child(
-                div()
-                  .min_w(0)
-                  .truncate()
-                  .text_size(TEXT.body)
-                  .text_color(t.muted)
-                  .child(termMeta?.activity || "Working…"),
-              ),
-          ),
+          .flex_none()
+          .child(this.outputSnapshot?.text ?? "No recent terminal output"),
       );
   }
 
   /** A redraw of the chat can change what the live parts show; they redraw only when notified. */
   syncLiveParts(active: Target | null, cx: Context) {
-    if (this.liveSyncScheduled || (this.pillKey(active) === this.liveDrawn.pill && this.workKey(active) === this.liveDrawn.work)) return;
+    if (this.liveSyncScheduled || (this.pillKey(active) === this.liveDrawn.pill && this.outputKey(active) === this.liveDrawn.output))
+      return;
     this.liveSyncScheduled = true;
     cx.timer.after(0, (cx) => {
       this.liveSyncScheduled = false;
-      const { active } = this.resolveActiveTarget();
+      const active = this.active();
       if (this.pillKey(active) !== this.liveDrawn.pill) cx.notify(this.livePill);
-      if (this.workKey(active) !== this.liveDrawn.work) cx.notify(this.liveWork);
+      if (this.outputKey(active) !== this.liveDrawn.output) cx.notify(this.liveOutput);
     });
   }
 
   renderMessages(t: Theme, active: Target, entry: Entry | null) {
-    const messages = entry?.messages ?? [];
+    this.activityScroll = null;
+    const conv = this.conversation(active.address);
+    const readers = conv && this.prepareActivityReaders(conv);
+    const turns = entry?.messages ?? [];
+    const messages = transcriptRows(turns);
     const checkingRequest = pendingBlockedRequest(active, entry);
     const termMeta = checkingRequest ? null : entry?.termParsed?.meta;
     const approvalLines = termMeta?.approvalLines ?? [];
@@ -3432,11 +3692,11 @@ export default class AgentChat extends View {
     const rows = [];
 
     if (entry?.hasEarlier) {
-      const loading = Boolean(this.conversation(active.address)?.loadingOlder);
+      const loading = Boolean(conv?.loadingOlder || (conv?.session?.restored && !entry.sessionError));
       rows.push(
         h_flex()
           .id("history-previous-page")
-          .h(28)
+          .h(HEIGHT.row)
           .justify_center()
           .items_center()
           .child(
@@ -3458,26 +3718,40 @@ export default class AgentChat extends View {
       );
     }
 
-    this.turnDurations = turnDurations(messages, active.status === "working");
+    const working = active.status === "working" || Boolean(termMeta?.claudeInterrupt);
+    this.turnDurations = turnDurations(turns, working || (active.status === "blocked" && !picker));
+    this.rowWindow = transcriptWindow(messages, this.rowHeights, {
+      zoom: this.zoom,
+      layoutRevision: this.layoutRevision,
+      width: Math.min(760, this.bodyWidth / this.zoom - 2 * this.gutter) - 30,
+      height: (this.viewportHeight || this.bodyHeight) / this.zoom || 800,
+      offset: this.scroll.offset().y,
+      earlier: Boolean(entry?.hasEarlier),
+      follow: this.stickToBottom,
+      anchor: this.restorePosition && this.restorePosition.sessionId === entry?.sessionId ? this.restorePosition : null,
+    });
     for (const msg of messages) {
-      if (msg.role === "user") {
-        rows.push(this.renderUserBubble(t, active.address, msg));
+      const reserved = this.rowWindow?.hidden.get(msg.id);
+      if (reserved != null) {
+        rows.push(
+          div()
+            .id(`space-${active.address}-${msg.id}`)
+            .flex_none()
+            .w_full()
+            .h(reserved)
+            .on_size_change((size, cx) => this.handleRowSizeChange(msg.id, size, cx)),
+        );
       } else {
-        rows.push(this.renderAssistantTurn(t, active, msg));
+        const row = msg.role === "user" ? this.renderUserBubble(t, active.address, msg) : this.renderAssistantTurn(t, active, msg);
+        const min = this.rowWindow?.visible.get(msg.id);
+        rows.push(min === undefined ? row : v_flex().flex_none().w_full().min_h(min).child(row.flex_none()));
       }
     }
-    if (!messages.length && entry && active.status !== "working" && !picker && !approvalLines.length) {
+    readers?.forEach((reader) => {
+      if (!reader.mounted) reader.release();
+    });
+    if (!messages.length && entry && !working && active.status !== "blocked" && !picker && !approvalLines.length) {
       rows.push(this.renderEmptyState(t, active, entry));
-    }
-
-    if (active.status === "working" && !picker && !approvalLines.length) {
-      rows.push(
-        h_flex()
-          .id(`working-${active.address}`)
-          .w_full()
-          .on_size_change((sz, cx) => this.handleRowSizeChange(`${active.address}:working`, sz, cx))
-          .child(this.liveWork),
-      );
     }
 
     if (approvalLines.length > 0 || (active.status === "blocked" && !picker)) {
@@ -3487,9 +3761,8 @@ export default class AgentChat extends View {
     rows.push(div().id(`chat-bottom-sentinel-${active.address}`).h(12).w_full());
     this.lastRowCount = rows.length;
 
-    this.zoom = Number(settings().zoom) || 1;
     const scroll = this.scroll;
-    if (this.restorePosition && entry && !this.conversation(active.address)?.loadingOlder) {
+    if (this.restorePosition && entry && !conv?.loadingOlder && (!conv?.session?.restored || entry.sessionError)) {
       const anchor = this.restorePosition;
       this.restorePosition = null;
       const index = anchor.sessionId === entry.sessionId ? messages.findIndex((m) => m.id === anchor.messageId) : -1;
@@ -3527,12 +3800,18 @@ export default class AgentChat extends View {
       .min_h(0)
       .w_full()
       .pt(20)
-      .gap(18)
+      .gap(MESSAGE_GAP)
       .overflow_y_scrollbar()
       .track_scroll(scroll)
       .on_size_change((sz, cx) => this.handleViewportSizeChange(sz, cx))
       .on_scroll_wheel((e, cx) => this.handleScrollWheel(e, cx))
       .children(rows);
+  }
+
+  measure(part: "headerHeight" | "inputHeight" | "bodyHeight", size: Size, cx: Context) {
+    if (Math.abs(this[part] - size.height) < 0.5) return;
+    this[part] = size.height;
+    cx.notify();
   }
 
   renderComposer(t: Theme, active: Target, entry: Entry | null, cx: Context) {
@@ -3807,6 +4086,18 @@ export default class AgentChat extends View {
       );
   }
 
+  get compactHeader() {
+    return this.bodyWidth / this.zoom < 550;
+  }
+
+  get narrowPane() {
+    return this.bodyWidth > 0 && this.bodyWidth / this.zoom < 240;
+  }
+
+  get gutter() {
+    return this.narrowPane ? 8 : 24;
+  }
+
   render(cx: Context) {
     const t = chatTheme(theme());
     if (this.drawer) return this.drawer.render(t);
@@ -3880,6 +4171,7 @@ export default class AgentChat extends View {
       this.syncControlFocus(active, this.isChatShown(), cx);
       const dismissKey = promptDismissKey(prompt, active?.status);
       const dismissRequest = dismissKey ? this.actionSnapshot(active, prompt) : null;
+      this.zoom = Number(settings().zoom) || 1;
       this.syncLiveParts(active, cx);
 
       return v_flex()
@@ -3892,6 +4184,7 @@ export default class AgentChat extends View {
         .track_focus(this.handle)
         .on_size_change((size, cx) => {
           const before = this.bodyWidth ?? 800;
+          this.measure("bodyHeight", size, cx);
           this.bodyWidth = size.width;
           if (before < 550 !== size.width < 550) cx.notify();
         })

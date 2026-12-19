@@ -22,10 +22,17 @@ const ui = `
         if (typeof child === "string") globalThis.visibleText?.push(child);
         return element;
       };
+      if (name === "h") return height => { target.height = height; return element; };
+      if (name === "max_h") return height => { target.maxHeight = height; return element; };
+      if (name === "overflow_y_scroll") return () => { target.scrollable = true; return element; };
+      if (name === "key_context") return context => { target.context = context; return element; };
+      if (name === "on_action") return (action, handler) => { (target.actions ??= {})[action] = handler; return element; };
       if (name === "accessibility_label") return label => { target.label = label; return element; };
       if (name === "tab_stop") return value => { target.tabStop = value; return element; };
       if (name === "disabled") return value => { target.disabled = value; return element; };
       if (name === "on_click") return callback => { target.click = callback; return element; };
+      if (name === "on_selection_change") return callback => { target.select = callback; return element; };
+      if (name === "on_size_change") return callback => { target.resize = callback; return element; };
       if (name === "on_drop") return callback => { globalThis.fileDrop = callback; return element; };
       if (name === "on_key_down") return callback => { target.keyDown = callback; return element; };
       if (name === "tooltip") return value => { target.hint = value; return element; };
@@ -33,8 +40,8 @@ const ui = `
     }});
     return element;
   }
-  export const svg = div, image = div, v_flex = div, h_flex = div, Textarea = {new: div}, Input = {new: div}, TextView = div;
-  export const InputState = {new: div}, ScrollHandle = {new: div}, TextareaState = {new: div};
+  export const svg = div, image = div, v_flex = div, h_flex = div, Textarea = {new: div}, Input = {new: div}, TextView = { markdown: id => div().id(id) };
+  export const InputState = {new: () => globalThis.pageField ?? div()}, ScrollHandle = {new: div}, TextareaState = {new: div};
 `;
 const host = `
   export const checking = () => true, props = () => globalThis.testPlacement ?? {}, terminals = () => [];
@@ -44,8 +51,15 @@ const host = `
 `;
 
 type Button = {
+  height: number;
+  maxHeight: number;
+  scrollable: boolean;
+  context: string;
+  actions: Record<string, (event: object, cx: object) => void>;
   tabStop: boolean;
   click: (e: object, cx: object) => void;
+  select: (selection: { text: string } | null, cx: object) => void;
+  resize: (size: { width: number; height: number }, cx: object) => void;
   keyDown: (e: object, cx: object) => void;
   disabled: boolean;
   hint: string;
@@ -60,8 +74,191 @@ declare global {
   var closedChat: string[];
   var fileDrop: (e: object, cx: object) => void;
   var outputTestExec: (bin: string, args: string[], options: { on: string }) => Promise<unknown>;
+  var pageField: object;
 }
 const Chat = await loadNativeView(ui + host);
+
+await test("a user bubble remeasures at each width without losing a live text selection", (t) => {
+  globalThis.drawn = new Map();
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+  });
+  const view = new Chat();
+  Object.assign(view, {
+    currentAddress: "t1",
+    resolveActiveTarget: () => ({ active: { address: "t1" } }),
+    draftContextOwner: () => () => true,
+  });
+  const cx = { notify() {}, timer: { after: (_ms: number, cb: (context: object) => void) => cb(cx) } };
+  const bubble = (width: number) => {
+    view.bodyWidth = width;
+    view.handleRowSizeChange("1", { width, height: width < 500 ? 66 : 45 }, cx);
+    drawn.clear();
+    view.renderUserBubble({}, "t1", { id: "1", role: "user", text: "日本語のテスト ☕" });
+    return required([...drawn.keys()].find((key) => key.startsWith("tv-")));
+  };
+  const wide = bubble(619);
+  const narrow = bubble(379);
+  assert.notEqual(narrow, wide);
+  const selected = bubble(619);
+  required(drawn.get(selected)).select({ text: "日本語" }, cx);
+  assert.equal(bubble(379), selected);
+  assert.equal(bubble(619), selected);
+  assert.ok([...drawn.keys()].some((key) => key.startsWith("quote-")));
+  required(drawn.get(selected)).select(null, cx);
+  const updated = bubble(619);
+  assert.notEqual(updated, selected);
+  assert.equal(bubble(619), updated);
+  bubble(379);
+  assert.ok(![...drawn.keys()].some((key) => key.startsWith("quote-")));
+});
+
+await test("48 steps form one uninterrupted list and stale reads cannot populate another session", async (t) => {
+  const source = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
+  globalThis.drawn = new Map();
+  globalThis.visibleText = [];
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "outputTestExec");
+    Reflect.deleteProperty(globalThis, "drawn");
+    Reflect.deleteProperty(globalThis, "visibleText");
+  });
+  const view = new Chat();
+  const active = { address: "steps-test/t1", processId: 7 };
+  const overview = { length: 48, counts: { read: 48 }, ref: "first", failed: 0, rejected: 0 };
+  const group = { kind: "activities", items: [], overview };
+  const entry = {
+    sessionId: "s",
+    processId: 7,
+    sessionLookup: { agent: "pi" },
+    messages: [{ id: "a", role: "assistant", blocks: [group] }],
+  };
+  const conv = setEntry(view, active.address, entry);
+  view.currentAddress = active.address;
+  view.resolveActiveTarget = () => ({ active });
+  const rows: Promise<void>[] = [];
+  const cx = { notify() {}, spawn: (fn: Task) => rows.push(fn(cx)) };
+  let data = Promise.withResolvers<object>();
+  let started = Promise.withResolvers<object>();
+  globalThis.outputTestExec = async (_bin, args, options) => {
+    assert.equal(options.on, "steps-test");
+    if (args.some((arg) => arg.includes("sys.version_info"))) return { code: 0, stdout: "3.15" };
+    if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ source, digest: "step-digest" }) };
+    assert.ok(args.includes("run"));
+    started.resolve(JSON.parse(required(args.at(-1))).activityPage);
+    return { code: 0, stdout: JSON.stringify({ ok: true, sessionId: "s", activityPage: await data.promise }) };
+  };
+  const draw = () => {
+    drawn.clear();
+    visibleText.length = 0;
+    view.renderActivityGroup({}, active.address, "a", 0, group, "steps", "a");
+  };
+  const toggle = () => required(drawn.get("act-toggle-steps-test/t1-a-b0")).click({}, cx);
+  const items = Array.from({ length: 48 }, (_, index) => ({ kind: "tool", title: "step " + (index + 1), detail: "saved" }));
+  const result = { ref: "first", length: 48, size: 64, offset: 0, items };
+  const begin = async () => {
+    draw();
+    data = Promise.withResolvers<object>();
+    started = Promise.withResolvers<object>();
+    toggle();
+    await Promise.race([
+      started.promise,
+      required(rows.at(-1)).then(() => {
+        throw new Error("Step read did not reach the helper");
+      }),
+    ]);
+    assert.deepEqual(await started.promise, { sessionId: "s", messageId: "a", block: 0, ref: "first", offset: 0 });
+    draw();
+  };
+  await begin();
+  assert.ok(visibleText.includes("Reading steps…"));
+  data.resolve(result);
+  await rows.pop();
+  draw();
+  assert.deepEqual(
+    visibleText.filter((s) => s.startsWith("step ")),
+    items.map((i) => i.title),
+  );
+  assert.ok(drawn.has("activity-steps:i47"));
+  assert.ok(!visibleText.some((s) => /Next|Previous|of 48/u.test(s)));
+  Object.assign(view, { scroll: { offset: () => ({ y: 0 }) } });
+  const second = { ...group, overview: { ...overview, ref: "second" } };
+  required(entry.messages[0]).blocks.push(second);
+  const drawSecond = () => view.renderActivityGroup({}, active.address, "a", 1, second, "later", "a");
+  const toggleSecond = () => required(drawn.get("act-toggle-steps-test/t1-a-b1")).click({}, cx);
+  drawSecond();
+  started = Promise.withResolvers<object>();
+  data = Promise.withResolvers<object>();
+  toggleSecond();
+  data.resolve({ ...result, ref: "second" });
+  await rows.pop();
+  assert.deepEqual(await started.promise, { sessionId: "s", messageId: "a", block: 1, ref: "second", offset: 0 });
+  draw();
+  drawSecond();
+  assert.ok(drawn.has("activity-steps:i47"));
+  assert.ok(drawn.has("activity-later:i47"));
+  toggleSecond();
+  draw();
+  drawSecond();
+  assert.ok(drawn.has("activity-steps:i47"));
+  assert.ok(!drawn.has("activity-later:i47"));
+  toggle();
+  const refresh = (block: object) => {
+    setEntry(view, active.address, { ...entry, messages: [{ id: "a", role: "assistant", blocks: [block] }] });
+    view.prepareActivityReaders(conv);
+    drawn.clear();
+    visibleText.length = 0;
+    view.renderActivityGroup({}, active.address, "a", 0, block, "steps", "a");
+  };
+  const inline = { kind: "activities", items: items.slice(0, 31) };
+  refresh(inline);
+  toggle();
+  refresh(inline);
+  assert.ok(drawn.has("activity-steps:i30"));
+  refresh(group);
+  assert.ok(visibleText.includes("Reading steps…"));
+  data = Promise.withResolvers<object>();
+  started = Promise.withResolvers<object>();
+  required(drawn.get("steps-steps-0-pending-first")).resize({ width: 660, height: 1056 }, cx);
+  assert.deepEqual(await started.promise, { sessionId: "s", messageId: "a", block: 0, ref: "first", offset: 0 });
+  refresh(second);
+  data.resolve(result);
+  await rows.pop();
+  refresh(second);
+  assert.ok(!visibleText.includes("step 1"));
+  assert.ok(!visibleText.includes("Retry"));
+  data = Promise.withResolvers<object>();
+  required(drawn.get("steps-steps-0-pending-second")).resize({ width: 660, height: 1056 }, cx);
+  data.resolve({ ...result, ref: "second" });
+  await rows.pop();
+  refresh(second);
+  assert.ok(drawn.has("activity-steps:i47"));
+  refresh(inline);
+  assert.ok(drawn.has("activity-steps:i30"));
+  toggle();
+  setEntry(view, active.address, entry);
+  await begin();
+  toggle();
+  data.resolve(result);
+  await rows.pop();
+  draw();
+  assert.ok(!visibleText.includes("step 1"));
+  await begin();
+  setEntry(view, active.address, { ...entry, sessionId: "s2" });
+  data.resolve(result);
+  await rows.pop();
+  draw();
+  assert.ok(!visibleText.includes("step 1"));
+  setEntry(view, active.address, entry);
+  conv.epoch++;
+  draw();
+  assert.ok(!visibleText.includes("Reading steps…"));
+  await begin();
+  data.resolve({ ...result, ref: "changed" });
+  await rows.pop();
+  draw();
+  assert.ok(!visibleText.includes("step 1"));
+  assert.ok(visibleText.includes("Retry"));
+});
 
 await test("an async question only appends to the current conversation draft while the original question is still present", () => {
   const view = new Chat();
@@ -109,7 +306,17 @@ await test("saved output paging keeps its focused controls and copies only the v
   const source = await readFile(new URL("../mods/agent-chat/agents/session_extractor.py", import.meta.url), "utf8");
   globalThis.drawn = new Map();
   globalThis.testNativeButtons = new Set();
+  let input = "";
+  const events = new Map<string, Button["click"]>();
+  globalThis.pageField = {
+    value: () => input,
+    set_value: (text: string) => {
+      input = text;
+    },
+    on: (event: string, callback: Button["click"]) => events.set(event, callback),
+  };
   t.after(() => {
+    Reflect.deleteProperty(globalThis, "pageField");
     Reflect.deleteProperty(globalThis, "outputTestExec");
     Reflect.deleteProperty(globalThis, "drawn");
     Reflect.deleteProperty(globalThis, "testNativeButtons");
@@ -129,7 +336,7 @@ await test("saved output paging keeps its focused controls and copies only the v
   const view = new Chat();
   const rows: Promise<void>[] = [];
   const active = { address: "output-test/t1", processId: 7 };
-  const result = { text: "first…last", ref: "sample", length: 5000 };
+  const result = { text: "first…last", ref: "sample", length: 15000 };
   const entry = {
     sessionId: "s",
     processId: 7,
@@ -157,7 +364,8 @@ await test("saved output paging keeps its focused controls and copies only the v
     const started = new Promise<void>((done) => {
       signal = done;
     });
-    click(name);
+    if (name === "jump") required(events.get("submit"))({}, cx);
+    else click(name);
     await Promise.race([
       started,
       required(rows.at(-1)).then(() => {
@@ -167,22 +375,53 @@ await test("saved output paging keeps its focused controls and copies only the v
     return required(requested).offset;
   };
   const finish = async (text: string) => {
-    resolveRun({ ref: "sample", size: 4096, offset: required(requested).offset, length: 5000, text });
+    resolveRun({ ref: "sample", size: 4096, offset: required(requested).offset, length: result.length, text });
     await rows.pop();
     draw();
   };
   draw();
+  view.stickToBottom = true;
   assert.equal(await start("toggle"), 0);
+  assert.equal(view.stickToBottom, false);
   assert.deepEqual(requested, { sessionId: "s", messageId: "m", block: 0, item: 0, ref: "sample", offset: 0 });
+  view.stickToBottom = true;
   await finish("current page");
+  assert.equal(view.stickToBottom, false);
   click("copy");
   assert.equal(copied, "current page");
   assert.equal(await start("next"), 4096);
+  await finish("second page");
+  for (const invalid of ["5", "0", "-1", "1e0", "0x2", "1.0", "NaN", " "]) {
+    input = invalid;
+    required(events.get("submit"))({}, cx);
+    assert.equal(field(view.outputReader, "jumpError"), "Enter a page from 1 to 4.", invalid);
+    assert.equal(rows.length, 0);
+  }
+  input = "4";
+  required(events.get("change"))({}, cx);
+  assert.equal(field(view.outputReader, "jumpError"), undefined);
+  assert.equal(await start("jump"), 12288);
+  assert.equal(input, "");
   await finish("an error on the last page");
   click("copy");
   assert.equal(copied, "an error on the last page");
   assert.equal(required(drawn.get("detail-output-next")).disabled, true);
-  assert.equal(await start("prev"), 0);
+  const original = active.address;
+  const lastPage = view.outputReader;
+  active.address = view.currentAddress = "output-test/t2";
+  setEntry(view, active.address, { ...entry });
+  draw();
+  assert.equal(view.outputReader, null);
+  assert.equal(await start("toggle"), 0);
+  await finish("other terminal");
+  assert.notEqual(view.outputReader, lastPage);
+  active.address = view.currentAddress = original;
+  draw();
+  assert.equal(view.outputReader, lastPage);
+  assert.equal(required(drawn.get("detail-output-next")).disabled, true);
+  input = "1";
+  assert.equal(await start("prev"), 8192);
+  assert.equal(input, "");
   entry.sessionId = "replacement";
   await finish("late result from an old session");
   assert.equal(view.outputReader, null);
