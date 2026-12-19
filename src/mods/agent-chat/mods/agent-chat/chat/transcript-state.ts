@@ -1,4 +1,6 @@
-import type { Range, Lookup } from "../core/types.ts";
+import type { Block, Range, Lookup, Message, Position } from "../core/types.ts";
+import { HEIGHT } from "../../../../../shared/look.ts";
+import { markdownParts, TEXT_PART_SIZE as PART_SIZE } from "../../../../../shared/text-parts.ts";
 // A missing session file and an idle, empty terminal are distinct states.
 // In particular, a PTY may contain only the tail of an ongoing response.
 export function terminalView<T extends { role: string }>(
@@ -24,25 +26,166 @@ export function recentOutput(text: string | null) {
     .trim();
 }
 
-export function visibleMessageAt(messages: { id: string }[], heights: Map<string, number>, offset: number, zoom = 1, inset = 20) {
-  let top = inset;
-  for (const row of messages) {
-    const height = heights.get(row.id);
-    if (height === undefined || !Number.isFinite(height) || top + height / zoom + 18 > offset) return row.id;
-    top += height / zoom + 18;
-  }
-  return messages.at(-1)?.id ?? null;
+export const MESSAGE_GAP = 18;
+
+const SPLIT_SIZE = PART_SIZE * 3;
+export type TranscriptRow = Message & { part?: { source: Message; block: number; first: boolean; last: boolean } };
+const splitCache = new WeakMap<Message, { text: string | undefined; blocks: Block[]; texts: (string | null)[]; rows: TranscriptRow[] }>();
+
+function blockSize(block: Block) {
+  return block.kind === "markdown" || block.kind === "proposal" ? block.text.length : 512;
 }
 
-export function messageTop(messages: { id: string }[], heights: Map<string, number>, id: string | null, zoom: number, inset: number) {
-  let top = inset;
+function lengthOf(message: Message) {
+  if (message.role === "user") return message.text?.length ?? 0;
+  let length = 0;
+  for (const block of message.blocks ?? []) length += blockSize(block);
+  return length;
+}
+
+function splitMessage(source: Message) {
+  const blocks = source.blocks ?? [];
+  const hit = splitCache.get(source);
+  const blockText = (b: Block) => (b.kind === "markdown" ? b.text : null);
+  if (
+    hit &&
+    hit.text === source.text &&
+    hit.blocks.length === blocks.length &&
+    blocks.every((b, i) => hit.blocks[i] === b && hit.texts[i] === blockText(b))
+  )
+    return hit.rows;
+
+  const rows: TranscriptRow[] = [];
+  const add = (block: number, fields: Pick<Message, "text" | "blocks">) => {
+    const first = !rows.length;
+    rows.push({
+      ...source,
+      id: first ? source.id : source.id + ":part:" + rows.length,
+      ...fields,
+      ...(!first && { attachments: 0 }),
+      part: { source, block, first, last: false },
+    });
+  };
+  if (source.role === "user") {
+    for (const text of markdownParts(source.text ?? "")) add(0, { text });
+  } else {
+    let group: Block[] = [];
+    let size = 0;
+    for (const [i, block] of blocks.entries()) {
+      if (block.kind === "markdown" && block.text.length > PART_SIZE) {
+        for (const text of markdownParts(block.text)) add(i, { blocks: [{ kind: "markdown", text }] });
+        group = [];
+        size = 0;
+      } else {
+        if (!group.length || size + blockSize(block) > PART_SIZE) {
+          group = [];
+          size = 0;
+          add(i, { blocks: group });
+        }
+        group.push(block);
+        size += blockSize(block);
+      }
+    }
+  }
+  const last = rows.at(-1)?.part;
+  if (last) last.last = true;
+  splitCache.set(source, { text: source.text, blocks: blocks.slice(), texts: blocks.map(blockText), rows });
+  return rows;
+}
+
+export function transcriptRows(messages: Message[]): TranscriptRow[] {
+  return messages.flatMap((msg) => (lengthOf(msg) > SPLIT_SIZE ? splitMessage(msg) : [msg]));
+}
+
+function firstTop(zoom: number, earlier: boolean) {
+  return Math.round(20 * zoom) + (earlier ? Math.round(HEIGHT.row * zoom) + Math.round(MESSAGE_GAP * zoom) : 0);
+}
+
+type Viewport = {
+  zoom: number;
+  layoutRevision: number;
+  width: number;
+  height: number;
+  offset: number;
+  earlier: boolean;
+  follow: boolean;
+  anchor: Position | null;
+};
+
+// GPUI's lazy list cannot host selection or button handlers. Keep the native scroll area and reserve offscreen rows at their measured height.
+export function transcriptWindow(messages: TranscriptRow[], heights: Map<string, number>, viewport: Viewport) {
+  let total = 0;
+  const lengths = messages.map((message) => {
+    const length = lengthOf(message);
+    total += length;
+    return length;
+  });
+  if (total < 128 * 1024 && !messages.some((msg) => msg.part)) return null;
+  const { zoom, width, height, earlier, follow, anchor } = viewport;
+  const gap = Math.round(MESSAGE_GAP * zoom);
+  const columns = width > 0 ? Math.max(10, Math.floor(width / 10)) : 73;
+  let position = firstTop(zoom, earlier);
+  let offset = viewport.offset;
+  const rows = messages.map((message, i) => {
+    const top = position / zoom;
+    const length = lengths[i] ?? 0;
+    const estimate = (message.role === "user" ? 24 : 76) + 22 * Math.max(1, Math.ceil(length / columns));
+    const size = heights.get(message.id) ?? Math.round(estimate * zoom);
+    position += size + gap;
+    if (anchor?.messageId === message.id) offset = top + offsetWithinMessage(anchor, size / zoom, viewport.layoutRevision);
+    return { id: message.id, top, height: size / zoom, length };
+  });
+  if (follow) offset = Math.max(0, position / zoom - height);
+  const hidden = new Map<string, number>();
+  const visible = new Map<string, number>();
+  let above = -Infinity;
+  let below = Infinity;
+  for (const row of rows) {
+    if (row.length < 2048) continue;
+    const bottom = row.top + row.height;
+    if (row.id === anchor?.messageId || (bottom >= offset - height && row.top <= offset + 2 * height)) {
+      visible.set(row.id, row.height);
+    } else {
+      if (bottom < offset - height) above = bottom;
+      else below = Math.min(below, row.top);
+      hidden.set(row.id, row.height);
+    }
+  }
+  return hidden.size ? { hidden, visible, above, below } : null;
+}
+
+// GPUI rounds each gap and the history button separately, before summing window pixels.
+export function locateMessage(
+  messages: Pick<TranscriptRow, "id" | "part">[],
+  heights: Map<string, number>,
+  target: number | string | null,
+  zoom = 1,
+  earlier = false,
+) {
+  const gap = Math.round(MESSAGE_GAP * zoom);
+  let top = firstTop(zoom, earlier);
+  const y = typeof target === "number" ? Math.round(target * zoom) : null;
   for (const row of messages) {
-    if (row.id === id) return top;
     const height = heights.get(row.id);
-    if (height === undefined || !Number.isFinite(height)) return null;
-    top += height / zoom + 18;
+    const missing = height === undefined || !Number.isFinite(height);
+    if (row.id === target || (y !== null && (missing || top + height + gap > y || row === messages.at(-1))))
+      return { id: row.id, top: top / zoom, ...(row.part && { sourceId: row.part.source.id }) };
+    if (missing) return null;
+    top += height + gap;
   }
   return null;
+}
+
+export function offsetWithinMessage(
+  { within, height, viewport, layoutRevision }: Pick<Position, "within" | "height" | "viewport" | "layoutRevision">,
+  next: number,
+  currentLayout: number,
+) {
+  if (layoutRevision === currentLayout && within <= next) return within;
+  if (!height || within <= Math.min(viewport, height / 2, next / 2)) return within;
+  const end = height - within;
+  if (end < within && end <= viewport) return Math.max(0, next - end);
+  return (within * next) / height;
 }
 
 const lineEnding = /\r\n|[\r\n\u0085\u2028\u2029]/u;

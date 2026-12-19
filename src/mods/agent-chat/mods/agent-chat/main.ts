@@ -79,7 +79,7 @@ import { ConversationSync } from "./core/sync.ts";
 import { TranscriptCache } from "./core/transcript-cache.ts";
 import { conversationProgress } from "./chat/conversation-progress.ts";
 import { createPromptReceipt } from "./chat/prompt-receipts.ts";
-import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-state.ts";
+import { recentOutput, locateMessage, offsetWithinMessage } from "./chat/transcript-state.ts";
 import {
   isInfoPanel,
   pickerPageSteps,
@@ -88,7 +88,7 @@ import {
   resolveActionRequest,
   sendVerifiedAction,
 } from "./screen/terminal-action.ts";
-import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.ts";
+import { hasAnswerField, questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.ts";
 import {
   CHAT_KEY,
   MENTION_KEY,
@@ -111,7 +111,7 @@ import { RADIUS, TEXT } from "../../../../shared/look.ts";
 import {
   cachedUserMarkdown,
   assistantCopyText,
-  hasAnswerField,
+  liveQuestion,
   summarizeActivities,
   messageViewKey,
   planStartsOpen,
@@ -164,6 +164,9 @@ export default class AgentChat extends View {
   cacheDirty = new Set<Conversation>();
   fileIndexes = new Map<string, FileIndex>();
   rowHeights = new Map<string, number>();
+  rowLayout = { width: 0, zoom: 1 };
+  layoutRevision = 0;
+  zoom = 1;
   expandedActivities = new Set<string>();
   expandedDetails = new Set<string>();
   frameSnapshot: Live | null = null;
@@ -575,20 +578,24 @@ export default class AgentChat extends View {
 
   rememberReadingPosition(evenAtEnd = false) {
     const addr = this.currentAddress;
-    if (!addr) return;
+    if (!addr || this.restorePosition) return;
     this.readingPositions.delete(addr);
     const entry = this.entryOf(addr);
     if ((!evenAtEnd && this.stickToBottom) || !entry?.messages?.length || !entry.sessionId) return;
-    const offset = this.scroll.offset().y;
-    const zoom = Number(settings().zoom) || 1;
-    const inset = entry.hasEarlier ? 66 : 20;
-    const messageId = visibleMessageAt(entry.messages, this.rowHeights, offset, zoom, inset);
-    const top = messageTop(entry.messages, this.rowHeights, messageId, zoom, inset);
+    const zoom = this.rowLayout.zoom;
+    // ScrollHandle has already adopted the new zoom when size callbacks
+    // arrive. The row heights still belong to the preceding layout.
+    const offset = (this.scroll.offset().y * this.zoom) / zoom;
+    const row = locateMessage(entry.messages, this.rowHeights, offset, zoom, entry.hasEarlier);
+    if (!row) return;
     this.readingPositions.set(addr, {
       sessionId: entry.sessionId,
-      messageId,
-      within: top == null ? 0 : offset - top,
+      messageId: row.id,
+      ...(row.sourceId && { sourceId: row.sourceId }),
+      within: offset - row.top,
+      height: (this.rowHeights.get(row.id) ?? 0) / zoom,
       viewport: this.scroll.viewport_size().height,
+      layoutRevision: this.layoutRevision,
     });
   }
 
@@ -624,7 +631,19 @@ export default class AgentChat extends View {
 
   handleRowSizeChange(rowKey: string, size: Size, cx: Context) {
     const prevH = this.rowHeights.get(rowKey);
-    if (prevH !== undefined && Math.abs(prevH - size.height) < 0.5) return;
+    const reflow = this.rowLayout.width !== size.width || this.rowLayout.zoom !== this.zoom;
+    if (!reflow && prevH !== undefined && Math.abs(prevH - size.height) < 0.5) return;
+    if (prevH !== undefined && this.currentAddress && !this.stickToBottom && !this.restorePosition) {
+      // GPUI clamps the old offset before reporting sizes. Markdown can report another height on the following frame.
+      const settling = Date.now() < this.scrollLockUntil;
+      if (reflow && (!this.readingPositions.has(this.currentAddress) || (!settling && !this.isNearBottom())))
+        this.rememberReadingPosition();
+      if (reflow || settling) this.restorePosition = this.readingPositions.get(this.currentAddress) ?? null;
+    }
+    if (reflow) {
+      this.rowLayout = { width: size.width, zoom: this.zoom };
+      this.layoutRevision++;
+    }
     this.rowHeights.set(rowKey, size.height);
     const needFollow = this.stickToBottom && this.lastRowCount > 0 && this.currentAddress && Boolean(this.entryOf(this.currentAddress));
     if (!this.restorePosition && !needFollow) return;
@@ -2662,7 +2681,9 @@ export default class AgentChat extends View {
             blocks.map((block, bIdx) => {
               const key = rowKey + "-b" + bIdx;
               if (block.kind === "questions") {
-                const latest = this.entryOf(addr)?.messages.at(-1) === msg;
+                const entry = this.entryOf(addr);
+                const latest = entry?.messages.at(-1) === msg;
+                if (latest && liveQuestion(block, entry?.termParsed?.meta)) return div();
                 return div()
                   .w_full()
                   .pl(30)
@@ -3451,6 +3472,7 @@ export default class AgentChat extends View {
     rows.push(div().id(`chat-bottom-sentinel-${active.address}`).h(12).w_full());
     this.lastRowCount = rows.length;
 
+    this.zoom = Number(settings().zoom) || 1;
     const scroll = this.scroll;
     if (this.restorePosition && entry && !this.conversation(active.address)?.loadingOlder) {
       const anchor = this.restorePosition;
@@ -3460,18 +3482,19 @@ export default class AgentChat extends View {
         this.pendingScrollBottom = false;
         this.stickToBottom = false;
         this.scrollLockUntil = Date.now() + 650;
-        const zoom = Number(settings().zoom) || 1;
-        const top = messageTop(messages, this.rowHeights, anchor.messageId, zoom, entry.hasEarlier ? 66 : 20);
+        const zoom = this.zoom;
+        const top = locateMessage(messages, this.rowHeights, anchor.messageId, zoom, entry.hasEarlier)?.top;
+        const rowHeight = this.rowHeights.get(anchor.messageId);
         const height = this.viewportHeight / zoom || anchor.viewport;
-        if (top != null && height > 0) {
+        if (top != null && rowHeight != null && height > 0) {
           // A viewport-sized absolute child lets GPUI reveal an exact offset
           // inside a message, including after new rows have been prepended.
-          const offset = top + anchor.within;
+          const offset = top + offsetWithinMessage(anchor, rowHeight / zoom, this.layoutRevision);
           rows.push(div().absolute().left(0).top(Math.max(0, offset)).w(1).h(height));
           scroll.scroll_to_item(rows.length - 1);
         } else {
           scroll.scroll_to_item(index + (entry.hasEarlier ? 1 : 0));
-          if (top == null) this.restorePosition = anchor;
+          if (top == null || rowHeight == null) this.restorePosition = anchor;
         }
       } else {
         this.stickToBottom = true;

@@ -56,7 +56,15 @@ export type Receipt = {
   afterOccurrence?: number;
   echoedIn?: string;
 };
-export type Position = { sessionId: string | null; messageId: string | null; within: number; viewport: number };
+export type Position = {
+  sessionId: string;
+  messageId: string;
+  sourceId?: string;
+  within: number;
+  height: number;
+  viewport: number;
+  layoutRevision: number;
+};
 export type Screen = {
   parsed: Parsed;
   status: string | null;
