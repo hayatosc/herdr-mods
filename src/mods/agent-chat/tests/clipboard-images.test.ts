@@ -10,6 +10,7 @@ import {
   sentImages,
   thumbnail,
 } from "../mods/agent-chat/chat/clipboard-images.ts";
+import { ComposerState } from "../mods/agent-chat/chat/composer-state.ts";
 import { required } from "./required.ts";
 
 const first = { name: "pasted-1680516123000-f9as76dfs8k.png", width: 640, height: 400 };
@@ -155,6 +156,34 @@ await test("only exact sent references become previews, leaving original message
   assert.equal(sentImages(full, message).text, message);
   disk.setItem("image.v1." + first.name, "{");
   assert.equal(sentImages(disk, message).text, message);
+});
+
+await test("only old sent files belonging to this view are pruned, keeping drafts and interrupted sends", async (t) => {
+  const now = Number(first.name.slice(7, 20)) + 8 * 86400000;
+  let time = now - 8 * 86400000;
+  t.mock.method(Date, "now", () => time);
+  const disk = memory();
+  const pending = { ...first, name: "pasted-1680516123000-lz2864hjkt0.png" };
+  const fresh = { ...first, name: "pasted-" + now + "-nnnn23456.png" };
+  const stored = [first, second, pending, fresh];
+  const draft = new ComposerState(disk);
+  for (const image of stored) {
+    if (image === fresh) time = now;
+    imagePrompt(disk, "pi", "", [{ image, path: "/remote/" + image.name }]);
+  }
+  draft.saveMessage("t1", { value: "", range: null, images: [second] });
+  draft.hold("t2", { value: "", range: null, images: [pending] });
+  const removed: string[] = [];
+  const fs = {
+    exists: async (file: string) => !removed.includes(file),
+    unlink: async (file: string) => {
+      removed.push(file);
+    },
+  };
+  await pruneImages("/home", disk, fs);
+  assert.deepEqual(removed, [imageFile("/home", first.name), "/home/" + thumbnail(first.name)]);
+  assert.equal(disk.getItem("image.v1." + first.name), null);
+  assert.ok(disk.getItem("image.v1." + second.name));
 });
 
 await test("pruning retries a locked thumbnail and retires metadata when both files have disappeared", async (t) => {
