@@ -1,4 +1,5 @@
 import { required } from "./required.ts";
+import { messageFixture, nextFrame } from "./message-fixture.ts";
 import type { Task, Tick } from "./native-types.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -31,7 +32,20 @@ const Chat = await loadNativeView(`
   export const run = (name, args) => { globalThis.fixture?.runs?.push([name, args]); return null; };
   export const openOverlay = spec => { globalThis.fixture.overlays.push(spec); return "o" + globalThis.fixture.overlays.length; };
   export const closeOverlay = id => globalThis.fixture?.closed?.push(id);
-  export const hc = args => globalThis.fixture.hc(args), exec = async () => ({ code: 1, stdout: "", stderr: "no exec" });
+  ${messageFixture}
+  export const hc = args => args[0]==="server"?serverInfo:globalThis.fixture.hc(args);
+  export const exec = async (bin, args, options) => {
+    const target = globalThis.fixture;
+    let command;
+    const pending = messageResult(bin,args,options?.timeout,recipient => {
+      if (recipient.command === "edit") command = args.at(-1);
+      return target?.beforeSend?.(recipient);
+    });
+    if (!pending) return target?.exec?.(args) ?? { code: 1, stdout: "", stderr: "no exec" };
+    const result = await pending;
+    if (result.code === 0 && command) target.command = command;
+    return result;
+  };
 `);
 type Fixture = {
   overlays: {
@@ -41,6 +55,7 @@ type Fixture = {
   }[];
   closed: string[];
   runs: unknown[];
+  command?: string;
   terminals: object[];
   hc: (args: string[]) => unknown;
   terminalRows?: () => unknown;
@@ -70,7 +85,7 @@ function chat(status = "idle") {
     new: () => ({}),
     timer: { after() {} },
     spawn: (fn: Task) => tasks.push(fn(cx)),
-    sleep: async () => {},
+    sleep: nextFrame,
   };
   const calls: string[][] = [];
   const term = {
@@ -89,6 +104,13 @@ function chat(status = "idle") {
     terminals: [term],
     hc: async (args: string[]) => {
       calls.push(args);
+      if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ ...term, status: term.report }) };
+      if (args[0] === "read") {
+        const name = fixture.command;
+        const menu = name ? "  ❯ " + name + "   Command details\n" : "";
+        return { code: 0, stdout: JSON.stringify({ text: menu + "────────────\n❯ " + (name ?? "") + "\n────────────\n? for shortcuts" }) };
+      }
+      if (args[0] === "keys" && args.at(-1) === "enter") delete fixture.command;
       return { code: 0, stdout: "" };
     },
   };

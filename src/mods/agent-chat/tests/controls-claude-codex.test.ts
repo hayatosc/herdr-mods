@@ -35,6 +35,22 @@ await test("Claude onboarding owns the editor and never mirrors the API key conf
   }
 });
 
+await test("Claude settings distinguishes returning from search from closing the settings panel", () => {
+  const settings = [
+    "▔▔▔▔▔▔",
+    "  Settings  Status   Config   Usage   Stats",
+    "  ⌕ Search settings…",
+    "  ❯ Auto-compact                                on",
+    "",
+  ].join("\n");
+  const search = parse(settings + "  ↓ to navigate · ↑ to switch tabs · esc to go back", "claude");
+  const list = parse(settings + "  ↑/↓ to navigate · space to toggle · / to search · esc to close", "claude");
+  assert.equal(search.picker?.cancelLabel, "Go back");
+  assert.equal(list.picker?.cancelLabel, "Close");
+  assert.equal(promptDismissKey(search, "idle"), "escape");
+  assert.equal(promptDismissKey(list, "idle"), "escape");
+});
+
 await test("current Claude and Codex command panels own input and expire with the native screen", () => {
   const modal = parse(cost, "claude");
   assert.equal(modal.picker?.kind, "command-panel");
@@ -56,6 +72,97 @@ await test("current Claude and Codex command panels own input and expire with th
   const resume =
     "Resume a previous session\nNo sessions yet\nenter resume   esc exit   ^c exit   tab focus sort/filter   ←/→ change option\n^o comfortable view   ^t transcript   ^e expand   ↑/↓ browse";
   assert.equal(parse(resume, "codex").picker?.kind, "command-panel");
+});
+
+await test("Claude model changes retain the cache warning and verify the target model", async () => {
+  const raw = [
+    "▔▔▔▔▔▔▔▔▔",
+    "  Switch model?",
+    "  Your next response will be slower and use more tokens",
+    "",
+    "  This conversation is cached for the current model. Switching to Sonnet",
+    "  5.5 means the full history gets re-read.",
+    "",
+    "  ❯ 1. Yes, switch to Sonnet 5.5",
+    "    2. No, go back",
+    "",
+    "  Enter to confirm · Esc to cancel",
+  ].join("\n");
+  const prompt = parse(raw, "claude");
+  assert.equal(prompt.picker?.kind, "claude-choice");
+  assert.match(prompt.picker?.notice ?? "", /Switching to Sonnet 5.5/);
+  assert.deepEqual(
+    prompt.picker?.options.map((o) => o.text),
+    ["Yes, switch to Sonnet 5.5", "No, go back"],
+  );
+  assert.equal(promptDismissKey(prompt, "idle"), "escape");
+  const request = { address: "t1", app: "claude-code", pid: 20, turn: 5, agentKey: "claude", prompt };
+  const writes: string[][] = [];
+  const core = { foreground: { name: "claude", pid: 20 }, turn: 5, status: { app: "claude-code", state: "idle" } };
+  let live = raw.replaceAll("Sonnet", "Haiku");
+  const controls = {
+    selected: () => true,
+    identify: () => "claude",
+    hc: async (args: string[]) => {
+      if (args[0] === "get") return { code: 0, stdout: JSON.stringify(core) };
+      if (args[0] === "read") return { code: 0, stdout: JSON.stringify({ text: live }) };
+      writes.push(args);
+      return { code: 0, stdout: "" };
+    },
+  };
+  await assert.rejects(sendVerifiedAction(request, { kind: "option", index: 0 }, controls), /changed/);
+  assert.deepEqual(writes, []);
+  live = raw;
+  await sendVerifiedAction(request, { kind: "option", index: 0 }, controls);
+  assert.deepEqual(writes, [["keys", "t1", "enter"]]);
+  assert.equal(parse(raw.replace("Enter to confirm", "Tab to confirm"), "claude").picker?.options.length, 0);
+});
+
+await test("Claude's closing timer keeps Cancel available and only the same live menu accepts a click", async () => {
+  const raw = [
+    "─────────────────",
+    "  Autocompact now defaults to 400k tokens",
+    "  Auto will now compact near 400k tokens instead of 1M.",
+    "",
+    "  ❯ Apply (all models)",
+    "    Apply (Haiku 5.5 only)",
+    "    Keep 1M",
+    "",
+    "  Enter to confirm · Esc to close",
+  ].join("\n");
+  const timed = raw.replace("Enter to confirm", "Closes in 15s · Enter to confirm");
+  const prompt = parse(timed, "claude", "blocked");
+  assert.equal(prompt.approvalKind, "menu");
+  assert.deepEqual(
+    requestControls(prompt.approvalKind, prompt.approvalLines).map((row) => row.label),
+    ["Apply (all models)", "Apply (Haiku 5.5 only)", "Keep 1M", "Confirm selection", "Cancel"],
+  );
+  assert.equal(requestIdentity(prompt), requestIdentity(parse(raw, "claude", "blocked")));
+  const request = { address: "t1", app: "claude-code", pid: 20, turn: 5, agentKey: "claude", prompt };
+  const core = { foreground: { name: "claude", pid: 20 }, turn: 5, status: { app: "claude-code", state: "blocked" } };
+  const writes: string[][] = [];
+  let live = timed.replace("15s", "14s");
+  const controls = {
+    selected: () => true,
+    identify: () => "claude",
+    hc: async (args: string[]) => {
+      if (args[0] === "get") return { code: 0, stdout: JSON.stringify(core) };
+      if (args[0] === "read") return { code: 0, stdout: JSON.stringify({ text: live }) };
+      writes.push(args);
+      if (args[2] === "down") live = timed.replace("15s", "13s").replace("❯ Apply", "  Apply").replace("    Keep", "  ❯ Keep");
+      return { code: 0, stdout: "" };
+    },
+  };
+  await sendVerifiedAction(request, { kind: "key", key: "escape" }, controls);
+  await sendVerifiedAction(request, { kind: "request-option", index: 2 }, controls);
+  for (live of [timed.replace("Haiku", "Sonnet"), timed.replace("close", "cancel"), timed.replace("400k", "500k"), "❯ "]) {
+    await assert.rejects(sendVerifiedAction(request, { kind: "key", key: "escape" }, controls), /changed/);
+  }
+  assert.deepEqual(writes, [
+    ["keys", "t1", "escape"],
+    ["keys", "t1", "down", "down"],
+    ["keys", "t1", "enter"],
+  ]);
 });
 
 function changesPane(rows: string[]) {
@@ -154,6 +261,64 @@ await test("Claude Bash permission captures the exact command and commits only a
   assert.deepEqual(writes, [["keys", "t1", "down", "down"]]);
 });
 
+await test("Claude file creation confirms a rejection only while both filename and content still match", async () => {
+  const file = [
+    "───────────────",
+    " Create file",
+    " example.txt",
+    "",
+    "╌╌╌╌╌╌╌",
+    "  1 original",
+    "  2 テスト",
+    "╌╌╌╌╌╌╌",
+    "",
+    " Do you want to create example.txt?",
+    " ❯ 1. Yes",
+    "   2. Yes, and switch to accept edits",
+    "      for this session (shift+tab)",
+    "   3. No",
+    "",
+    " Tab to amend · Esc to cancel",
+  ].join("\n");
+  const prompt = parse(file, "claude", "blocked");
+  assert.equal(prompt.approvalKind, "claude-permission");
+  assert.deepEqual(
+    requestControls(prompt.approvalKind, prompt.approvalLines).map((row) => row.label),
+    ["Yes", "Yes, and switch to accept edits for this session (shift+tab)", "No", "Cancel"],
+  );
+  const selected = file.replace("❯ 1.", "  1.").replace("   3.", " ❯ 3.");
+  const request = { address: "t1", app: "claude-code", agentKey: "claude", pid: 7, turn: 1, prompt };
+  for (const next of [
+    selected,
+    selected.replaceAll("example.txt", "other.txt"),
+    selected.replace("original", "new content"),
+    selected.slice(selected.indexOf(" Do you")),
+  ]) {
+    let screen = file;
+    const writes: string[][] = [];
+    const core = { foreground: { name: "claude", pid: 7 }, turn: 1, status: { app: "claude-code", state: "blocked", kind: "permission" } };
+    const send = sendVerifiedAction(
+      request,
+      { kind: "request-option", index: 2 },
+      {
+        selected: () => true,
+        identify: () => "claude",
+        core: () => core,
+        screen: () => screen,
+        hc: async (args) => {
+          screen = next;
+          writes.push(args);
+          return { code: 0, stdout: "" };
+        },
+      },
+    );
+    if (next === selected) await send;
+    else await assert.rejects(send, /changed/);
+    assert.deepEqual(writes, [["keys", "t1", "down", "down"], ...(next === selected ? [["keys", "t1", "enter"]] : [])]);
+  }
+});
+
+const ask = (page: string) => parseTerminalOutput(page, { agentKey: "claude", status: "blocked", statusKind: "question" }).meta;
 const question = "──────────────\n  Ask · Fruit\n\n  Which fruit?\n";
 const choose = question + "  ❯ 1. Apple\n       Red\n    2. Type something else\n\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
 const other =
@@ -161,6 +326,34 @@ const other =
 const several =
   question +
   "  ❯ 1. [ ] Apple\n           Red\n    2. [✔] Kiwi\n           Green\n    3. [ ] Type something else\n       Submit\n\n  ↑/↓ to navigate · Space to toggle · Esc to cancel";
+
+function claudeQuestions(initial: string, next = initial) {
+  let text = initial;
+  const prompt = ask(initial);
+  const request = { address: "t1", app: "claude-code", pid: 20, turn: 5, agentKey: "claude", prompt };
+  const writes: string[][] = [];
+  const core = { foreground: { name: "claude", pid: 20 }, turn: 5, status: { app: "claude-code", state: "blocked", kind: "question" } };
+  const send = (action: Parameters<typeof sendVerifiedAction>[1]) =>
+    sendVerifiedAction(request, action, {
+      selected: () => true,
+      identify: () => "claude",
+      core: () => core,
+      screen: () => text,
+      hc: async (args) => {
+        writes.push(args);
+        text = next;
+        return { code: 0, stdout: "" };
+      },
+    });
+  return {
+    prompt,
+    writes,
+    send,
+    change: (s: string) => {
+      text = s;
+    },
+  };
+}
 
 await test("Claude without a title report handles wrapped questions and keeps native drafts out of chat", () => {
   const parseQuiet = (input: string) => parseTerminalOutput(input, { agentKey: "claude", status: null });
@@ -187,6 +380,75 @@ await test("Claude without a title report handles wrapped questions and keeps na
     const next = parseQuiet(draft + "\n──────────────\n❯ \n──────────────\n  ? for shortcuts");
     assert.ok(!next.meta.approvalKind);
   }
+});
+
+await test("Claude opens its free-text field on movement and accepts a separate answer only while the field is empty", async () => {
+  const h = claudeQuestions(choose, other);
+  await h.send({ kind: "request-option", index: 1 });
+  assert.deepEqual(h.writes, [["keys", "t1", "down"]]);
+  const field = claudeQuestions(other);
+  assert.equal(field.prompt.approvalKind, "claude-answer");
+  const busy = other.replace("Type something else", "unfinished");
+  assert.equal(ask(busy).approvalKind, "claude-input");
+  assert.doesNotMatch(JSON.stringify(ask(busy)), /unfinished/);
+  const reply = { kind: "reply" as const, text: "梨 🍐" };
+  for (const stale of [busy, choose, other.replace("Which fruit?", "Another question?")]) {
+    field.change(stale);
+    await assert.rejects(field.send(reply), /changed/);
+  }
+  field.change(other);
+  await field.send(reply);
+  assert.deepEqual(field.writes, [["send", "--force", "--", "t1", "梨 🍐"]]);
+});
+
+await test("Claude can keep the navigation hint when moving to its free-text answer", async () => {
+  const input = other.replace("Enter to submit", "↑/↓ to navigate · Enter to submit");
+  const h = claudeQuestions(choose, input);
+  await h.send({ kind: "request-option", index: 1 });
+  assert.deepEqual(h.writes, [["keys", "t1", "down"]]);
+  const field = claudeQuestions(input);
+  assert.equal(field.prompt.approvalKind, "claude-answer");
+  await field.send({ kind: "reply", text: "Custom" });
+  assert.deepEqual(field.writes, [["send", "--force", "--", "t1", "Custom"]]);
+  for (const stale of [
+    input.replace("Apple", "Orange"),
+    input.replace("Type something else", "private"),
+    input.replace("submit", "confirm"),
+  ]) {
+    const mismatch = claudeQuestions(choose, stale);
+    await assert.rejects(mismatch.send({ kind: "request-option", index: 1 }), /changed/);
+    assert.deepEqual(mismatch.writes, [["keys", "t1", "down"]]);
+  }
+});
+
+await test("Claude's multiple selections toggle with Space and only the verified Submit row can commit them", async () => {
+  const toggle = several.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+  const submit = several.replace("❯ 1.", "  1.").replace("       Submit", "  ❯    Submit").replace("Space to toggle", "Enter to confirm");
+  for (const [index, after, key] of [
+    [1, toggle, "space"],
+    [3, submit, "enter"],
+  ] as const) {
+    const h = claudeQuestions(several, after);
+    await h.send({ kind: "request-option", index });
+    assert.deepEqual(h.writes, [
+      ["keys", "t1", ...Array<string>(index).fill("down")],
+      ["keys", "t1", key],
+    ]);
+    for (const stale of [
+      after.replace("[✔]", "[ ]"),
+      after.replace("Which fruit?", "Next?"),
+      after.replace("Esc to cancel", "Esc to accept"),
+    ]) {
+      const changed = claudeQuestions(several, stale);
+      await assert.rejects(changed.send({ kind: "request-option", index }), /changed/);
+      assert.equal(changed.writes.length, 1);
+    }
+  }
+  const pages = choose.replace("Ask · Fruit", "Ask  Fruit   Count   Submit").replace("Enter to select", "←/→ to switch · Enter to select");
+  const h = claudeQuestions(pages);
+  await h.send({ kind: "key", key: "right" });
+  assert.deepEqual(h.writes, [["keys", "t1", "right"]]);
+  await assert.rejects(claudeQuestions(choose).send({ kind: "key", key: "right" }), /changed/);
 });
 
 await test("Codex fingerprints include turns shown by a daemon-backed client", () => {

@@ -2,7 +2,8 @@ import { required } from "./required.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseTerminalOutput } from "../mods/agent-chat/screen/terminal-parser.ts";
-import { sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
+import { promptDismissKey, sendVerifiedAction } from "../mods/agent-chat/screen/terminal-action.ts";
+import { requestControls } from "../mods/agent-chat/screen/terminal-request.ts";
 
 const rule = "─".repeat(86);
 function dialog(title: string[], rows: string[], footer = " ↑↓ navigate  enter select  escape/ctrl+c cancel") {
@@ -25,6 +26,87 @@ const keep = dialog([" Which branch?"], [" → Keep the current branch", "   Sta
 const start = dialog([" Which branch?"], ["   Keep the current branch", " → Start a new branch", "   Cancel review"]);
 const parse = (screen: string, status = "idle") => parseTerminalOutput(screen, { agentKey: "pi", status });
 
+const questionRows = ["> 1. 青", "     A cool accent", "  2. 赤", "     A warm accent", "  3. Type something."];
+const questionHint = " ↑↓ navigate • Enter to select • Esc to cancel";
+const multiHint = " Tab/←→ navigate • ↑↓ select • Enter confirm • Esc cancel";
+const single = dialog([" Which color?"], questionRows, questionHint);
+const multi = dialog([" ←  □ 色   □ 見出し   ✓ Submit  →", "", " Which color?"], questionRows, multiHint);
+const free = dialog(
+  [" Which color?"],
+  ["  1. 青", "  2. 赤", "> 3. Type something. ✎", "", " Your answer:", " " + rule, "", " " + rule],
+  " Enter to submit • Esc to go back",
+);
+
+await test("Pi question and questionnaire offer verified choices even while the status is working", async () => {
+  for (const frame of [single, multi, multi.replace("↑↓ select • Enter", "↑↓ select •\n Enter")]) {
+    let screen = frame;
+    const prompt = parse(screen, "working").meta;
+    assert.equal(prompt.approvalKind, "pi-question");
+    assert.equal(prompt.picker, null);
+    assert.equal(prompt.rawClean.trim(), "Previous conversation");
+    assert.equal(promptDismissKey(prompt, "working"), "escape");
+    const controls = requestControls("pi-question", prompt.approvalLines);
+    assert.deepEqual(
+      controls.filter((row) => row.index != null).map((row) => row.label),
+      ["青 A cool accent", "赤 A warm accent", "Type something."],
+    );
+    assert.deepEqual(
+      controls.flatMap((row) => row.key ?? []),
+      frame === single ? ["escape"] : ["left", "right", "escape"],
+    );
+    const writes: string[][] = [];
+    const send = () =>
+      sendVerifiedAction(
+        { address: "t1", app: "pi", agentKey: "pi", pid: 7, prompt },
+        { kind: "request-option", index: 1 },
+        {
+          selected: () => true,
+          identify: (app) => app ?? "",
+          core: () => ({ status: { state: "working", app: "pi" }, foreground: { pid: 7, name: "pi" } }),
+          screen: () => screen,
+          hc: async (args) => {
+            writes.push(args);
+            if (args.at(-1) === "down") screen = screen.replace("> 1.", "  1.").replace("  2.", "> 2.");
+            return { code: 0, stdout: "" };
+          },
+        },
+      );
+    await send();
+    assert.deepEqual(writes, [
+      ["keys", "t1", "down"],
+      ["keys", "t1", "enter"],
+    ]);
+    writes.length = 0;
+    screen = frame.replace("Which color?", "Which font?");
+    await assert.rejects(send(), /changed/);
+    assert.deepEqual(writes, []);
+  }
+  for (const frame of [single + "\nThe answer.", single.replace("Enter to select", "F2 to select"), single.replace("  2.", "> 2.")])
+    assert.notEqual(parse(frame, "working").meta.approvalKind, "pi-question");
+});
+
+await test("Pi questionnaire hides an existing custom answer and only offers final submit once all answers are ready", () => {
+  const empty = parse(free, "working").meta;
+  assert.equal(empty.approvalKind, "pi-answer");
+  assert.equal(promptDismissKey(empty, "working"), "escape");
+  const typed = parse(free.replace("\n\n " + rule, "\n private answer\n " + rule), "working");
+  assert.equal(typed.meta.approvalKind, "pi-input");
+  assert.doesNotMatch(JSON.stringify(typed), /private answer/);
+  for (const complete of [true, false]) {
+    const review = dialog(
+      [" ←  ■ 色   ■ 見出し   ✓ Submit  →", "", " Ready to submit"],
+      [" 色: 赤", "", complete ? " Press Enter to submit" : " Unanswered: 見出し"],
+      multiHint,
+    );
+    const meta = parse(review, "working").meta;
+    assert.equal(meta.approvalKind, "pi-submit");
+    assert.equal(
+      requestControls("pi-submit", meta.approvalLines).some((row) => row.key === "enter"),
+      complete,
+    );
+  }
+});
+
 await test("Pi project trust stays in the terminal even when wrapping scrolls its heading away", () => {
   const hint = "↑↓ navigate  enter select  escape/ctrl+c cancel";
   const title = " Trust project folder?\n /project/private-folder";
@@ -46,6 +128,49 @@ await test("Pi project trust stays in the terminal even when wrapping scrolls it
     assert.doesNotMatch(JSON.stringify(meta), /private-folder|before-launch/);
   }
   assert.notEqual(parse(dialog([title], [choices])).meta.picker?.title, "Pi project trust");
+});
+
+await test("Pi's live throughput meter preserves the editor, draft protection and model throughout a response", async () => {
+  const footer = (draft: string, speed: string) =>
+    ["A partial answer", "── ⠏ Working ─────────────────", draft, rule, "/project", "↑100 ↓24 0.8%/16k (auto)       qa-demo", speed].join(
+      "\n",
+    );
+  const request = { address: "lab/t1", app: "pi", agentKey: "pi", pid: 7 };
+  const writes: string[][] = [];
+  let screen = "";
+  const controls = {
+    selected: () => true,
+    identify: (app: string | null | undefined) => app ?? "",
+    core: () => ({ status: { state: "working", app: "pi" }, foreground: { pid: 7, name: "pi" } }),
+    screen: () => screen,
+    hc: async (args: string[]) => {
+      writes.push(args);
+      return { code: 0, stdout: "" };
+    },
+  };
+  for (const speed of [
+    "⚡ streaming...",
+    "⚡ streaming... · session ~32.0 tok/s",
+    "⚡ ~1.0 tok/s · avg ~1.8 tok/s (5 tok) · session ~1.8 tok/s",
+    "RTK disabled: rtk binary not found in PATH ⚡ ~4.0 tok/s · avg ~19.2 tok/s (512 tok) · session 84.3 tok/s",
+    "⚡ 51.6 tok/s (24t in 0.5s) · session 51.6 tok/s",
+  ]) {
+    screen = footer("端末の下書き", speed);
+    const { meta, messages } = parse(screen, "working");
+    assert.equal(meta.picker?.terminalInput, true, speed);
+    assert.doesNotMatch(JSON.stringify(messages), /端末の下書き|tok\/s/);
+    await assert.rejects(sendVerifiedAction(request, { kind: "message", text: "continue" }, controls), /changed/);
+    assert.deepEqual(writes, []);
+    screen = footer("", speed);
+    const ready = parse(screen, "working").meta;
+    assert.equal(ready.picker, null);
+    assert.equal(ready.activeModel, "qa-demo");
+    assert.equal(ready.context, "0.8%/16k");
+    assert.equal(ready.activity, "Working");
+    await sendVerifiedAction(request, { kind: "message", text: "continue" }, controls);
+    assert.deepEqual(writes.splice(0), [["send", "--", "lab/t1", "continue"]]);
+  }
+  assert.equal(parse(keep + "\n⚡ streaming... an ordinary message").meta.picker, null);
 });
 
 await test("Pi clips its live and final speed rows to the grid without releasing the terminal draft", () => {
@@ -130,6 +255,80 @@ await test("Pi's multiline extension editor stays in the terminal and out of con
   }
 });
 
+await test("Pi fullscreen scrolling keeps the scrollbar and jump shortcut out of the chat and verifies Ctrl+End", async () => {
+  const hint = "↓ Jump to latest message · Ctrl+End";
+  const centered = " ".repeat(Math.floor((rule.length - hint.length) / 2)) + hint;
+  const body = ["", " question", "", "", " response │", "", centered];
+  const frame = (rows: string[], draft = "") => [...rows, "", rule, draft, rule, "/project", "0.8%/16k (auto)      demo"].join("\n");
+  const scroll = body.map((row, i) => row.padEnd(rule.length - 1) + (i < 3 ? "┃" : "│"));
+  let screen = frame(scroll);
+  const shown = parseTerminalOutput(screen, { agentKey: "pi", sentPrompts: ["question"] });
+  assert.equal(shown.meta.piScrolled, true);
+  assert.deepEqual(
+    shown.messages.map((m) => (m.role === "user" ? m.text : m.markdown)),
+    ["question", "response │"],
+  );
+  assert.doesNotMatch(shown.meta.rawClean, /Jump to latest|┃/);
+  assert.equal(parse(frame(body)).meta.piScrolled, true);
+  for (const rows of [[hint], [centered, "Another line"], [" An answer mentioning " + hint], [centered.replace("Ctrl+End", "Alt+E")]]) {
+    const parsed = parse(frame(rows));
+    assert.ok(!parsed.meta.piScrolled);
+    assert.match(parsed.meta.rawClean, /Jump to latest/);
+  }
+  const calls: string[][] = [];
+  const request = { address: "lab/t1", app: "pi", pid: 42, prompt: shown.meta };
+  const controls = {
+    selected: () => true,
+    identify: (app: string | null | undefined) => app ?? "",
+    core: () => ({ status: { state: "done", app: "pi" }, foreground: { name: "pi", pid: 42 } }),
+    screen: () => screen,
+    hc: async (args: string[]) => {
+      calls.push(args);
+      return { code: 0, stdout: "" };
+    },
+  };
+  await sendVerifiedAction(request, { kind: "pi-latest" }, controls);
+  assert.deepEqual(calls, [["keys", "lab/t1", "ctrl+end"]]);
+  screen = frame(body.slice(0, -1));
+  await sendVerifiedAction(request, { kind: "pi-latest" }, controls);
+  for (screen of [frame(body, "native text"), keep]) {
+    await assert.rejects(sendVerifiedAction(request, { kind: "pi-latest" }, controls), /changed/);
+  }
+  assert.equal(calls.length, 1);
+});
+
+await test("sending from Pi's scrolled terminal transcript rechecks the live editor before submitting once", async () => {
+  const hint = "↓ Jump to latest message · Ctrl+End";
+  const centered = " ".repeat(Math.floor((rule.length - hint.length) / 2)) + hint;
+  const frame = (last: string, input = "") => [" history", last, "", rule, input, rule, "/project", "0.8%/16k (auto)      demo"].join("\n");
+  for (const next of ["live", "another editor", "stale", "new PID", "session"]) {
+    const request = { address: "lab/t1", app: "pi", pid: 42, sessionId: next === "session" ? "already-known" : null };
+    const calls: string[][] = [];
+    let reads = 0;
+    const controls = {
+      selected: () => true,
+      identify: (app: string | null | undefined) => app ?? "",
+      core: () => ({ status: { state: "done", app: "pi" }, foreground: { name: "pi", pid: reads && next === "new PID" ? 11 : 42 } }),
+      screen: () => (++reads < 3 || next === "stale" ? frame(centered) : frame(" reply", next === "another editor" ? "unfinished" : "")),
+      hc: async (args: string[]) => {
+        calls.push(args);
+        return { code: 0, stdout: "" };
+      },
+      pause: async () => {},
+    };
+    const key = ["keys", "lab/t1", "ctrl+end"];
+    const send = ["send", "--", "lab/t1", "続けて🌸"];
+    const result = sendVerifiedAction(request, { kind: "message", text: "続けて🌸" }, controls);
+    if (next === "live" || next === "session") {
+      await result;
+      assert.deepEqual(calls, next === "session" ? [send] : [key, send]);
+    } else {
+      await assert.rejects(result, /changed|scrolled/);
+      assert.deepEqual(calls, [key]);
+    }
+  }
+});
+
 await test("Pi centers the jump hint over full rows of wide text, even after the scrollbar fades", () => {
   const hint = "↓ Jump to latest message · Ctrl+End";
   const screen = (width: number, track: boolean, row: string) => {
@@ -159,6 +358,91 @@ await test("Pi centers the jump hint over full rows of wide text, even after the
     assert.ok(!normal.meta.piScrolled);
     assert.match(normal.meta.rawClean, /body ↓ Jump/u);
   }
+});
+
+await test("an idle Pi shell can be interrupted only while its same command owns the cancel hint", async () => {
+  const spinner = " ⠼ Running... (escape/ctrl+c to cancel)";
+  const shell = (cmd: string, hint = spinner, draft = "") =>
+    [
+      "Earlier answer",
+      rule,
+      " $ " + cmd,
+      "",
+      " partial output",
+      "",
+      hint,
+      rule,
+      "",
+      rule,
+      draft,
+      rule,
+      "/project",
+      "?/16k (auto)      demo",
+    ].join("\n");
+  let screen = shell("sleep 30");
+  const shown = parse(screen).meta;
+  assert.equal(shown.piShell?.command, "sleep 30");
+  assert.equal(shown.activity, "Running $ sleep 30");
+  assert.deepEqual(shown.fingerprint, ["Earlier answer"]);
+  const wrapped = shell("printf QA-桜\n ---xyz;\n sleep 42", spinner.replace(" to cancel)", " to\n cancel)"));
+  const live = parse(wrapped).meta;
+  assert.equal(live.piShell?.command, "printf QA-桜\n---xyz;\nsleep 42");
+  assert.equal(live.rawClean.trim(), "Earlier answer");
+  assert.deepEqual(live.fingerprint, ["Earlier answer"]);
+  assert.equal(live.activity, "Running $ printf QA-桜…");
+  assert.equal(parse(wrapped.replace("cancel)", "continue)")).meta.piShell, undefined);
+  assert.equal(parse(wrapped.replace("\n\n partial", "\n partial").replace("output\n\n", "output\n")).meta.piShell, undefined);
+  assert.equal(shown.picker, null);
+  assert.equal(shown.rawClean.trim(), "Earlier answer");
+  const concurrent = parse(shell("sleep 30").replace(spinner + "\n" + rule, spinner + "\n" + rule + "\n\nFollow-up answer")).meta;
+  assert.equal(concurrent.piShell?.command, "sleep 30");
+  assert.equal(concurrent.rawClean.trim(), "Earlier answer\nFollow-up answer");
+  const request = { address: "local-pi", app: "pi", pid: 34, prompt: shown };
+  const sent: string[][] = [];
+  const controls = {
+    selected: () => true,
+    identify: (name: string | null | undefined) => name ?? "",
+    core: () => ({ status: { state: "idle", app: "pi" }, foreground: { pid: 34, name: "pi" } }),
+    screen: () => screen,
+    hc: async (args: string[]) => {
+      sent.push(args);
+      return { code: 0, stdout: "" };
+    },
+  };
+  await sendVerifiedAction(request, { kind: "message", text: "follow up" }, controls);
+  for (const text of ["!printf hi", "!!echo hello"]) {
+    await assert.rejects(sendVerifiedAction(request, { kind: "message", text }, controls), /shell command is already running/);
+  }
+  screen = shell("sleep 30", spinner.replace("⠼", "⠹"));
+  await sendVerifiedAction(request, { kind: "interrupt" }, controls);
+  screen = wrapped;
+  await sendVerifiedAction({ ...request, prompt: live }, { kind: "interrupt" }, controls);
+  screen = wrapped.replace("sleep 42", "sleep 40");
+  await assert.rejects(sendVerifiedAction({ ...request, prompt: live }, { kind: "interrupt" }, controls), /changed/);
+  const output = Array.from({ length: 19 }, (_, i) => String(30 + i)).join("\n");
+  screen = shell("seq 1 48; sleep 68").replace("\n partial output", output + "\n");
+  assert.equal(parse(screen).meta.piShell?.command, "seq 1 48; sleep 68");
+  screen = screen.slice(screen.indexOf("30\n"));
+  const clipped = parse(screen).meta;
+  assert.equal(clipped.piShell?.command, null);
+  assert.equal(clipped.rawClean, "");
+  assert.deepEqual(clipped.fingerprint, []);
+  await assert.rejects(sendVerifiedAction(request, { kind: "message", text: "!echo test" }, controls), /shell command is already running/);
+  await assert.rejects(sendVerifiedAction({ ...request, prompt: clipped }, { kind: "interrupt" }, controls), /changed/);
+  for (screen of [
+    shell("sleep 10"),
+    shell("sleep 30", "(cancelled)"),
+    shell("sleep 30", spinner, "draft"),
+    shell("sleep 30", "Running..."),
+    shell("sleep 30") + "\nNewer output",
+  ]) {
+    await assert.rejects(sendVerifiedAction(request, { kind: "interrupt" }, controls), /changed/);
+  }
+  assert.deepEqual(sent, [
+    ["send", "--if", "idle", "--", "local-pi", "follow up"],
+    ["keys", "local-pi", "escape"],
+    ["keys", "local-pi", "escape"],
+  ]);
 });
 
 await test("Pi's native extension selector stays actionable while the agent is working", () => {
@@ -262,6 +546,40 @@ await test("Pi submits the clicked extension label only after seeing its cursor 
   screen = keep.replace("Which branch?", "A later question?");
   await assert.rejects(sendVerifiedAction(request, { kind: "key", key: "enter" }, controls), /changed/);
   assert.equal(sent.length, 2);
+});
+
+await test("Pi choices keep the same question through countdown ticks before and after moving", async () => {
+  const menu = (seconds: number, selected = false, reason = "Apply the test profile?") =>
+    dialog([" Confirm changes", " " + reason + " (" + seconds + "s)"], selected ? ["   Yes", " → No"] : [" → Yes", "   No"]);
+  const request = { address: "t1", app: "pi", pid: 13, prompt: parse(menu(12), "blocked").meta };
+  let screen = menu(11),
+    moved = menu(10, true);
+  const sent: string[][] = [];
+  const controls = {
+    selected: () => true,
+    identify: () => "pi",
+    core: () => ({ status: { state: "blocked", app: "pi" }, foreground: { pid: 13, name: "pi" } }),
+    screen: () => screen,
+    hc: async (args: string[]) => {
+      sent.push(args);
+      if (args.at(-1) === "down") screen = moved;
+      return { code: 0, stdout: "" };
+    },
+  };
+  const choose = () => sendVerifiedAction(request, { kind: "option", index: 1 }, controls);
+  await choose();
+  assert.deepEqual(sent, [
+    ["keys", "t1", "down"],
+    ["keys", "t1", "enter"],
+  ]);
+  for (moved of [menu(10, true, "Apply another profile?"), menu(12, true), menu(10, true).replace(" (10s)", "")]) {
+    screen = menu(11);
+    await assert.rejects(choose(), /changed/);
+    assert.deepEqual(sent.at(-1), ["keys", "t1", "down"]);
+  }
+  screen = menu(11).replace("No", "Later");
+  await assert.rejects(choose(), /changed/);
+  assert.equal(sent.length, 5);
 });
 
 await test("clipped Pi choices and remapped shortcuts require the native terminal", () => {

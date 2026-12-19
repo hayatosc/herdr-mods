@@ -53,6 +53,38 @@ await test("Copilot's screen reader preserves the exact folder, cursor and scope
     assert.notEqual(parse(grid).picker?.kind, "copilot-trust");
 });
 
+await test("a custom status row only follows a live folder dialog with the matching profile setting", async () => {
+  const line = "\nstatus 日本語 ☕";
+  const grid = trustScreen() + line;
+  const flag = { copilotStatusLine: true };
+  const prompt = parse(grid, flag);
+  assert.equal(prompt.picker?.kind, "copilot-trust");
+  assert.doesNotMatch(JSON.stringify(prompt), /☕/u);
+  assert.notEqual(parse(grid).picker?.kind, "copilot-trust");
+  let screen = trustScreen("/tmp/other") + line;
+  const request = { app: "copilot", address: "t1", pid: 42, prompt, ...flag };
+  const writes: string[][] = [];
+  const controls = {
+    selected: () => true,
+    identify: (name?: string | null) => name ?? "",
+    hc: async (args: string[]) => {
+      if (args[0] === "get")
+        return {
+          code: 0,
+          stdout: JSON.stringify({ status: { app: "copilot", state: "idle" }, foreground: { pid: 42, name: "MainThread" } }),
+        };
+      if (args[0] === "read") return { code: 0, stdout: JSON.stringify({ text: screen }) };
+      writes.push(args);
+      return { code: 0, stdout: "" };
+    },
+  };
+  await assert.rejects(sendVerifiedAction(request, { kind: "option", index: 0 }, controls), /changed/);
+  assert.deepEqual(writes, []);
+  screen = grid;
+  await sendVerifiedAction(request, { kind: "option", index: 0 }, controls);
+  assert.deepEqual(writes, [["keys", "t1", "enter"]]);
+});
+
 await test("Copilot's live idle trust menu identifies the exact directory and both trust scopes", () => {
   for (const folder of ["/tmp/example work", "C:\\Work Trees\\repo", "\\\\host\\share\\repo"]) {
     const grid = trustScreen(folder);

@@ -57,6 +57,7 @@ import {
   pickFiles,
   focused,
   exec,
+  writeTextFile,
   checking,
   hc,
   layout,
@@ -79,7 +80,14 @@ import { TranscriptCache } from "./core/transcript-cache.ts";
 import { conversationProgress } from "./chat/conversation-progress.ts";
 import { createPromptReceipt } from "./chat/prompt-receipts.ts";
 import { recentOutput, visibleMessageAt, messageTop } from "./chat/transcript-state.ts";
-import { isInfoPanel, pickerPageSteps, pickerRowAvailable, promptDismissKey, sendVerifiedAction } from "./screen/terminal-action.ts";
+import {
+  isInfoPanel,
+  pickerPageSteps,
+  pickerRowAvailable,
+  promptDismissKey,
+  resolveActionRequest,
+  sendVerifiedAction,
+} from "./screen/terminal-action.ts";
 import { questionDraftScope, requestControls, requestIdentity } from "./screen/terminal-request.ts";
 import {
   CHAT_KEY,
@@ -110,7 +118,10 @@ import {
   SPIN,
   STATUS_LABEL,
 } from "./chat/chat-helpers.ts";
-import { machineOf } from "../../../../shared/terminal-io.ts";
+import { machineOf, TurnCompletedBeforeSend, waitForCompletedTurn } from "../../../../shared/terminal-io.ts";
+import { DeliveryScope, prepareMessage } from "../../../../shared/message-delivery.ts";
+import { grokWindowsText } from "../../../../shared/grok-editor.ts";
+import { agentOwner } from "../../../../shared/terminal-owner.ts";
 import { findNode, targetDisplayName } from "./core/target.ts";
 import { controlEpoch, pendingBlockedRequest } from "./core/sync.ts";
 import { nearBottom, scrollWheel } from "./chat/scroll.ts";
@@ -199,6 +210,7 @@ export default class AgentChat extends View {
   viewportHeight = 0;
 
   // Conversation state exists before init so every method can rely on it.
+  private deliveries = new DeliveryScope();
   store = new ConversationStore();
   conversationFilter = new ConversationFilter();
   sendErrors = conversationField(this.store, "error");
@@ -381,11 +393,13 @@ export default class AgentChat extends View {
   }
 
   close() {
+    const stopped = this.deliveries.close();
     this.pollGen++;
     this.store?.retireAll();
     const index = commandDialogs.indexOf(this);
     if (index >= 0) commandDialogs.splice(index, 1);
     if (this.publishesToFiles() && shared(CHAT_KEY)) setShared(CHAT_KEY, null);
+    return stopped;
   }
 
   /** Only the layout's chat talks to the Files panel; dialogs and the toggle do not. */
@@ -901,8 +915,10 @@ export default class AgentChat extends View {
     );
   }
 
-  verifiedAction(request: Request, action: Action, cx: Context, stillCurrent = () => true) {
+  async verifiedAction(request: Request, action: Action, cx: Context, stillCurrent = () => true) {
     const selected = (snapshot: Request) => stillCurrent() && this.isActionTarget(snapshot);
+    const current = () => this.actionSnapshot(this.resolveActiveTarget().active);
+    if ("text" in action) request = resolveActionRequest(request, action, { selected, current });
     const identify = (app: string | null | undefined, argv?: string[]) =>
       detectFirstClassAgent({ app }, { fgArgv: argv }) ||
       (
@@ -911,17 +927,56 @@ export default class AgentChat extends View {
           .split(/[\\/]/u)
           .pop() ?? ""
       ).replace(/\.(?:exe|cmd)$/i, "");
-    return sendVerifiedAction(request, action, {
-      selected,
-      identify,
-      hc,
-      pause: cx ? (ms) => cx.sleep(ms) : null,
-      core: (address) => {
-        const term = this.liveData().terminals.find((term) => term.address === address);
-        return term ? { ...term, status: term.report ?? null } : null;
-      },
-      screen: (address) => this.trustedView(address),
-    });
+    let ownerPid = request.child?.pid;
+    for (;;) {
+      const prepared =
+        "text" in action
+          ? await prepareMessage(request.windowsGrok ? grokWindowsText(action.text) : action.text, {
+              scope: this.deliveries,
+              logger: console,
+              hc,
+              exec,
+              writeTextFile,
+              pause: (ms) => cx.sleep(ms),
+            })
+          : null;
+      try {
+        return await sendVerifiedAction(request, action, {
+          selected,
+          current,
+          identify,
+          hc: prepared?.send ?? hc,
+          owner: async (address, launcher) => {
+            const owner = await agentOwner(exec, launcher, machineOf(address));
+            if (ownerPid != null && owner?.pid !== ownerPid) return null;
+            ownerPid = owner?.pid;
+            return owner;
+          },
+          pause: cx ? (ms) => cx.sleep(ms) : null,
+          core: (address) => {
+            const term = this.liveData().terminals.find((term) => term.address === address);
+            return term ? { ...term, status: term.report ?? null } : null;
+          },
+          screen: (address) => this.trustedView(address),
+        });
+      } catch (error) {
+        if (!(error instanceof TurnCompletedBeforeSend) || action.kind !== "message" || action.queued) throw error;
+        const completed = await waitForCompletedTurn(
+          request,
+          () => {
+            const live = current();
+            return live && selected({ ...request, turn: live.turn, viewStatusMs: live.viewStatusMs }) ? live : null;
+          },
+          (ms) => cx.sleep(ms),
+        );
+        if (!completed) throw error;
+        const next = resolveActionRequest(request, action, { selected, current });
+        if (next === request) throw error;
+        request = next;
+      } finally {
+        await prepared?.dispose();
+      }
+    }
   }
 
   /** The present screen from the attached view, or null when hc read must serve it. */

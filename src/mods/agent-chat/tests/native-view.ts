@@ -4,9 +4,12 @@ import { register } from "node:module";
 const moduleUrl = (source: string) => "data:text/javascript," + encodeURIComponent(source);
 
 export async function loadNativeView(host: string): Promise<new () => NativeChat> {
+  if (!/\bappHome\b/.test(host)) host += "\nexport const appHome = () => globalThis.fixture?.appHome ?? '/app';";
+  if (!/\bwriteTextFile\b/.test(host)) host += "\nexport const writeTextFile = (...args) => globalThis.fixture.writeTextFile(...args);";
   if (!/\bterminalRows\b/.test(host))
     host += "\nexport const terminalRows = (...args) => globalThis.fixture?.terminalRows?.(...args) ?? null;";
   host += "\nexport const Button = { new: id => { globalThis.testNativeButtons?.add(id); return h_flex().id(id); } };";
+  host += "\nexport const Popup = { new: (id, trigger) => div().id(id).child(trigger) };";
   if (!/\bopenOverlay\b/.test(host)) host += '\nexport const openOverlay = spec => globalThis.fixture?.openOverlay?.(spec) ?? "o1";';
   if (!/\breadTextFile\b/.test(host))
     host += "\nexport const readTextFile = async (...args) => globalThis.fixture?.readTextFile?.(...args) ?? null;";
@@ -22,6 +25,12 @@ export async function loadNativeView(host: string): Promise<new () => NativeChat
     }
     export function resolve(name, context, next) {
       if (["gpui-kit", "gpui-base", "herdr"].includes(name)) return { url: ${JSON.stringify(moduleUrl(host))}, shortCircuit: true };
+      if (name === "fs/promises") return { url: ${JSON.stringify(
+        moduleUrl(`
+        export const exists = async file => globalThis.fixture.files.has(file);
+        export const unlink = async file => { globalThis.fixture.files.delete(file); };
+      `),
+      )}, shortCircuit: true };
       return next(name, context);
     }
   `),

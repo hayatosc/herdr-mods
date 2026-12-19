@@ -415,6 +415,32 @@ await test("a floating Grok dialog owns input even when the composer is painted 
   assert.equal(parse([meter, ...frame(), shortcuts].join("\n")).picker, null);
 });
 
+await test("Grok context tabs can overlap history and only expose the active tab's summary", () => {
+  const top = "┌" + "─".repeat(58) + " [✗] ─┐";
+  const body = (s: string, prefix = "    ") => prefix + "│" + s.padEnd(top.length - 2) + "│";
+  const sheet = (data: string[]) =>
+    [
+      "    " + top,
+      body(" Context usage  Usage limit  Session info", "完了"),
+      ...data.map((s) => body(s)),
+      body(" Tab switch  |  c copy session ID  |  Esc close"),
+      "    └" + "─".repeat(top.length - 2) + "┘",
+      ...frame(),
+    ].join("\n");
+  for (const [label, value] of [
+    ["Grok context usage", "136 / 200k tokens (0.07%)"],
+    ["Grok session usage", "Total tokens:   4,080"],
+    ["Grok session information", "Model: Local QA"],
+  ] as const) {
+    const raw = sheet(["Session ID:", "private-session", value]);
+    const parsed = parse(raw);
+    assert.equal(parsed.picker?.title, label);
+    assert.equal(parsed.picker?.notice, value);
+    assert.equal(promptDismissKey(parsed, "idle"), "escape");
+    assert.doesNotMatch(JSON.stringify(parsed), /private-session/);
+    assert.equal(promptDismissKey(parse(raw.replace("Esc close", "Esc back")), "idle"), null);
+  }
+});
 const menu = (selected = 0) =>
   [
     meter,
@@ -544,8 +570,43 @@ await test("Grok changes model only after its fresh completion cursor reaches th
   await assert.rejects(sendVerifiedAction(request, { kind: "option", index: 1 }, controls), /changed/);
   assert.deepEqual(sent, [["down"], ["enter"], ["down"]]);
   for (screen of ["", "Awaiting login", [...frame(" draft in terminal"), shortcuts].join("\n"), menu()]) {
-    await assert.rejects(sendVerifiedAction(request, { kind: "message", text: "Hello" }, controls), /changed/);
+    await assert.rejects(sendVerifiedAction(request, { kind: "message", text: "Hello" }, controls), screen ? /changed/ : /redrawing/);
   }
+});
+
+await test("Grok verifies the displayed agent again even when the foreground PID and turn match", async () => {
+  const grid = (label: string) => [label + " │ [Dashboard]", "", "     ❯ はい", "     了解", "", ...frame(), shortcuts].join("\n");
+  const request = { app: "grok", pid: 42, turn: 4, address: "t2", sessionSlot: 2 };
+  let raw = grid("‹ 1/10 ›");
+  const writes: string[][] = [];
+  const send = () =>
+    sendVerifiedAction(
+      request,
+      { kind: "message", text: "次" },
+      {
+        selected: () => true,
+        identify: (app) => app || "",
+        core: () => ({ turn: 4, status: { app: "grok", state: "idle" }, foreground: { name: "grok", pid: 42 } }),
+        screen: () => raw,
+        hc: async (args) => {
+          writes.push(args);
+          return { code: 0, stdout: "" };
+        },
+      },
+    );
+  assert.equal(parse(raw).sessionSlot, 1);
+  assert.equal(parse(grid("Title /repo  136 / 200k │ ‹ 10/10 ›")).sessionSlot, 10);
+  assert.equal(parse(grid("Title /repo  136 / 200k")).sessionSlot, undefined);
+  await assert.rejects(send(), /changed/);
+  const earlier = "01a281eb-13f2-7483-8fb7-c322bb013381";
+  const current = "01a281f3-4c06-7303-ab20-9e0e835525df";
+  Object.assign(request, { sessionId: earlier });
+  raw = grid("‹ 2/10 ›").replace("     ❯ はい", "     Session " + current + ", use /dashboard to switch between sessions");
+  await assert.rejects(send(), /changed/);
+  raw = grid("Title /repo  136 / 200k │ ‹ 2/11 ›");
+  await send();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0]?.at(-1), "次");
 });
 
 await test("a generic launcher resolves its actual harness again before sending a control or a message", async () => {

@@ -162,6 +162,42 @@ await test("Codex opens model then effort and applies the choice to this session
   assert.equal(parse(["GPT-6.2-Astra high · /tmp/project"], "codex").activeModel, "GPT-6.2-Astra high");
 });
 
+await test("Codex pages by native arrows and keeps the unnumbered rows after shortcut nine selectable", async () => {
+  const last = [
+    "  Select Model and Effort",
+    "↑",
+    "  8. Model eight  An explanation",
+    "                  that wraps.",
+    "  9. Model nine",
+    "      Model ten  Fast",
+    "      Model eleven",
+    "›     Model twelve",
+    "  enter select · esc back",
+  ];
+  const picker = required(parse(last, "codex").picker);
+  assert.deepEqual(
+    picker.options.map((o) => o.text),
+    ["Model eight", "Model nine", "Model ten", "Model eleven", "Model twelve"],
+  );
+  assert.equal(picker.selectedOptionIdx, 4);
+  assert.equal(pickerPageSteps(picker, "down"), 0);
+  assert.deepEqual(await dispatch(codex, codex, "codex", { kind: "page", key: "down" }), ["pagedown"]);
+  assert.deepEqual(await dispatch(last, last, "codex", { kind: "page", key: "up" }), ["pageup"]);
+  const moved = last.map((row) => row.replace("›     Model twelve", "      Model twelve").replace("      Model ten", "›     Model ten"));
+  assert.deepEqual(await dispatch(last, last, "codex", 2, moved), ["up", "up", "enter"]);
+  await assert.rejects(dispatch(last, last, "codex", { kind: "page", key: "down" }), /changed/);
+  await assert.rejects(dispatch(last, moved, "codex", { kind: "page", key: "up" }), /changed/);
+  await assert.rejects(
+    dispatch(
+      last,
+      last.filter((row) => row !== "↑"),
+      "codex",
+      { kind: "page", key: "up" },
+    ),
+    /changed/,
+  );
+});
+
 await test("Claude applies a session-only choice and ignores wrapped option descriptions", async () => {
   const {
     picker,
@@ -189,6 +225,26 @@ await test("Claude's newest model confirmation supersedes an older named model, 
   assert.equal(parse([older, "  ⎿  Switched to plan mode"], "claude").activeModel, "Haiku 5.5");
   assert.equal(parse([older, "  ⎿  Set model to unknown…"], "claude").activeModel, null);
   assert.equal(parse(["● Set model to qa-local"], "claude").activeModel, null);
+});
+
+await test("Claude's wide and wrapped model footers keep the session binding and never count effort as a choice", async () => {
+  for (const [effort, controls] of [
+    ["● High effort (default) ←/→ to adjust", "↑/↓ to navigate · s to use this session only · Enter to save · Esc to cancel"],
+    ["● High effort (default) ←/→ to\nadjust", "s to use this session only ·\nEnter to save · Esc to cancel"],
+    ["● High effort\n(default) ←/→ to\nadjust", "s to use this session\nonly · Enter to save\n· Esc to cancel"],
+  ] as const) {
+    const grid = [...claude.slice(0, 7), ...effort.split("\n"), "", ...controls.split("\n")];
+    const picker = required(parse(grid, "claude").picker);
+    assert.equal(picker.options.length, 3);
+    assert.equal(picker.selectedOptionIdx, 0);
+    assert.equal(picker.adjustment, "effort");
+    assert.equal(picker.cancelLabel, "Cancel");
+    assert.deepEqual(await dispatch(grid, grid, "claude", 0), ["s"]);
+    const moved = grid.map((line) => line.replace("❯ 1.", "  1.").replace("  3.", "❯ 3."));
+    assert.deepEqual(await dispatch(grid, grid, "claude", 2, moved), ["down", "down", "s"]);
+    const clipped = grid.map((line) => line.replace("Sonnet   ", "Sonn…    "));
+    assert.equal(pickerRowAvailable(parse(clipped, "claude").picker, 2), false);
+  }
 });
 
 await test("a dismissed native model picker cannot become the next approval", () => {

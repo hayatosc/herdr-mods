@@ -1,4 +1,5 @@
 import { required } from "./required.ts";
+import { messageFixture, nextFrame } from "./message-fixture.ts";
 import type { Task, Tick } from "./native-types.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -11,8 +12,10 @@ const Chat = await loadNativeView(`
   export const panes = () => globalThis.fixture.panes ?? [], spaces = () => globalThis.fixture.spaces ?? [], checking = () => false;
   export const focused = () => globalThis.fixture.focus, props = () => globalThis.fixture.props ?? {},
     layout = () => globalThis.fixture.layout, run = (name, args) => globalThis.fixture.run(name, args);
-  export const pickFiles = opts => globalThis.fixture.pick(opts), hc = args => globalThis.fixture.hc(args);
-  export const exec = (...args) => globalThis.fixture.exec(...args), settings = () => globalThis.fixture.settings ?? {};
+  ${messageFixture}
+  export const pickFiles = opts => globalThis.fixture.pick(opts), hc = args => args[0]==="server"?serverInfo:globalThis.fixture.hc(args);
+  export const exec = async (bin, args, options) => messageResult(bin,args,options?.timeout) ?? globalThis.fixture.exec(bin, args, options);
+  export const settings = () => globalThis.fixture.settings ?? {};
   export let div, image, svg, h_flex, v_flex, TextView, TextareaState, Textarea, ScrollHandle, Input, InputState,
     knownAgents, theme, closeOverlay, nextCommand;
   export const window = () => globalThis.fixture.window ?? { active: true };
@@ -589,7 +592,7 @@ await test("a terminal action verifies against Herdr's in-process record and rej
   });
   seed(view, active);
   const snapshot = view.actionSnapshot(active);
-  const send = () => view.verifiedAction(snapshot, { kind: "message", text: "/model" }, null);
+  const send = () => view.verifiedAction(snapshot, { kind: "message", text: "/model" }, { sleep: nextFrame });
   await send();
   assert.deepEqual(
     calls.filter((args) => args[0] !== "read"),
