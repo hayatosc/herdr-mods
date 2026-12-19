@@ -10,5 +10,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["*.ts", "../src/mods/*/tests/**/*.ts", "../src/shared/material-icons.d.ts"]
+  "include": ["*.ts", "../src/mods/*/tests/**/*.ts", "../src/shared/*.d.ts"]
 }
