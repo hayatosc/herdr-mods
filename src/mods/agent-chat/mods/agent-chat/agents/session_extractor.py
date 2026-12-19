@@ -1,10 +1,50 @@
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import time
+from contextlib import contextmanager, suppress
+from os.path import basename, join
 
 REQ = json.loads(sys.argv[1])
+
+
+# Remote hc exec wraps stdout in base64 and JSON inside Herdr's 8 MiB limit.
+REPLY_PAGE = 5 * 1024 * 1024
+REPLY_NAME = re.compile(r"reply-[A-Za-z0-9_-]+\.part")
+
+
+def _json_text(value):
+    # CLI logs can contain unpaired surrogates after UTF-16 truncation.
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", json.dumps(value, ensure_ascii=False))
+
+
+def _state_dir():
+    root = join(os.path.expanduser("~"), ".herdr-agent-chat-state")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Unexpected state entry")
+    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise PermissionError("State dir must be private to its owner")
+    return root
+
+
+def _sweep_transfers(root, feed_key=None):
+    # The app can close or lose the first page before learning the transfer name.
+    now = time.time()
+    for name in os.listdir(root):
+        if REPLY_NAME.fullmatch(name) or (
+            feed_key
+            and name.startswith("feed-")
+            and not name.startswith("feed-" + feed_key + ".")
+        ):
+            path = join(root, name)
+            with suppress(OSError):
+                if now - os.lstat(path).st_mtime > 3600:
+                    os.unlink(path)
 
 
 # Feed: one process keeps extracting as the transcript changes and publishes
@@ -17,6 +57,7 @@ def _run_feed(req):
     import stat
 
     feed = req.pop("feed")
+    req.pop("pageReply", None)
     key, me = str(feed.get("key", "")), str(feed.get("id", ""))
     if not re.fullmatch(r"[0-9a-f]{8,64}", key) or not re.fullmatch(
         r"[0-9a-z-]{1,64}", me
@@ -276,17 +317,60 @@ class AbortIncremental(Exception):
     pass
 
 
-def _state_dir():
-    import stat
+def _write_reply_page(name, offset, data):
+    end = min(REPLY_PAGE, len(data))
+    while end < len(data) and data[end] & 0xC0 == 0x80:
+        end -= 1
+    chunk = data[:end]
+    units = len(chunk.decode("utf8").encode("utf-16-le")) // 2
+    cursor = offset + end if end < len(data) else 0
+    sys.stdout.buffer.write(f"\x1e{name} {cursor} {units}\n".encode("ascii"))
+    sys.stdout.buffer.write(chunk)
 
-    root = os.path.join(os.path.expanduser("~"), ".herdr-agent-chat-state")
-    os.makedirs(root, mode=0o700, exist_ok=True)
-    info = os.lstat(root)
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError("Unexpected state entry")
-    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-        raise PermissionError("State dir must be private to its owner")
-    return root
+
+def _read_reply(name, offset):
+    if not REPLY_NAME.fullmatch(name):
+        raise ValueError("Invalid history transfer")
+    path = join(_state_dir(), name)
+    if offset is None:
+        with suppress(FileNotFoundError):
+            os.unlink(path)
+        return
+    if type(offset) is not int or offset <= 0:
+        raise ValueError("Invalid history offset")
+    with _owned_reader(path) as stream:
+        stream.seek(offset)
+        data = stream.read(REPLY_PAGE + 1)
+    if len(data) <= REPLY_PAGE:
+        os.unlink(path)
+    _write_reply_page(name, offset, data)
+
+
+@contextmanager
+def _owned_reader(path, *, private=True):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    before = os.lstat(path)
+    if not stat.S_ISREG(before.st_mode):
+        raise PermissionError("Expected a regular state file")
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not os.path.samestat(before, info) or not stat.S_ISREG(info.st_mode):
+            raise PermissionError("State file changed")
+        if os.name == "posix" and (
+            info.st_uid != os.getuid() or (private and info.st_mode & 0o077)
+        ):
+            raise PermissionError("Unexpected state file permissions")
+        yield stream
+
+
+if "readReply" in REQ:
+    _read_reply(REQ["readReply"], REQ.get("offset"))
+    sys.exit(0)
 
 
 def _chk_path(agent, path, ino):
@@ -5168,9 +5252,36 @@ DISPATCH = {
 
 
 def emit(value):
-    # Some CLIs truncate UTF-16 by code unit. One orphan in a saved
-    # string must not make the entire UTF-8 response unreadable.
-    print(re.sub(r"[\ud800-\udfff]", "\ufffd", json.dumps(value, ensure_ascii=False)))
+    text = _json_text(value)
+    if REQ.get("pageReply") and len(text) > REPLY_PAGE // 4:
+        data = text.encode("utf8")
+        if len(data) > REPLY_PAGE:
+            root = _state_dir()
+            _sweep_transfers(root)
+            fd, path = tempfile.mkstemp(prefix="reply-", suffix=".part", dir=root)
+            try:
+                with os.fdopen(fd, "w+b") as stream:
+                    messages = value.get("messages")
+                    if messages:
+                        # The UI cannot hold the joined snapshot and all parsed turns at once.
+                        header = {**value, "messages": len(messages)}
+                        stream.write(
+                            b"\x1e" + _json_text(header).encode("utf8") + b"\n"
+                        )
+                        for message in messages:
+                            stream.write(_json_text(message).encode("utf8") + b"\n")
+                    else:
+                        stream.write(data)
+                    stream.seek(0)
+                    first = stream.read(REPLY_PAGE + 1)
+                _write_reply_page(basename(path), 0, first)
+                if len(first) <= REPLY_PAGE:
+                    os.unlink(path)
+            except BaseException:
+                os.unlink(path)
+                raise
+            return
+    print(text)
 
 
 try:

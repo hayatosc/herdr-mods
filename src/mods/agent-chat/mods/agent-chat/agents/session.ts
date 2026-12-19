@@ -4,6 +4,7 @@ import type { Lookup, Result } from "../core/types.ts";
 import { detectFirstClassAgent } from "./agent-detect.ts";
 import { launchSessionOptions } from "./launch-options.ts";
 import { pythonHelper } from "./python-helper.ts";
+import { readSessionReply } from "./session-reply.ts";
 import SESSION_EXTRACTOR_PY from "./session_extractor.py";
 
 export { detectFirstClassAgent };
@@ -63,6 +64,7 @@ export async function fetchAgentSession(target: Target, opts: Lookup = {}): Prom
   const machine = target?.address?.includes("/") ? target.address.split("/")[0] : null;
   const payload = {
     agent,
+    pageReply: true,
     cwd: opts.cwd || target?.cwd || "",
     pid: opts.pid ?? null,
     conversationHint: opts.conversationHint ?? null,
@@ -96,11 +98,9 @@ export async function fetchAgentSession(target: Target, opts: Lookup = {}): Prom
   try {
     // A watch holds the helper open until the transcript changes; a feed until its deadline.
     const held = payload.feed ? payload.feed.seconds * 1000 : payload.watch?.timeoutMs;
-    const res = await runPython(payload, machine, held != null ? held + 15000 : undefined);
-    if (res.code !== 0) {
-      return { ok: false, error: (res.stderr || res.stdout || `python exited ${res.code}`).trim() };
-    }
-    const result: unknown = JSON.parse(res.stdout);
+    // A cold read can scan a whole rollout, including outputs that are only previewed in chat.
+    const res = await runPython(payload, machine, (held ?? 0) + 45000);
+    const result = await readSessionReply(res, (request) => runPython(request, machine));
     if (!isResult(result)) throw new Error("Invalid session response");
     return result;
   } catch (e) {
