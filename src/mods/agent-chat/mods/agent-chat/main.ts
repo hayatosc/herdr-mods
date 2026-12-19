@@ -161,6 +161,7 @@ import {
   hasAnswerField,
   isClaudeRequest,
   isPiRequest,
+  pendingCodexSelection,
   questionDraftScope,
   requestControls,
   requestIdentity,
@@ -304,6 +305,7 @@ export default class AgentChat extends View {
   messageTarget: Request | null = null;
   pendingSplit: string | null = null;
   blockedReply: Request | null = null;
+  #selecting: { request: Request; choice: NonNullable<ReturnType<typeof pendingCodexSelection>> } | null = null;
   renderedComposerControls?: ReturnType<AgentChat["composerControls"]>;
   currentAddress: string | null = null;
   highlightedCommand: string | null = null;
@@ -1892,6 +1894,9 @@ export default class AgentChat extends View {
     const addr = request.address;
     const sending = this.sendingTo.has(addr);
     if (sending && !(action.kind === "interrupt" && request.prompt?.piShell)) return;
+    const choice =
+      action.kind === "request-option" && request.agentKey === "codex" ? pendingCodexSelection(request.prompt, action.index) : null;
+    if (choice) this.#selecting = { request, choice };
     const current = this.actionOwner(addr);
     if (overlay) DrawerBar.confirming.add(overlay);
     else if (this.currentAddress === addr && action.kind !== "interrupt")
@@ -1903,14 +1908,18 @@ export default class AgentChat extends View {
     cx.spawn(async (cx) => {
       const valid = () => current() && (!overlay || DrawerBar.confirming.has(overlay));
       try {
-        const res = await this.verifiedAction(request, action, cx, valid);
+        let res = await this.verifiedAction(request, action, cx, valid);
+        if (choice?.submit && this.#selecting?.choice === choice && valid() && res.code === 0 && res.selectedQuestion) {
+          res = await this.verifiedAction({ ...request, prompt: res.selectedQuestion }, { kind: "key", key: "enter" }, cx, valid);
+        }
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "Terminal action failed").trim());
       } catch (e) {
         if (valid()) this.sendErrors.set(addr, String(e instanceof Error ? e.message : e));
       } finally {
         if (overlay) DrawerBar.confirming.delete(overlay);
+        if (this.#selecting?.choice === choice) this.#selecting = null;
         cx.notify();
-        await cx.sleep(80);
+        if (!choice || choice.submit) await cx.sleep(80);
         if (current()) {
           if (!sending) this.sendingTo.delete(addr);
           if (this.currentAddress === addr) this.refresh(cx, false);
@@ -3987,8 +3996,14 @@ export default class AgentChat extends View {
     const claudeAsk = approvalKind === "claude-question" || approvalKind === "claude-answer";
     const copilotMulti = approvalKind?.startsWith("copilot-") && approvalLines.at(-1)?.includes("space toggle");
     const busy = this.sendingTo.has(active.address);
+    const selecting = busy && this.#selecting?.request.address === active.address ? this.#selecting : null;
+    const intended = selecting?.choice.indexIn(request.prompt) ?? -1;
+    const canSubmit = intended >= 0 && !selecting?.choice.submit;
+    const progress = intended < 0 ? "Applying…" : canSubmit ? "Selecting…" : "Submitting…";
     const btn = (id: string, label: string, primary: boolean, onClick: Parameters<typeof chatButton>[4]) =>
-      chatButton(t, id, label, primary, onClick).when(busy && id !== "inspect-terminal", (el) => el.disabled(true).opacity(0.55));
+      chatButton(t, id, label, primary, onClick).when(busy && id !== "inspect-terminal" && !(id === "appr-enter" && canSubmit), (el) =>
+        el.disabled(true).opacity(0.55),
+      );
 
     return h_flex()
       .id(`blocked-${active.address}`)
@@ -4012,7 +4027,7 @@ export default class AgentChat extends View {
               .gap(8)
               .child(div().size(8).rounded_full().bg(t.blocked))
               .child(div().text_size(TEXT.body).font_semibold().text_color(t.blocked).child(title))
-              .when(busy, (row) => row.child(div().text_size(TEXT.meta).text_color(t.muted).child("Applying…"))),
+              .when(busy, (row) => row.child(div().text_size(TEXT.meta).text_color(t.muted).child(progress))),
           )
           .when(approvalLines.length > 0, (el) =>
             el.child(
@@ -4030,7 +4045,7 @@ export default class AgentChat extends View {
                   displayLines.flatMap((line, i) => {
                     const choice = rowChoices.get(i);
                     if (choice) {
-                      const selected = /^\s*[❯›>→▸▶]/u.test(line);
+                      const selected = intended >= 0 ? choice.index === intended : /^\s*[❯›>→▸▶]/u.test(line);
                       return [
                         Button.new("appr-l-" + i)
                           .tab_stop(true)
@@ -4098,6 +4113,13 @@ export default class AgentChat extends View {
                   )
                   .map(({ key, label }) =>
                     btn(`appr-${key}`, key === "enter" && this.holdingDraft ? "Write answer" : label, key === "enter", (_e, cx) => {
+                      if (key === "enter" && selecting) {
+                        if (canSubmit && this.#selecting === selecting && this.isActionTarget(selecting.request)) {
+                          selecting.choice.submit = true;
+                          cx.notify();
+                        }
+                        return;
+                      }
                       if (key) this.sendQuickApproval(cx, request, key);
                     }),
                   ),

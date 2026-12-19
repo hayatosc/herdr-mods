@@ -628,6 +628,26 @@ export function requestMenuIdentity(prompt: Prompt, menu: NonNullable<ReturnType
   return requestIdentity({ ...prompt, approvalLines: lines });
 }
 
+export function pendingCodexSelection(prompt: Prompt | null | undefined, index: number) {
+  if (prompt?.approvalKind !== "codex-question") return null;
+  const menu = requestMenu(prompt.approvalKind, prompt.approvalLines);
+  const option = menu?.options[index];
+  if (!menu || menu.confirmKey || option?.ordinal == null) return null;
+  const identity = requestMenuIdentity(prompt, menu);
+  if (!identity) return null;
+  return {
+    submit: false,
+    indexIn(current: Prompt | null | undefined) {
+      if (current?.approvalKind !== "codex-question") return -1;
+      if (requestIdentity(current) === requestIdentity(prompt)) return index;
+      const moved = requestMenu(current.approvalKind, current.approvalLines);
+      if (!moved || requestMenuIdentity(current, moved) !== identity) return -1;
+      const selected = moved.options[moved.selectedIndex];
+      return selected?.ordinal === option.ordinal && selected.label === option.label ? moved.selectedIndex : -1;
+    },
+  };
+}
+
 export function requestControls(kind: string, lines: string[]) {
   const keys: Control[] = [];
   const add = (key: string | null, label: string, lineIndex?: number, endLineIndex?: number) => {

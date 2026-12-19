@@ -80,6 +80,74 @@ declare global {
 }
 const Chat = await loadNativeView(ui + host);
 
+await test("Codex can submit a pending question selection once, only after the terminal verifies the row", async (t) => {
+  globalThis.drawn = new Map();
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "drawn");
+  });
+  const active = { address: "t2", app: "codex", agentKey: "codex", status: "blocked", turn: 4 };
+  const question = (moved: boolean, page = 1) =>
+    parseTerminalOutput(
+      [
+        `  Question ${page}/2 (2 unanswered)`,
+        "  Which color?",
+        "",
+        (moved ? "    " : "  › ") + "1. Blue",
+        (moved ? "  › " : "    ") + "2. Orange",
+        "",
+        "  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt",
+      ].join("\n"),
+      { agentKey: "codex", status: "blocked" },
+    ).meta;
+  const original = question(false);
+  const selectedQuestion = question(true);
+  for (const mode of ["early", "moved", "rejected", "select only", "other question", "other tab"]) {
+    const view = new Chat();
+    const tasks: Task[] = [];
+    const actions: object[] = [];
+    const cx = { notify() {}, sleep() {}, spawn: (task: Task) => tasks.push(task) };
+    view.init({}, { focus_handle: () => ({ focus() {} }), new: () => ({}) });
+    Object.assign(view, {
+      currentAddress: active.address,
+      actionSnapshot: (_active: object, prompt: object) => ({ ...active, prompt }),
+      isActionTarget: () => mode !== "other tab",
+      sendingTo: new Set(),
+      sendErrors: new Map(),
+      refresh() {},
+      async verifiedAction(request: { prompt: object }, action: { kind: string }) {
+        actions.push(action);
+        if (mode === "rejected") throw new Error("The terminal changed.");
+        if (action.kind === "request-option") return { code: 0, selectedQuestion };
+        assert.equal(request.prompt, selectedQuestion);
+        return { code: 0 };
+      },
+    });
+    const render = (prompt: typeof original) => {
+      drawn.clear();
+      view.renderBlockedCard({}, active, prompt.approvalLines, "codex-question");
+      return required(drawn.get("appr-enter"));
+    };
+    render(original);
+    required([...drawn.values()].find((row) => row.label === "Orange")).click({}, cx);
+    const button = render(mode === "other question" ? question(false, 2) : mode === "moved" ? selectedQuestion : original);
+    assert.equal(Boolean(button.disabled), mode === "other question", mode);
+    if (mode !== "select only" && !button.disabled) {
+      button.click({}, cx);
+      button.click({}, cx);
+      if (mode !== "other tab") assert.ok(render(original).disabled);
+    }
+    assert.equal(tasks.length, 1);
+    await required(tasks[0])(cx);
+    assert.deepEqual(
+      actions,
+      [{ kind: "request-option", index: 1 }, ...(["early", "moved"].includes(mode) ? [{ kind: "key", key: "enter" }] : [])],
+      mode,
+    );
+    assert.ok(!view.sendingTo.has(active.address));
+    assert.equal(view.sendErrors.has(active.address), mode === "rejected");
+  }
+});
+
 await test("copying a caption omits generated image paths and still copies a whole split message", (t) => {
   globalThis.drawn = new Map();
   t.after(() => {

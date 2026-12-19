@@ -129,6 +129,7 @@ export type NativeChat = {
   renderEmptyState: (theme: object, target: Target, entry: object | null) => unknown;
   renderUserBubble: (theme: object, address: string, row: object) => unknown;
   renderPickerCard: (theme: object, target: Target, picker: Omit<Picker, "lines"> & { lines?: string[] }) => unknown;
+  renderBlockedCard: (theme: object, target: Target, lines: string[], kind: string) => unknown;
   renderSavedOutput: (theme: object, address: string, message: string, block: number, item: number, result: object, key: string) => unknown;
   prepareActivityReaders: (conv: Conv) => void;
   renderActivityGroup: (

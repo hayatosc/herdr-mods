@@ -81,7 +81,7 @@ export function confirmCommand(
   return { kind: "confirm-command", name, state, retries: 5, until: Date.now() + (options.previous ? 2000 : 550), ...options };
 }
 
-type Result = { code: number; stdout: string; stderr?: string; commandOpen?: boolean };
+type Result = { code: number; stdout: string; stderr?: string; commandOpen?: boolean; selectedQuestion?: Prompt };
 export type ScreenPurpose = "source" | "compare" | "padded";
 type Controls = {
   hc: TerminalCommand;
@@ -653,6 +653,7 @@ export async function sendVerifiedAction(snapshotRequest: Request | null, action
       }
     }
     if (menu.confirmKey) return controls.hc(["keys", request.address, menu.confirmKey]);
+    if (kind === "codex-question" && expected === "codex") return { code: 0, stdout: "", selectedQuestion: fresh };
     return { code: 0, stdout: "" };
   }
   if (action.kind === "confirm-option") {

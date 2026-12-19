@@ -2872,7 +2872,13 @@ await test("Codex question rows move without submission across a scrolling multi
     });
     const result = h.send({ kind: "request-option", index: 2 });
     if (changed) await assert.rejects(result, /changed/);
-    else await result;
+    else {
+      const prompt = required((await result).selectedQuestion);
+      assert.ok(prompt.approvalLines.some((line) => line.includes("› 4. ship")));
+      h.request.prompt = prompt;
+      h.data.text = screen(3, 3);
+      await assert.rejects(h.send({ kind: "key", key: "enter" }), /changed/);
+    }
     assert.deepEqual(h.writes, [["keys", "lab/t5", "down", "down"]]);
   }
 });
