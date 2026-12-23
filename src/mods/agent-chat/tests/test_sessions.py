@@ -151,6 +151,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result["sessionId"], main.name)
         self.assertEqual([c["id"] for c in result["candidates"]], [main.name])
 
+    def fresh_agent_pid(self):
+        if sys.platform == "win32" or Path("/proc/self/stat").is_file():
+            return self.target_process()
+        proc = self.home / "proc"
+        pid = 42
+        folder = proc / str(pid)
+        folder.mkdir(parents=True, exist_ok=True)
+        (proc / "stat").write_text(f"btime {int(time.time()) - 60}\n")
+        ticks = 60 * os.sysconf("SC_CLK_TCK")
+        (folder / "stat").write_text(f"{pid} (agent) S " + "0 " * 18 + str(ticks))
+        self.helper.write_text(
+            EXTRACTOR.replace('Path("/proc")', f"Path({str(proc)!r})").replace(
+                'Path("/proc/stat")', f"Path({str(proc / 'stat')!r})"
+            ),
+            encoding="utf-8",
+        )
+        return pid
+
     def test_fresh_agents_in_reused_shells_do_not_claim_earlier_logs(self):
         folder = self.home / ".claude/projects/-repo"
         folder.mkdir(parents=True)
@@ -164,7 +182,7 @@ class SessionTests(unittest.TestCase):
             with self.subTest(agent=agent):
                 os.utime(path, (stamp, stamp))
                 options = dict(
-                    pid=self.target_process(), createdMs=int((stamp - 120) * 1000)
+                    pid=self.fresh_agent_pid(), createdMs=int((stamp - 120) * 1000)
                 )
                 result = self.extract(agent, **options)
                 self.assertTrue(result.get("noSession"), result.get("sessionId"))
@@ -6086,7 +6104,7 @@ class SessionTests(unittest.TestCase):
         stamp = time.time() - 60
         os.utime(old, (stamp, stamp))
         launch = dict(
-            pid=self.target_process(),
+            pid=self.fresh_agent_pid(),
             createdMs=int((stamp - 120) * 1000),
             piSessionArgs=["--session-dir", str(directory)],
         )
