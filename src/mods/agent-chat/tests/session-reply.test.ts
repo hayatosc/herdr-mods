@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -14,7 +14,7 @@ const extractor = fileURLToPath(new URL("../mods/agent-chat/agents/session_extra
 const execute = promisify(execFile);
 
 async function conversation(t: TestContext, answer: string) {
-  const home = await mkdtemp(join(tmpdir(), "agent-chat-reply-"));
+  const home = await realpath(await mkdtemp(join(tmpdir(), "agent-chat-reply-")));
   t.after(() => rm(home, { recursive: true, force: true }));
   const path = join(home, "history.jsonl");
   const rows = [

@@ -25,7 +25,7 @@ await test("a shell's foreground group must still contain the reported agent, no
         assert.equal(name, "awk");
         assert.equal(opts.on, "host");
         const run = spawnSync(
-          name,
+          process.platform === "darwin" ? "gawk" : name,
           args.map((s) => s.replaceAll("/proc/", "proc/")),
           { cwd: dir, encoding: "utf8" },
         );

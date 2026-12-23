@@ -14,6 +14,8 @@ jobs:
       - uses: jdx/mise-action@v5
       - uses: pnpm/action-setup@v6
       - run: mise exec -- pnpm install --frozen-lockfile
+      - if: runner.os == 'macOS'
+        run: brew install gawk
       - run: mise run ci
       - run: git diff --exit-code
   quint:
