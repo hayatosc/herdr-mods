@@ -88,7 +88,7 @@ function piWelcomeEnd(lines: string[], start: number) {
 
 export function piStartupEnd(lines: string[], start: number) {
   const header = piWelcomeEnd(lines, start);
-  const welcome = header > start;
+  let sawStartup = header > start;
   start = header;
   const tools = new Set<string>();
   while (start < lines.length) {
@@ -99,11 +99,12 @@ export function piStartupEnd(lines: string[], start: number) {
     }
     // Pi wraps resource lists at the grid edge without repeating the indentation.
     if (piResources.test(row) && lines[start + 1]?.startsWith("  ")) {
+      sawStartup = true;
       start++;
       while (lines[start]?.trim()) start++;
       continue;
     }
-    if (welcome && /^─{6,}$/u.test(row) && /^ (?:Package Updates|Update) Available$/u.test(lines[start + 1] ?? "")) {
+    if (sawStartup && /^─{6,}$/u.test(row) && /^ (?:Package Updates|Update) Available$/u.test(lines[start + 1] ?? "")) {
       const end = lines.indexOf(row, start + 2);
       if (end < 0) break;
       start = end + 1;
@@ -125,9 +126,10 @@ export function piStartupOnly(lines: string[]) {
   if (first < 0) return true;
   let end = piStartupEnd(lines, first);
   // A short Pi viewport can start on the last entry of a resource group, just below its heading.
-  if (!end && lines[0]?.startsWith("  ")) {
-    const next = startupParagraph(lines, 0).end;
-    if (piResources.test(lines[next] ?? "")) end = piStartupEnd(lines, next);
+  if (!end) {
+    const { text, end: next } = startupParagraph(lines, 0);
+    const wrappedList = /^\S/u.test(lines[0] ?? "") && /^[\w@./:-]+(?:, [\w@./:-]+)*$/u.test(text);
+    if ((lines[0]?.startsWith("  ") || wrappedList) && piResources.test(lines[next] ?? "")) end = piStartupEnd(lines, next);
   }
   const body = lines.slice(end).join(" ").trim().replace(/\s+/gu, " ");
   return (

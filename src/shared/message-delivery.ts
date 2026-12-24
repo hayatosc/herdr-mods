@@ -116,7 +116,7 @@ async function watchInput(host: Host, address: string, check: CheckInput | undef
       if (typeof live === "boolean") return;
       let safe = false;
       try {
-        safe = !!live.text && check(live.text);
+        safe = !!live.text && (await check(live.text));
       } catch {
         safe = false;
       }

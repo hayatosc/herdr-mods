@@ -308,14 +308,39 @@ await test("short commands use exact keys while messages and arguments outside t
     assert.equal(recipient?.state, status);
     assert.equal(recipient?.pid, 34);
     assert.equal(recipient?.turn, 4);
-    assert.equal(check?.(ready), true);
+    assert.equal(await check?.(ready), true);
     const changed = ready.replace("Ask Codex to do anything", "another draft");
-    if (shortcut) assert.equal(check?.(changed), false);
-    else assert.throws(() => check?.(changed), /changed/);
+    if (shortcut) assert.equal(await check?.(changed), false);
+    else await assert.rejects(async () => check?.(changed), /changed/);
   }
   const busy = fixture(ready.replace("Ask Codex to do anything", "my draft"), "idle");
   await assert.rejects(busy.send({ kind: "message", text: "/model" }), /changed/);
   assert.deepEqual(busy.writes, []);
+});
+
+await test("Claude rechecks a dim suggestion even if accepting it leaves the same plain text", async () => {
+  const value = "次の作業を確認して";
+  const raw = commandScreen("claude", value, "");
+  const h = fixture(raw, "done");
+  required(h.core.status).app = h.core.foreground.name = h.request.app = "claude";
+  h.request.prompt = null;
+  let dim = true;
+  h.tools.claudeSuggestion = async (address, input) => dim && address === "lab/t5" && input === value;
+  const deliveries: Parameters<typeof h.tools.hc>[] = [];
+  const hc = h.tools.hc;
+  h.tools.hc = async (...args) => {
+    if (args[0][0] === "send") deliveries.push(args);
+    return hc(...args);
+  };
+  const message = { kind: "message", text: "different question" } as const;
+  await h.send(message);
+  assert.deepEqual(h.writes, [["send", "--", "lab/t5", message.text]]);
+  const check = required(required(deliveries[0])[2]);
+  assert.equal(await check(raw), true);
+  dim = false;
+  await assert.rejects(async () => check(raw), /changed/);
+  await assert.rejects(h.send(message), /changed/);
+  assert.equal(h.writes.length, 1);
 });
 
 await test("terminal delivery outlasts Herdr's default draft hold without replaying an uncertain write", async () => {

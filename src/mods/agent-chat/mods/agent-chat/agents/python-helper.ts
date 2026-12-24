@@ -100,7 +100,7 @@ async function findPython(machine: Machine) {
   );
 }
 
-async function python(machine: Machine, args: string[], timeout: number) {
+export async function python(machine: Machine, args: string[], timeout: number) {
   const probe = interpreters.get(machine) ?? findPython(machine);
   interpreters.set(machine, probe);
   try {

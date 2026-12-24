@@ -85,6 +85,7 @@ type Result = { code: number; stdout: string; stderr?: string; commandOpen?: boo
 export type ScreenPurpose = "source" | "compare" | "padded";
 type Controls = {
   hc: TerminalCommand;
+  claudeSuggestion?: (address: string, value: string) => Promise<boolean>;
   press?: (address: string, keys: string[]) => boolean;
   selected: (snapshot: Request) => boolean;
   current?: () => Request | null;
@@ -498,6 +499,15 @@ export async function sendVerifiedAction(snapshotRequest: Request | null, action
   if (browse && expected !== "grok") throw changed();
   const editor = action.kind === "message" || browse ? input(screen) : null;
   const empty = (field: typeof editor) => field && !field.value && !field.shell && !field.partial && !field.signIn;
+  const verifySuggestion = async (meta: Metadata, field: typeof editor) => {
+    if (expected !== "claude" || !meta.picker?.terminalInput || !field?.value || field.shell || (state !== "done" && state !== "idle"))
+      return;
+    if (await controls.claudeSuggestion?.(request.address, field.value)) {
+      meta.picker = null;
+      field.value = "";
+    }
+  };
+  if (expected === "claude" && editor?.value) await verifySuggestion(fresh, editor);
   // OpenCode can still have /agents selected for /new. Copilot can paint /move for /mo.
   if (action.kind === "confirm-command") {
     const copilot = expected === "copilot";
@@ -743,12 +753,14 @@ export async function sendVerifiedAction(snapshotRequest: Request | null, action
       }
     }
     if (recipient.command !== "edit") action.beforeSubmit?.();
-    const sent = await sendText(hc, args, recipient, (value) => {
+    const sent = await sendText(hc, args, recipient, async (value) => {
       const live = parse(value);
+      const field = editor && input(value);
+      if (expected === "claude" && field?.value) await verifySuggestion(live, field);
       if (live.sideChat || live.sessionSlot !== fresh.sessionSlot) return false;
       if (expected === "grok" && fresh.conversationHint && live.conversationHint && live.conversationHint !== fresh.conversationHint)
         return false;
-      if (editor && !(recipient.command ? empty(input(value)) : input(value))) return false;
+      if (editor && !(recipient.command ? empty(field) : field)) return false;
       return actionArgs(request, action, state, live, expected)?.[0] === "send";
     });
     if (sent.code !== 0 || recipient.command !== "edit" || action.kind !== "message") return sent;

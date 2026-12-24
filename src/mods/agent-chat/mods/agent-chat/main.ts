@@ -180,6 +180,7 @@ import {
 import { ComposerState, draftOwner, type Draft, type DraftUpdate } from "./chat/composer-state.ts";
 import { detectFirstClassAgent, fetchAgentSession } from "./agents/session.ts";
 import { nextFilePage } from "./agents/python-helper.ts";
+import { claudeSuggestion } from "./agents/claude-suggestion.ts";
 import { foregroundProgram } from "./agents/agent-detect.ts";
 import { agentOwner, windowsAgent } from "../../../../shared/terminal-owner.ts";
 import { terminalEditor } from "../../../../shared/terminal-editor.ts";
@@ -1454,6 +1455,7 @@ export default class AgentChat extends View {
           current,
           identify,
           hc: prepared?.send ?? hc,
+          claudeSuggestion,
           press: pressTerminalKeys,
           owner: async (address, launcher) => {
             const child = this.agentChild;

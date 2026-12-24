@@ -99,6 +99,29 @@ await test("identical controls must redraw after a failed verification or a new 
   assert.equal(visibleControlsChanged(blocked(false, "second"), blocked(false, "second")), false);
 });
 
+await test("only a matching Claude suggestion unlocks the current screen", async () => {
+  const target = { address: "node/t61", app: "claude-code", status: "idle", processId: 51, turn: 14 };
+  const value = "次の作業を確認して";
+  const rule = "─".repeat(114);
+  const frame = (input: string) => ({ text: [rule, "❯\u00a0" + input, rule, "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n") });
+  for (const observed of [value, "another suggestion", null]) {
+    const { conv, sync, cx, tasks } = harness(target, { visible: () => false });
+    runtime.fixture = {
+      exec: async (_bin: string, args: string[]) => ({
+        code: 0,
+        stdout: args.at(-1)?.includes("sys.version_info") ? "3.13" : JSON.stringify(args.at(-1) === "t61" ? observed : null),
+      }),
+    };
+    sync.applyScreen(conv, target, frame(value), null, cx);
+    assert.equal(conv.screen.parsed.meta.picker?.title, "Unsent terminal input");
+    await Promise.all(tasks);
+    assert.equal(Boolean(conv.screen.parsed.meta.picker), observed !== value);
+    sync.applyScreen(conv, target, frame("new draft"), null, cx);
+    await Promise.all(tasks);
+    assert.equal(conv.screen.parsed.meta.picker?.title, "Unsent terminal input");
+  }
+});
+
 await test("an interrupted Claude shell command returned to the native editor retires only its own pending echo", () => {
   const target = { address: "t1", app: "claude-code", status: "working", processId: 51, turn: 5 };
   const { conv, sync, cx } = harness(target);
@@ -347,7 +370,34 @@ await test("a clipped Pi welcome on a reused terminal needs neither the version 
     "  check.ts",
   ];
   const tip = [" Pi can explain its own features and look up its docs. Ask it", " how to use or extend Pi."];
+  const divider = "─".repeat(114);
+  const updates = [
+    divider,
+    " Update Available",
+    " New version 1.11.0 is available. Run pi update",
+    " Changelog: https://pi.dev/changelog",
+    divider,
+    "",
+    divider,
+    " Package Updates Available",
+    " Package updates are available. Run pi update --extensions",
+    " Packages:",
+    " - pi-check",
+    divider,
+  ];
   const cases: [number, string[]][] = [
+    [
+      114,
+      [
+        "tdd, typescript-best-practices, verification,",
+        "web-design-guidelines, why, workflow, yomiyasu",
+        "",
+        ...resources.slice(6),
+        "",
+        ...updates,
+      ],
+    ],
+    [114, [...resources, "", ...updates]],
     [72, [" Press ctrl+o to show full startup help and loaded resources.", "", ...tip, "", "", ...resources]],
     [65, [...tip, "", "", ...resources]],
     [62, [...tip.slice(1), "", "", ...resources]],
@@ -370,7 +420,12 @@ await test("a clipped Pi welcome on a reused terminal needs neither the version 
       const parsed = parseTerminalOutput(frame([...body, "", ...extra]), { agentKey: "pi", status: "idle", columns });
       assert.ok(!parsed.meta.piStartup);
     }
-    for (const lines of [["  check"], [" A question", "", ...resources], ["  partial reply", "", "  another reply", "", ...resources]]) {
+    for (const lines of [
+      ["  check"],
+      ["A real reply", "", ...resources],
+      [" A question", "", ...resources],
+      ["  partial reply", "", "  another reply", "", ...resources],
+    ]) {
       assert.ok(!parseTerminalOutput(frame(lines), { agentKey: "pi", status: "idle", columns }).meta.piStartup);
     }
   }

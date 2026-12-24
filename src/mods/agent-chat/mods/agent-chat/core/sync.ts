@@ -23,6 +23,7 @@ import { composeEntry, liveLineChanged, mergeSessionMessages, visibleControlsCha
 import { parseTerminalOutput, reconcileLiveControls, terminalResetBaseline } from "../screen/terminal-parser.ts";
 import { copilotCommandBox } from "../screen/terminal-request.ts";
 import { fetchAgentSession } from "../agents/session.ts";
+import { claudeSuggestion } from "../agents/claude-suggestion.ts";
 import { launchSessionOptions } from "../agents/launch-options.ts";
 
 const WATCH_MS = 20000;
@@ -489,6 +490,19 @@ export class ConversationSync {
       }
     }
     conv.screen = next;
+    if (conv.agentKey === "claude" && controlScreen && parsed.meta.picker?.terminalInput && (status === "idle" || status === "done")) {
+      const editor = terminalEditor(terminalResetBaseline(controlScreen), "claude");
+      if (editor?.value && !editor.shell) {
+        cx.spawn(async (cx) => {
+          await cx.sleep(120);
+          if (!conv.alive || conv.screen !== next || !(await claudeSuggestion(target.address, editor.value))) return;
+          if (!conv.alive || conv.screen !== next) return;
+          conv.screen = { ...next, parsed: { ...parsed, meta: { ...parsed.meta, picker: null } } };
+          conv.entry = composeEntry(conv, target);
+          this.hooks.changed(conv, cx, "screen");
+        });
+      }
+    }
 
     const before = conv.entry;
     conv.entry = composeEntry(conv, target);

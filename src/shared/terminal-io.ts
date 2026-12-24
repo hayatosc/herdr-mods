@@ -7,7 +7,7 @@ export class TurnCompletedBeforeSend extends Error {
   }
 }
 
-export type CheckInput = (screen: string) => boolean;
+export type CheckInput = (screen: string) => boolean | Promise<boolean>;
 export type TerminalCommand = (
   args: string[],
   recipient?: Recipient,
